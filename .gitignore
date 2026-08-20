@@ -36,5 +36,6 @@ Thumbs.db
 .env.*
 !.env.example
 
-# Plans
-/docs/superpowers/plans/
+# Superpowers
+/.superpowers/
+/docs/superpowers/
