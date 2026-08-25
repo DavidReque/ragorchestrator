@@ -1,0 +1,95 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: rag
+      POSTGRES_PASSWORD: rag
+      POSTGRES_DB: rag
+    ports:
+      - "5432:5432"
+    volumes:
+      - rag-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rag -d rag"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    environment:
+      RABBITMQ_DEFAULT_USER: rag
+      RABBITMQ_DEFAULT_PASS: rag
+      RABBITMQ_DEFAULT_VHOST: /
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rag-rabbitmq:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD-SHELL", "rabbitmq-diagnostics -q ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  migrate:
+    image: migrate/migrate
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ../../db/migrations:/migrations:ro
+    command:
+      - -path
+      - /migrations
+      - -database
+      - postgres://rag:rag@postgres:5432/rag?sslmode=disable
+      - up
+
+  api:
+    build:
+      context: ../..
+      dockerfile: deployments/docker/api.Dockerfile
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      HTTP_ADDR: ":8080"
+      DATABASE_URL: postgres://rag:rag@postgres:5432/rag?sslmode=disable
+      RABBITMQ_URL: amqp://rag:rag@rabbitmq:5672/
+      RABBITMQ_EXCHANGE: rag.events
+      RABBITMQ_QUEUE: document-processing
+      RABBITMQ_ROUTING_KEY: document.process
+      UPLOAD_DIR: /var/lib/rag/uploads
+      MAX_UPLOAD_BYTES: "26214400"
+    ports:
+      - "8080:8080"
+    volumes:
+      - rag-uploads:/var/lib/rag/uploads
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  parser:
+    build:
+      context: ../../workers/parser
+      dockerfile: Dockerfile
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      RABBITMQ_URL: amqp://rag:rag@rabbitmq:5672/
+      RABBITMQ_EXCHANGE: rag.events
+      RABBITMQ_QUEUE: document-processing
+      RABBITMQ_ROUTING_KEY: document.process
+      UPLOAD_DIR: /var/lib/rag/uploads
+    volumes:
+      - rag-uploads:/var/lib/rag/uploads
+    restart: unless-stopped
+
+volumes:
+  rag-postgres:
+  rag-rabbitmq:
+  rag-uploads:
