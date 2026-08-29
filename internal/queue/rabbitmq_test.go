@@ -52,6 +52,24 @@ func TestPublishDocumentProcessHonorsContextWhileWaitingForPublishSlot(t *testin
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
+func TestRabbitPublisherPingRejectsClosedPublisher(t *testing.T) {
+	publisher := &rabbitPublisher{publishSlots: make(chan struct{}, 1)}
+
+	err := publisher.Ping(context.Background())
+
+	require.Error(t, err)
+}
+
+func TestRabbitPublisherPingHonorsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	publisher := &rabbitPublisher{publishSlots: make(chan struct{}, 1)}
+
+	err := publisher.Ping(ctx)
+
+	require.ErrorIs(t, err, context.Canceled)
+}
+
 func rabbitURL() string {
 	if value := os.Getenv("RABBITMQ_URL"); value != "" {
 		return value

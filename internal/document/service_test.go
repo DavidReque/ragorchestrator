@@ -9,11 +9,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
-	"github.com/stretchr/testify/require"
 	"ragorchestrator/internal/queue"
 	"ragorchestrator/internal/storage"
 	"ragorchestrator/internal/store"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 )
 
 type fakeRepository struct {
@@ -141,6 +142,9 @@ func (f *fakePublisher) PublishDocumentProcess(_ context.Context, event queue.Pr
 	f.event = event
 	return f.err
 }
+
+// Ping is a no-op for the fake publisher.
+func (*fakePublisher) Ping(context.Context) error { return nil }
 
 func newSuccessfulFakes() (*fakeRepository, *fakeStorage, *fakePublisher) {
 	calls := []string{}

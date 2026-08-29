@@ -17,4 +17,5 @@ type ProcessEvent struct {
 
 type Publisher interface {
 	PublishDocumentProcess(ctx context.Context, event ProcessEvent) error
+	Ping(ctx context.Context) error
 }

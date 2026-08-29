@@ -119,6 +119,20 @@ func (p *rabbitPublisher) Close() error {
 	return firstErr
 }
 
+func (p *rabbitPublisher) Ping(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	p.stateMu.Lock()
+	connection := p.connection
+	p.stateMu.Unlock()
+	if connection == nil || connection.IsClosed() {
+		return errors.New("RabbitMQ publisher is closed")
+	}
+	return nil
+}
+
 func waitForConfirmation(ctx context.Context, confirmations <-chan amqp091.Confirmation, deliveryTag uint64) error {
 	for {
 		select {
