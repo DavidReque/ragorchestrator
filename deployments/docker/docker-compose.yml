@@ -37,20 +37,22 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://rag:rag@postgres:5432/rag?sslmode=disable
     volumes:
       - ../../db/migrations:/migrations:ro
-    command:
-      - -path
-      - /migrations
-      - -database
-      - postgres://rag:rag@postgres:5432/rag?sslmode=disable
-      - up
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["exec /migrate -path /migrations -database \"$${DATABASE_URL}\" up"]
 
   api:
     build:
       context: ../..
       dockerfile: deployments/docker/api.Dockerfile
     depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
       migrate:
         condition: service_completed_successfully
     environment:

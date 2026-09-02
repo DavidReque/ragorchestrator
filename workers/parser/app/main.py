@@ -57,6 +57,7 @@ def process_message(channel, method, properties, body):
 
 def main():
     global pika
+    logging.basicConfig(level=logging.INFO) # Set up basic logging configuration
     if pika is None:
         import pika as pika_module
 
