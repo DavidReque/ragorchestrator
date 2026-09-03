@@ -218,7 +218,7 @@ func TestMarkQueuedUpdatesTaskStateAndTimestamps(t *testing.T) {
 		Scan(&status, &persistedQueuedAt, &updatedAt)
 	require.NoError(t, err)
 	require.Equal(t, TaskStatusQueued, status)
-	require.Equal(t, queuedAt, persistedQueuedAt)
+	require.True(t, queuedAt.Equal(persistedQueuedAt))
 	require.False(t, updatedAt.IsZero())
 }
 

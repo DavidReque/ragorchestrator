@@ -16,6 +16,47 @@ The Docker Compose stack is intended for local development and acceptance testin
 
 The Compose credentials `rag/rag` are development-only credentials for this local stack. They are not production configuration. The API and parser use the internal service URLs `postgres:5432` and `rabbitmq:5672`; from the host, PostgreSQL is available on port `5432`, RabbitMQ AMQP on port `5672`, RabbitMQ management on port `15672`, and the API on port `8080`.
 
+## Project Flow
+
+```mermaid
+flowchart TB
+    Start(["START HERE<br/>Run Docker Compose"])
+
+    subgraph Startup["Container startup"]
+        Postgres[(PostgreSQL)]
+        RabbitMQ[(RabbitMQ)]
+        Migrate["migrate<br/>apply database migrations"]
+        Start -->|1. start services| Postgres
+        Start -->|1. start services| RabbitMQ
+        Postgres -->|2. healthy| Migrate
+        Migrate -->|3. completed successfully| API
+        RabbitMQ -->|2. healthy| API
+        RabbitMQ -->|2. healthy| Parser
+    end
+
+    subgraph Processing["Document processing"]
+        Client["4. Client<br/>send PDF"]
+        API["5. Go API<br/>POST /upload"]
+        Validate["6. Validate tenant<br/>and PDF"]
+        Storage[("7. Shared uploads volume<br/>/var/lib/rag/uploads")]
+        Event["8. document.process<br/>event"]
+        Parser["9. Parser worker<br/>consume and ACK"]
+
+        Client -->|multipart PDF + X-Tenant-ID| API
+        API --> Validate
+        Validate -->|store PDF| Storage
+        Validate -->|create document and task| Postgres
+        Validate -->|publish| Event
+        Event --> RabbitMQ
+        RabbitMQ -->|consume| Parser
+        Storage -.->|same file path available| Parser
+    end
+```
+
+Start at `START HERE`: run Docker Compose, wait for the dependencies and migrations, then send the PDF to the healthy API. The API persists the document and task, publishes the event, and the parser consumes and acknowledges it.
+
+The API validates the request, stores the PDF, creates the document and task records, and publishes a `document.process` event. The parser consumes and acknowledges the event, while the shared volume makes the uploaded file available to both containers.
+
 ## Prerequisites
 
 For the complete acceptance flow, install:
