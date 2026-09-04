@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rag-config
+data:
+  HTTP_ADDR: ":8080"
+  RABBITMQ_EXCHANGE: rag.events
+  RABBITMQ_QUEUE: document-processing
+  RABBITMQ_ROUTING_KEY: document.process
+  UPLOAD_DIR: /var/lib/rag/uploads
+  MAX_UPLOAD_BYTES: "26214400"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rag-uploads
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 10Gi

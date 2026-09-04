@@ -16,6 +16,34 @@ The Docker Compose stack is intended for local development and acceptance testin
 
 The Compose credentials `rag/rag` are development-only credentials for this local stack. They are not production configuration. The API and parser use the internal service URLs `postgres:5432` and `rabbitmq:5672`; from the host, PostgreSQL is available on port `5432`, RabbitMQ AMQP on port `5672`, RabbitMQ management on port `15672`, and the API on port `8080`.
 
+## Kubernetes Deployment
+
+The Kubernetes manifests deploy the API and parser independently. The API is exposed internally as `rag-api:8080`, and both workloads share uploads at `/var/lib/rag/uploads`.
+
+Before applying the manifests, create the pre-created Secret `rag-secrets` with exactly these keys:
+
+- `DATABASE_URL`
+- `RABBITMQ_URL`
+
+Use shell variables for the secret values. Do not print or commit the values:
+
+```text
+kubectl create secret generic rag-secrets \
+  --from-literal=DATABASE_URL="$DATABASE_URL" \
+  --from-literal=RABBITMQ_URL="$RABBITMQ_URL"
+```
+
+Validate the manifests with a client-side dry run before applying them. The dry run does not create resources:
+
+```text
+kubectl apply --dry-run=client -f deployments/k8s/
+kubectl apply -f deployments/k8s/
+```
+
+The workloads use the development images `rag-api:dev` and `rag-parser:dev`. The API exposes `/readyz` and `/healthz` probes and is served through a `ClusterIP` Service.
+
+The `rag-uploads` PVC requests `ReadWriteMany` and requires a StorageClass that supports RWX. If shared RWX storage is unavailable, the API and parser must not rely on node-local storage for shared uploads. Production object storage is the next evolution.
+
 ## Project Flow
 
 ```mermaid
