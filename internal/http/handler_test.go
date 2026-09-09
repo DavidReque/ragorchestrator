@@ -11,12 +11,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"ragorchestrator/internal/document"
-	"ragorchestrator/internal/queue"
 	"ragorchestrator/internal/storage"
 	"ragorchestrator/internal/store"
 )
@@ -27,11 +25,10 @@ type serviceRepository struct {
 	active          bool
 	tenantErr       error
 	createErr       error
-	queuedErr       error
-	failedErr       error
 	tenantCalls     int
 	createdDocument store.Document
 	createdTask     store.Task
+	outboxEvent     store.OutboxEvent
 }
 
 var _ store.Repository = (*serviceRepository)(nil)
@@ -41,18 +38,11 @@ func (r *serviceRepository) TenantIsActive(context.Context, uuid.UUID) (bool, er
 	return r.active, r.tenantErr
 }
 
-func (r *serviceRepository) CreateDocumentAndTask(_ context.Context, doc store.Document, task store.Task) error {
+func (r *serviceRepository) CreateDocumentTaskAndOutbox(_ context.Context, doc store.Document, task store.Task, event store.OutboxEvent) error {
 	r.createdDocument = doc
 	r.createdTask = task
+	r.outboxEvent = event
 	return r.createErr
-}
-
-func (r *serviceRepository) MarkQueued(context.Context, uuid.UUID, uuid.UUID, time.Time) error {
-	return r.queuedErr
-}
-
-func (r *serviceRepository) MarkFailed(context.Context, uuid.UUID, uuid.UUID, string) error {
-	return r.failedErr
 }
 
 func (*serviceRepository) Ping(context.Context) error { return nil }
@@ -76,20 +66,6 @@ func (s *serviceStorage) SavePDF(_ context.Context, _ io.Reader, _, _ string, _ 
 }
 
 func (*serviceStorage) Delete(context.Context, string) error { return nil }
-
-type servicePublisher struct {
-	publishErr  error
-	publishCall int
-}
-
-var _ queue.Publisher = (*servicePublisher)(nil)
-
-func (p *servicePublisher) PublishDocumentProcess(context.Context, queue.ProcessEvent) error {
-	p.publishCall++
-	return p.publishErr
-}
-
-func (*servicePublisher) Ping(context.Context) error { return nil }
 
 type healthRepository struct {
 	pingErr   error
@@ -118,15 +94,13 @@ func successfulHandlerService() (*document.Service, *serviceRepository) {
 		SizeBytes:      13,
 		ChecksumSHA256: "checksum",
 	}}
-	publisher := &servicePublisher{}
-	return document.NewService(repo, fileStorage, publisher, time.Now), repo
+	return document.NewService(repo, fileStorage), repo
 }
 
-func handlerServiceWithErrors() (*document.Service, *serviceRepository, *serviceStorage, *servicePublisher) {
+func handlerServiceWithErrors() (*document.Service, *serviceRepository, *serviceStorage) {
 	repo := &serviceRepository{active: true}
 	fileStorage := &serviceStorage{stored: storage.StoredFile{Path: "/uploads/file.pdf"}}
-	publisher := &servicePublisher{}
-	return document.NewService(repo, fileStorage, publisher, time.Now), repo, fileStorage, publisher
+	return document.NewService(repo, fileStorage), repo, fileStorage
 }
 
 func healthyRepo() *healthRepository { return &healthRepository{} }
@@ -234,13 +208,13 @@ func TestUploadRejectsInvalidRequests(t *testing.T) {
 func TestUploadMapsServiceErrors(t *testing.T) {
 	tests := []struct {
 		name       string
-		configure  func(*serviceRepository, *serviceStorage, *servicePublisher)
+		configure  func(*serviceRepository, *serviceStorage)
 		wantStatus int
 		wantError  string
 	}{
 		{
 			name: "invalid PDF",
-			configure: func(_ *serviceRepository, fileStorage *serviceStorage, _ *servicePublisher) {
+			configure: func(_ *serviceRepository, fileStorage *serviceStorage) {
 				fileStorage.saveErr = fmt.Errorf("%w: signature", storage.ErrInvalidPDF)
 			},
 			wantStatus: http.StatusBadRequest,
@@ -248,7 +222,7 @@ func TestUploadMapsServiceErrors(t *testing.T) {
 		},
 		{
 			name: "size exceeded",
-			configure: func(_ *serviceRepository, fileStorage *serviceStorage, _ *servicePublisher) {
+			configure: func(_ *serviceRepository, fileStorage *serviceStorage) {
 				fileStorage.saveErr = fmt.Errorf("%w: limit", storage.ErrSizeExceeded)
 			},
 			wantStatus: http.StatusRequestEntityTooLarge,
@@ -256,7 +230,7 @@ func TestUploadMapsServiceErrors(t *testing.T) {
 		},
 		{
 			name: "inactive tenant",
-			configure: func(repo *serviceRepository, _ *serviceStorage, _ *servicePublisher) {
+			configure: func(repo *serviceRepository, _ *serviceStorage) {
 				repo.active = false
 			},
 			wantStatus: http.StatusNotFound,
@@ -264,7 +238,7 @@ func TestUploadMapsServiceErrors(t *testing.T) {
 		},
 		{
 			name: "dependency error",
-			configure: func(repo *serviceRepository, _ *serviceStorage, _ *servicePublisher) {
+			configure: func(repo *serviceRepository, _ *serviceStorage) {
 				repo.tenantErr = errors.New("database down")
 			},
 			wantStatus: http.StatusServiceUnavailable,
@@ -274,8 +248,8 @@ func TestUploadMapsServiceErrors(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			service, repo, fileStorage, publisher := handlerServiceWithErrors()
-			test.configure(repo, fileStorage, publisher)
+			service, repo, fileStorage := handlerServiceWithErrors()
+			test.configure(repo, fileStorage)
 			body, contentType := multipartBody(t, "file", "report.pdf", "%PDF-1.7\nbody")
 			req := newUploadRequest(t, body, contentType, testTenantID.String())
 			response := httptest.NewRecorder()

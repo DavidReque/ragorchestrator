@@ -64,6 +64,9 @@ services:
       RABBITMQ_ROUTING_KEY: document.process
       UPLOAD_DIR: /var/lib/rag/uploads
       MAX_UPLOAD_BYTES: "26214400"
+      OUTBOX_POLL_INTERVAL: 1s
+      OUTBOX_BATCH_SIZE: "10"
+      OUTBOX_LEASE: 30s
     ports:
       - "8080:8080"
     volumes:

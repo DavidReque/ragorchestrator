@@ -141,7 +141,59 @@ func TestNewRabbitPublisherDeclaresDurableTopologyAndPublishesPersistently(t *te
 	}
 }
 
-func TestPublishDocumentProcessReturnsErrorAfterExternalConnectionClose(t *testing.T) {
+func TestEnsureConnectedRejectsClosedPublisher(t *testing.T) {
+	publisher := &rabbitPublisher{publishSlots: make(chan struct{}, 1)}
+
+	err := publisher.ensureConnected(context.Background())
+
+	require.Error(t, err)
+}
+
+func TestPublishDocumentProcessReturnsErrorWhenRecoveryFails(t *testing.T) {
+	url := requireRabbitMQ(t)
+	exchange, queue, routingKey := newTestTopology(t)
+	publisher, err := NewRabbitPublisher(context.Background(), url, exchange, queue, routingKey)
+	require.NoError(t, err)
+	closer, ok := publisher.(interface{ Close() error })
+	require.True(t, ok)
+	t.Cleanup(func() { _ = closer.Close() })
+	rabbitPublisher := publisher.(*rabbitPublisher)
+	require.NoError(t, rabbitPublisher.connection.Close())
+	rabbitPublisher.url = "amqp://rag:rag@localhost:1/"
+
+	event := ProcessEvent{
+		EventType:   routingKey,
+		Version:     1,
+		TaskID:      uuid.New(),
+		DocumentID:  uuid.New(),
+		TenantID:    uuid.New(),
+		StoragePath: "/uploads/a.pdf",
+	}
+	require.Error(t, publisher.PublishDocumentProcess(context.Background(), event))
+	require.Error(t, publisher.PublishDocumentProcess(context.Background(), event), "publish slot must be released after a failed recovery so later attempts are not blocked")
+}
+
+func TestRabbitPublisherDoesNotReopenAfterClose(t *testing.T) {
+	url := requireRabbitMQ(t)
+	exchange, queue, routingKey := newTestTopology(t)
+	publisher, err := NewRabbitPublisher(context.Background(), url, exchange, queue, routingKey)
+	require.NoError(t, err)
+	closer, ok := publisher.(interface{ Close() error })
+	require.True(t, ok)
+	require.NoError(t, closer.Close())
+
+	err = publisher.PublishDocumentProcess(context.Background(), ProcessEvent{
+		EventType:   routingKey,
+		Version:     1,
+		TaskID:      uuid.New(),
+		DocumentID:  uuid.New(),
+		TenantID:    uuid.New(),
+		StoragePath: "/uploads/a.pdf",
+	})
+	require.ErrorContains(t, err, "closed")
+}
+
+func TestRabbitPublisherPingReopensAfterConnectionClose(t *testing.T) {
 	url := requireRabbitMQ(t)
 	exchange, queue, routingKey := newTestTopology(t)
 	publisher, err := NewRabbitPublisher(context.Background(), url, exchange, queue, routingKey)
@@ -152,13 +204,66 @@ func TestPublishDocumentProcessReturnsErrorAfterExternalConnectionClose(t *testi
 	rabbitPublisher := publisher.(*rabbitPublisher)
 	require.NoError(t, rabbitPublisher.connection.Close())
 
-	err = publisher.PublishDocumentProcess(context.Background(), ProcessEvent{
+	require.NoError(t, publisher.Ping(context.Background()))
+}
+
+func TestRabbitPublisherRepublishesAfterConnectionClose(t *testing.T) {
+	url := requireRabbitMQ(t)
+	exchange, queue, routingKey := newTestTopology(t)
+	publisher, err := NewRabbitPublisher(context.Background(), url, exchange, queue, routingKey)
+	require.NoError(t, err)
+	closer, ok := publisher.(interface{ Close() error })
+	require.True(t, ok)
+	t.Cleanup(func() { _ = closer.Close() })
+
+	first := ProcessEvent{
 		EventType:   routingKey,
 		Version:     1,
 		TaskID:      uuid.New(),
 		DocumentID:  uuid.New(),
 		TenantID:    uuid.New(),
 		StoragePath: "/uploads/a.pdf",
-	})
-	require.Error(t, err)
+	}
+	require.NoError(t, publisher.PublishDocumentProcess(context.Background(), first))
+
+	rabbitPublisher := publisher.(*rabbitPublisher)
+	require.NoError(t, rabbitPublisher.connection.Close())
+
+	require.Eventually(t, func() bool {
+		conn, err := amqp091.Dial(url)
+		if err != nil {
+			return false
+		}
+		return conn.Close() == nil
+	}, 5*time.Second, 100*time.Millisecond, "RabbitMQ did not accept a new connection")
+
+	second := ProcessEvent{
+		EventType:   routingKey,
+		Version:     1,
+		TaskID:      uuid.New(),
+		DocumentID:  uuid.New(),
+		TenantID:    uuid.New(),
+		StoragePath: "/uploads/b.pdf",
+	}
+	require.NoError(t, publisher.PublishDocumentProcess(context.Background(), second))
+
+	conn, err := amqp091.Dial(url)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	channel, err := conn.Channel()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = channel.Close() })
+
+	deliveries, err := channel.Consume(queue, "", true, false, false, false, nil)
+	require.NoError(t, err)
+	for _, expected := range []ProcessEvent{first, second} {
+		select {
+		case delivery := <-deliveries:
+			require.Equal(t, uint8(amqp091.Persistent), delivery.DeliveryMode)
+			require.Equal(t, "application/json", delivery.ContentType)
+			require.JSONEq(t, mustJSON(t, expected), string(delivery.Body))
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for republished event")
+		}
+	}
 }

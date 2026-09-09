@@ -14,6 +14,7 @@ import (
 	"ragorchestrator/internal/config"
 	"ragorchestrator/internal/document"
 	httpapi "ragorchestrator/internal/http"
+	"ragorchestrator/internal/outbox"
 	"ragorchestrator/internal/queue"
 	"ragorchestrator/internal/storage"
 	"ragorchestrator/internal/store"
@@ -26,6 +27,11 @@ type publisherCloser interface {
 
 type repositoryCloser interface {
 	Close()
+}
+
+// dispatcherRunner is implemented by the outbox dispatcher: Run blocks until ctx is cancelled and returns the terminal error of the polling loop.
+type dispatcherRunner interface {
+	Run(ctx context.Context) error
 }
 
 func main() {
@@ -49,9 +55,12 @@ func run() (runErr error) {
 	}
 
 	var publisherResource publisherCloser
-	// We use a deferred function to ensure that resources are closed properly, even if an error occurs during the execution of the run function. The deferred function checks if there was an error during the execution of the run function (runErr) and attempts to close the publisher and repository resources. If closing the resources results in an error and there was no previous error (runErr is nil), it sets runErr to the error from closing the resources. This ensures that any errors encountered while closing resources are reported back to the caller of the run function.
+	var dispatcherErrCh <-chan error
+	var cancelDispatcher context.CancelFunc
+	// We use a deferred function to ensure that resources are closed properly, even if an error occurs during the execution of the run function. The deferred function first stops and waits for the outbox dispatcher (so it terminates before its dependencies disappear) and then closes the publisher and repository resources. If closing results in an error and there was no previous error (runErr is nil), it sets runErr to the error from closing the resources.
 	defer func() {
-		if err := closeResources(publisherResource, repo); runErr == nil {
+		// The deferred function checks if the dispatcherErrCh and cancelDispatcher are not nil before calling awaitDispatcherAndCloseResources. This ensures that we only attempt to cancel and wait for the dispatcher if it was actually started. If the dispatcher was never started (due to an earlier error), we skip this step and proceed to close the publisher and repository resources directly.
+		if err := awaitDispatcherAndCloseResources(dispatcherErrCh, cancelDispatcher, publisherResource, repo); runErr == nil {
 			runErr = err
 		}
 	}()
@@ -72,12 +81,30 @@ func run() (runErr error) {
 	}
 
 	fileStorage := storage.NewLocalStorage(cfg.UploadDir)
-	service := document.NewService(repo, fileStorage, publisher, nil)
+	service := document.NewService(repo, fileStorage)
 	handler := httpapi.NewHandler(service, repo, publisher)
+
+	dispatcher, err := outbox.NewDispatcher(repo, publisher, outbox.Config{
+		PollInterval: cfg.OutboxPollInterval,
+		BatchSize:    cfg.OutboxBatchSize,
+		Lease:        cfg.OutboxLease,
+		RetryBase:    time.Second,
+		RetryMax:     time.Minute,
+		Clock:        time.Now,
+	})
+	if err != nil {
+		return fmt.Errorf("create outbox dispatcher: %w", err)
+	}
+
 	server := &http.Server{
 		Addr:    cfg.HTTPAddr,
 		Handler: handler,
 	}
+
+	// The dispatcher runs in a background goroutine so it never blocks API startup. Its context is cancelled during shutdown, and a transient polling failure is captured in the buffered channel instead of shutting the API down.
+	dispatcherCtx, cancel := context.WithCancel(context.Background())
+	cancelDispatcher = cancel
+	dispatcherErrCh = runDispatcher(dispatcherCtx, dispatcher)
 
 	// Start the server in a separate goroutine and listen for errors or shutdown signals. The server is started in a goroutine to allow the main function to continue executing and listen for shutdown signals. A channel (serveErrCh) is used to capture any errors that occur while starting the server. Another channel (signalCh) is used to listen for OS signals (SIGINT and SIGTERM) that indicate a request to shut down the server. The select statement waits for either an error from the server or a shutdown signal, and then initiates a graceful shutdown of the server with a timeout context.
 	serveErrCh := make(chan error, 1)
@@ -100,6 +127,13 @@ func run() (runErr error) {
 	case <-signalCh:
 	}
 
+	// Shutdown order: cancel the dispatcher first, then shut the HTTP server
+	// down with the existing timeout. The deferred cleanup waits for the
+	// dispatcher goroutine to return before closing the publisher and
+	// repository.
+	if cancelDispatcher != nil {
+		cancelDispatcher()
+	}
 	shutdownContext, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	shutdownErr := server.Shutdown(shutdownContext)
 	cancel()
@@ -110,6 +144,31 @@ func run() (runErr error) {
 		return fmt.Errorf("shutdown API: %w", shutdownErr)
 	}
 	return nil
+}
+
+// runDispatcher starts the dispatcher in a background goroutine bound to ctx and returns a buffered channel that receives the dispatcher's terminal error exactly once. The channel capacity of one lets the goroutine finish without a reader, so a transient polling failure never blocks or shuts down the API.
+func runDispatcher(ctx context.Context, dispatcher dispatcherRunner) <-chan error {
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- dispatcher.Run(ctx)
+	}()
+	return errCh
+}
+
+// awaitDispatcherAndCloseResources cancels the dispatcher, waits for its goroutine to return, and only then closes the publisher and repository. It tolerates a dispatcher that was never started (nil channel and cancel function) so early configuration or connection failures still close the remaining resources.
+func awaitDispatcherAndCloseResources(dispatcherErrCh <-chan error, cancelDispatcher context.CancelFunc, publisher publisherCloser, repo repositoryCloser) error {
+	if cancelDispatcher != nil {
+		cancelDispatcher()
+	}
+	var dispatcherErr error
+	if dispatcherErrCh != nil {
+		dispatcherErr = <-dispatcherErrCh
+	}
+	firstErr := closeResources(publisher, repo)
+	if firstErr == nil {
+		firstErr = dispatcherErr
+	}
+	return firstErr
 }
 
 // closeResources attempts to close the publisher and repository resources, returning the first error encountered, if any. It checks if the publisher and repository are not nil before attempting to close them. If an error occurs while closing the publisher, it is stored in firstErr. The function returns firstErr, which will be nil if no errors occurred during the closing of resources.

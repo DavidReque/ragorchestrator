@@ -2,6 +2,7 @@ package document
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -23,7 +24,6 @@ var (
 	ErrInvalidPDF     = errors.New("invalid PDF")
 	ErrSizeExceeded   = errors.New("PDF exceeds maximum size")
 	ErrPersistence    = errors.New("document persistence failed")
-	ErrPublication    = errors.New("document publication failed")
 )
 
 type UploadResult struct {
@@ -34,21 +34,14 @@ type UploadResult struct {
 }
 
 type Service struct {
-	repo      store.Repository
-	storage   storage.Storage
-	publisher queue.Publisher
-	clock     func() time.Time
+	repo    store.Repository
+	storage storage.Storage
 }
 
-func NewService(repo store.Repository, fileStorage storage.Storage, publisher queue.Publisher, clock func() time.Time) *Service {
-	if clock == nil {
-		clock = time.Now
-	}
+func NewService(repo store.Repository, fileStorage storage.Storage) *Service {
 	return &Service{
-		repo:      repo,
-		storage:   fileStorage,
-		publisher: publisher,
-		clock:     clock,
+		repo:    repo,
+		storage: fileStorage,
 	}
 }
 
@@ -97,29 +90,30 @@ func (s *Service) Upload(ctx context.Context, tenantID uuid.UUID, src io.Reader,
 		TenantID:   tenantID,
 		DocumentID: documentID,
 		TaskType:   "document.parse",
-		Status:     store.TaskStatusPending,
-	}
-
-	if err := s.repo.CreateDocumentAndTask(ctx, document, task); err != nil {
-		return UploadResult{}, fmt.Errorf("%w: create document and task: %w", ErrPersistence, err)
+		Status:     store.TaskStatusQueued,
 	}
 
 	event := queue.ProcessEvent{
 		EventType:   "document.process",
 		Version:     1,
-		TaskID:      task.ID,
-		DocumentID:  document.ID,
+		TaskID:      taskID,
+		DocumentID:  documentID,
 		TenantID:    tenantID,
 		StoragePath: stored.Path,
 	}
-	if err := s.publisher.PublishDocumentProcess(ctx, event); err != nil {
-		s.markFailed(ctx, task.ID, document.ID, truncateFailureMessage(err.Error()))
-		return UploadResult{}, fmt.Errorf("%w: publish document process event: %w", ErrPublication, err)
+	payload, err := json.Marshal(event)
+	if err != nil {
+		return UploadResult{}, fmt.Errorf("%w: marshal outbox event: %w", ErrPersistence, err)
 	}
 
-	if err := s.repo.MarkQueued(ctx, task.ID, document.ID, s.clock()); err != nil {
-		s.markFailed(ctx, task.ID, document.ID, truncateFailureMessage(err.Error()))
-		return UploadResult{}, fmt.Errorf("%w: mark queued: %w", ErrPersistence, err)
+	outboxEvent := store.OutboxEvent{
+		ID:        uuid.New(),
+		TaskID:    taskID,
+		EventType: event.EventType,
+		Payload:   payload,
+	}
+	if err := s.repo.CreateDocumentTaskAndOutbox(ctx, document, task, outboxEvent); err != nil {
+		return UploadResult{}, fmt.Errorf("%w: create document, task, and outbox event: %w", ErrPersistence, err)
 	}
 
 	cleanup = false
@@ -135,20 +129,4 @@ func (s *Service) deleteStoredFile(ctx context.Context, path string) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reconciliationTimeout)
 	defer cancel()
 	_ = s.storage.Delete(cleanupCtx, path)
-}
-
-func (s *Service) markFailed(ctx context.Context, taskID, documentID uuid.UUID, message string) {
-	reconciliationCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reconciliationTimeout)
-	defer cancel()
-	_ = s.repo.MarkFailed(reconciliationCtx, taskID, documentID, message)
-}
-
-func truncateFailureMessage(message string) string {
-	const maxFailureMessageCodePoints = 1024
-
-	runes := []rune(message)
-	if len(runes) > maxFailureMessageCodePoints {
-		return string(runes[:maxFailureMessageCodePoints])
-	}
-	return message
 }

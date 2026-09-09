@@ -4,17 +4,21 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"time"
 )
 
 type Config struct {
-	HTTPAddr         string
-	DatabaseURL      string
-	RabbitMQURL      string
-	RabbitMQExchange string
-	RabbitMQQueue    string
-	RabbitMQKey      string
-	UploadDir        string
-	MaxUploadBytes   int64
+	HTTPAddr           string
+	DatabaseURL        string
+	RabbitMQURL        string
+	RabbitMQExchange   string
+	RabbitMQQueue      string
+	RabbitMQKey        string
+	UploadDir          string
+	MaxUploadBytes     int64
+	OutboxPollInterval time.Duration
+	OutboxBatchSize    int
+	OutboxLease        time.Duration
 }
 
 func Load() (Config, error) {
@@ -41,14 +45,54 @@ func Load() (Config, error) {
 		maxUploadBytes = parsed
 	}
 
+	outboxPollInterval, err := loadPositiveDuration("OUTBOX_POLL_INTERVAL", time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+
+	outboxLease, err := loadPositiveDuration("OUTBOX_LEASE", 30*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+
+	outboxBatchSize := 10
+	if text, set := os.LookupEnv("OUTBOX_BATCH_SIZE"); set {
+		parsed, err := strconv.Atoi(text)
+		if err != nil {
+			return Config{}, fmt.Errorf("parse OUTBOX_BATCH_SIZE: %w", err)
+		}
+		if parsed <= 0 {
+			return Config{}, fmt.Errorf("OUTBOX_BATCH_SIZE must be greater than zero")
+		}
+		outboxBatchSize = parsed
+	}
+
 	return Config{
-		HTTPAddr:         httpAddr,
-		DatabaseURL:      os.Getenv("DATABASE_URL"),
-		RabbitMQURL:      os.Getenv("RABBITMQ_URL"),
-		RabbitMQExchange: os.Getenv("RABBITMQ_EXCHANGE"),
-		RabbitMQQueue:    os.Getenv("RABBITMQ_QUEUE"),
-		RabbitMQKey:      rabbitMQKey,
-		UploadDir:        os.Getenv("UPLOAD_DIR"),
-		MaxUploadBytes:   maxUploadBytes,
+		HTTPAddr:           httpAddr,
+		DatabaseURL:        os.Getenv("DATABASE_URL"),
+		RabbitMQURL:        os.Getenv("RABBITMQ_URL"),
+		RabbitMQExchange:   os.Getenv("RABBITMQ_EXCHANGE"),
+		RabbitMQQueue:      os.Getenv("RABBITMQ_QUEUE"),
+		RabbitMQKey:        rabbitMQKey,
+		UploadDir:          os.Getenv("UPLOAD_DIR"),
+		MaxUploadBytes:     maxUploadBytes,
+		OutboxPollInterval: outboxPollInterval,
+		OutboxBatchSize:    outboxBatchSize,
+		OutboxLease:        outboxLease,
 	}, nil
+}
+
+func loadPositiveDuration(name string, fallback time.Duration) (time.Duration, error) {
+	text, set := os.LookupEnv(name)
+	if !set {
+		return fallback, nil
+	}
+	parsed, err := time.ParseDuration(text)
+	if err != nil {
+		return 0, fmt.Errorf("parse %s: %w", name, err)
+	}
+	if parsed <= 0 {
+		return 0, fmt.Errorf("%s must be greater than zero", name)
+	}
+	return parsed, nil
 }

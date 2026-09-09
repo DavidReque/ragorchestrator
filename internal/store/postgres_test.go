@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -54,25 +53,39 @@ func TestMain(m *testing.M) {
 }
 
 func ensureTestSchema(ctx context.Context) error {
-	var exists bool
-	if err := testPool.QueryRow(ctx, `SELECT to_regclass('public.tenants') IS NOT NULL`).Scan(&exists); err != nil {
+	var tenantsExists, outboxExists bool
+	if err := testPool.QueryRow(ctx, `
+		SELECT
+			to_regclass('public.tenants') IS NOT NULL,
+			to_regclass('public.outbox_events') IS NOT NULL`).
+		Scan(&tenantsExists, &outboxExists); err != nil {
 		return err
-	}
-	if exists {
-		return nil
 	}
 
 	_, filename, _, ok := runtime.Caller(0)
 	if !ok {
 		return fmt.Errorf("locate postgres_test.go")
 	}
-	migrationPath := filepath.Join(filepath.Dir(filename), "..", "..", "db", "migrations", "000001_init.up.sql")
-	migration, err := os.ReadFile(migrationPath)
-	if err != nil {
-		return fmt.Errorf("read initial migration: %w", err)
+	migrationsDir := filepath.Join(filepath.Dir(filename), "..", "..", "db", "migrations")
+	if !tenantsExists {
+		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000001_init.up.sql"))
+		if err != nil {
+			return fmt.Errorf("read initial migration: %w", err)
+		}
+		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
+			return err
+		}
 	}
-	_, err = testPool.Exec(ctx, string(migration))
-	return err
+	if !outboxExists {
+		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000002_outbox.up.sql"))
+		if err != nil {
+			return fmt.Errorf("read outbox migration: %w", err)
+		}
+		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func newPostgresRepository(t *testing.T) *PostgresRepository {
@@ -83,7 +96,7 @@ func newPostgresRepository(t *testing.T) *PostgresRepository {
 	return repo
 }
 
-func insertActiveTenant(t *testing.T, _ Repository) uuid.UUID {
+func insertActiveTenant(t *testing.T) uuid.UUID {
 	t.Helper()
 	id := uuid.New()
 	_, err := testPool.Exec(context.Background(),
@@ -112,25 +125,34 @@ func insertInactiveTenant(t *testing.T) uuid.UUID {
 func newPendingDocument(tenantID uuid.UUID) Document {
 	id := uuid.New()
 	return Document{
-		ID:                id,
-		TenantID:          tenantID,
-		OriginalFilename:  "report.pdf",
-		ContentType:       "application/pdf",
-		StoragePath:       "/uploads/" + id.String() + ".pdf",
-		SizeBytes:         12,
-		ChecksumSHA256:    strings.Repeat("a", 64),
-		Status:            DocumentStatusPending,
+		ID:               id,
+		TenantID:         tenantID,
+		OriginalFilename: "report.pdf",
+		ContentType:      "application/pdf",
+		StoragePath:      "/uploads/" + id.String() + ".pdf",
+		SizeBytes:        12,
+		ChecksumSHA256:   strings.Repeat("a", 64),
+		Status:           DocumentStatusPending,
 	}
 }
 
-func newPendingTask(tenantID, documentID uuid.UUID) Task {
+func newQueuedTask(tenantID, documentID uuid.UUID) Task {
 	return Task{
 		ID:         uuid.New(),
 		TenantID:   tenantID,
 		DocumentID: documentID,
 		TaskType:   "document.parse",
-		Status:     TaskStatusPending,
+		Status:     TaskStatusQueued,
 		Attempts:   0,
+	}
+}
+
+func newOutboxEvent(taskID uuid.UUID) OutboxEvent {
+	return OutboxEvent{
+		ID:        uuid.New(),
+		TaskID:    taskID,
+		EventType: "document.process",
+		Payload:   []byte(`{"task_id":"` + taskID.String() + `"}`),
 	}
 }
 
@@ -150,35 +172,105 @@ func repositoryHasTask(t *testing.T, id uuid.UUID) bool {
 	return exists
 }
 
-func createPendingRecords(t *testing.T, repo *PostgresRepository) (Document, Task) {
+func createQueuedOutboxRecords(t *testing.T, repo *PostgresRepository) (Document, Task, OutboxEvent) {
 	t.Helper()
-	tenantID := insertActiveTenant(t, repo)
+	tenantID := insertActiveTenant(t)
 	document := newPendingDocument(tenantID)
-	task := newPendingTask(tenantID, document.ID)
-	require.NoError(t, repo.CreateDocumentAndTask(context.Background(), document, task))
-	return document, task
+	task := newQueuedTask(tenantID, document.ID)
+	event := newOutboxEvent(task.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(context.Background(), document, task, event))
+	return document, task, event
 }
 
-func TestCreateDocumentAndTaskIsAtomic(t *testing.T) {
-	repo := newPostgresRepository(t)
-	tenantID := insertActiveTenant(t, repo)
-	document := newPendingDocument(tenantID)
-	task := newPendingTask(tenantID, document.ID)
+func assertOutboxStatusAndLease(t *testing.T, eventID uuid.UUID, expectedStatus string, leaseExpected bool) {
+	t.Helper()
+	var status string
+	var leaseSet bool
+	err := testPool.QueryRow(context.Background(),
+		`SELECT status, locked_until IS NOT NULL FROM outbox_events WHERE id = $1`, eventID).
+		Scan(&status, &leaseSet)
+	require.NoError(t, err)
+	require.Equal(t, expectedStatus, status)
+	require.Equal(t, leaseExpected, leaseSet)
+}
 
-	require.NoError(t, repo.CreateDocumentAndTask(context.Background(), document, task))
+func TestCreateDocumentTaskAndOutboxIsAtomic(t *testing.T) {
+	repo := newPostgresRepository(t)
+	tenantID := insertActiveTenant(t)
+	document := newPendingDocument(tenantID)
+	task := newQueuedTask(tenantID, document.ID)
+	event := newOutboxEvent(task.ID)
+
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(
+		context.Background(), document, task, event,
+	))
 	require.True(t, repositoryHasDocument(t, document.ID))
 	require.True(t, repositoryHasTask(t, task.ID))
+	var status string
+	require.NoError(t, testPool.QueryRow(context.Background(),
+		`SELECT status FROM outbox_events WHERE id = $1`, event.ID).Scan(&status))
+	require.Equal(t, "pending", status)
 }
 
-func TestCreateDocumentAndTaskRollsBackDocumentWhenTaskInsertFails(t *testing.T) {
+func TestCreateDocumentTaskAndOutboxRollsBackAllRows(t *testing.T) {
 	repo := newPostgresRepository(t)
-	tenantID := insertActiveTenant(t, repo)
+	tenantID := insertActiveTenant(t)
 	document := newPendingDocument(tenantID)
-	task := newPendingTask(tenantID, uuid.New())
+	task := newQueuedTask(tenantID, uuid.New())
+	event := newOutboxEvent(task.ID)
 
-	require.Error(t, repo.CreateDocumentAndTask(context.Background(), document, task))
+	require.Error(t, repo.CreateDocumentTaskAndOutbox(
+		context.Background(), document, task, event,
+	))
 	require.False(t, repositoryHasDocument(t, document.ID))
 	require.False(t, repositoryHasTask(t, task.ID))
+}
+
+func TestClaimOutboxEventsSetsLeaseAndIncrementsAttempts(t *testing.T) {
+	repo := newPostgresRepository(t)
+	_, task, event := createQueuedOutboxRecords(t, repo)
+
+	messages, err := repo.ClaimOutboxEvents(context.Background(), time.Now().UTC(), 30*time.Second, 1)
+	require.NoError(t, err)
+	require.Len(t, messages, 1)
+	require.Equal(t, event.ID, messages[0].ID)
+	require.Equal(t, task.ID, messages[0].TaskID)
+	require.Equal(t, 1, messages[0].Attempts)
+	assertOutboxStatusAndLease(t, event.ID, "processing", true)
+}
+
+func TestClaimOutboxEventsReclaimsExpiredLease(t *testing.T) {
+	repo := newPostgresRepository(t)
+	_, _, event := createQueuedOutboxRecords(t, repo)
+	_, err := testPool.Exec(context.Background(),
+		`UPDATE outbox_events SET status = 'processing', attempts = 1, locked_until = NOW() - INTERVAL '1 second' WHERE id = $1`, event.ID)
+	require.NoError(t, err)
+
+	messages, err := repo.ClaimOutboxEvents(context.Background(), time.Now().UTC(), time.Second, 1)
+	require.NoError(t, err)
+	require.Len(t, messages, 1)
+	require.Equal(t, 2, messages[0].Attempts)
+}
+
+func TestMarkOutboxPublishedIsConditional(t *testing.T) {
+	repo := newPostgresRepository(t)
+	_, _, event := createQueuedOutboxRecords(t, repo)
+	require.Error(t, repo.MarkOutboxPublished(context.Background(), event.ID, time.Now().UTC()))
+}
+
+func TestRescheduleOutboxEventClearsLease(t *testing.T) {
+	repo := newPostgresRepository(t)
+	_, _, event := createQueuedOutboxRecords(t, repo)
+	_, err := repo.ClaimOutboxEvents(context.Background(), time.Now().UTC(), time.Minute, 1)
+	require.NoError(t, err)
+
+	next := time.Now().UTC().Add(time.Minute)
+	require.NoError(t, repo.RescheduleOutboxEvent(context.Background(), event.ID, next, strings.Repeat("界", 2048)))
+	assertOutboxStatusAndLease(t, event.ID, "pending", false)
+	var lastError string
+	require.NoError(t, testPool.QueryRow(context.Background(),
+		`SELECT last_error FROM outbox_events WHERE id = $1`, event.ID).Scan(&lastError))
+	require.Len(t, []rune(lastError), maxErrorMessageLength)
 }
 
 func TestTenantIsActiveReturnsFalseForInactiveOrMissingTenant(t *testing.T) {
@@ -196,60 +288,9 @@ func TestTenantIsActiveReturnsFalseForInactiveOrMissingTenant(t *testing.T) {
 
 func TestTenantIsActiveReturnsTrueForActiveTenant(t *testing.T) {
 	repo := newPostgresRepository(t)
-	tenantID := insertActiveTenant(t, repo)
+	tenantID := insertActiveTenant(t)
 
 	active, err := repo.TenantIsActive(context.Background(), tenantID)
 	require.NoError(t, err)
 	require.True(t, active)
-}
-
-func TestMarkQueuedUpdatesTaskStateAndTimestamps(t *testing.T) {
-	repo := newPostgresRepository(t)
-	_, task := createPendingRecords(t, repo)
-	queuedAt := time.Date(2026, time.August, 21, 12, 30, 0, 0, time.UTC)
-
-	require.NoError(t, repo.MarkQueued(context.Background(), task.ID, task.DocumentID, queuedAt))
-
-	var status string
-	var persistedQueuedAt time.Time
-	var updatedAt time.Time
-	err := testPool.QueryRow(context.Background(),
-		`SELECT status, queued_at, updated_at FROM tasks WHERE id = $1`, task.ID).
-		Scan(&status, &persistedQueuedAt, &updatedAt)
-	require.NoError(t, err)
-	require.Equal(t, TaskStatusQueued, status)
-	require.True(t, queuedAt.Equal(persistedQueuedAt))
-	require.False(t, updatedAt.IsZero())
-}
-
-func TestMarkFailedUpdatesBothRecordsAndBoundsMessage(t *testing.T) {
-	repo := newPostgresRepository(t)
-	document, task := createPendingRecords(t, repo)
-	message := strings.Repeat("界", 2048)
-
-	require.NoError(t, repo.MarkFailed(context.Background(), task.ID, document.ID, message))
-
-	var documentStatus, documentError, taskStatus, taskError string
-	err := testPool.QueryRow(context.Background(),
-		`SELECT d.status, d.error_message, t.status, t.error_message
-		 FROM documents d JOIN tasks t ON t.document_id = d.id
-		 WHERE d.id = $1 AND t.id = $2`, document.ID, task.ID).
-		Scan(&documentStatus, &documentError, &taskStatus, &taskError)
-	require.NoError(t, err)
-	require.Equal(t, DocumentStatusFailed, documentStatus)
-	require.Equal(t, TaskStatusFailed, taskStatus)
-	require.Equal(t, 1024, utf8.RuneCountInString(documentError))
-	require.Equal(t, documentError, taskError)
-}
-
-func TestMarkFailedRollsBackWhenTaskDoesNotExist(t *testing.T) {
-	repo := newPostgresRepository(t)
-	document, _ := createPendingRecords(t, repo)
-
-	require.Error(t, repo.MarkFailed(context.Background(), uuid.New(), document.ID, "failure"))
-
-	var status string
-	err := testPool.QueryRow(context.Background(), `SELECT status FROM documents WHERE id = $1`, document.ID).Scan(&status)
-	require.NoError(t, err)
-	require.Equal(t, DocumentStatusPending, status)
 }

@@ -12,13 +12,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const maxErrorMessageLength = 1024
-
 type PostgresRepository struct {
 	pool *pgxpool.Pool
 }
 
+const maxErrorMessageLength = 1024
+
 var _ Repository = (*PostgresRepository)(nil)
+var _ OutboxRepository = (*PostgresRepository)(nil)
 
 // NewPostgresRepository creates a new PostgresRepository with a connection pool to the PostgreSQL database.
 func NewPostgresRepository(ctx context.Context, databaseURL string) (*PostgresRepository, error) {
@@ -63,10 +64,10 @@ func (r *PostgresRepository) TenantIsActive(ctx context.Context, tenantID uuid.U
 	return active, nil
 }
 
-func (r *PostgresRepository) CreateDocumentAndTask(ctx context.Context, document Document, task Task) error {
+func (r *PostgresRepository) CreateDocumentTaskAndOutbox(ctx context.Context, document Document, task Task, event OutboxEvent) error {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin document/task transaction: %w", err)
+		return fmt.Errorf("begin document/task/outbox transaction: %w", err)
 	}
 	defer tx.Rollback(ctx)
 
@@ -89,8 +90,8 @@ func (r *PostgresRepository) CreateDocumentAndTask(ctx context.Context, document
 	}
 
 	_, err = tx.Exec(ctx, `
-		INSERT INTO tasks (id, tenant_id, document_id, task_type, status, attempts)
-		VALUES ($1, $2, $3, $4, $5, $6)`,
+		INSERT INTO tasks (id, tenant_id, document_id, task_type, status, attempts, queued_at)
+		VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $5 = 'queued' THEN NOW() ELSE NULL END)`,
 		task.ID,
 		task.TenantID,
 		task.DocumentID,
@@ -102,63 +103,104 @@ func (r *PostgresRepository) CreateDocumentAndTask(ctx context.Context, document
 		return fmt.Errorf("insert task: %w", err)
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit document/task transaction: %w", err)
-	}
-	return nil
-}
-
-func (r *PostgresRepository) MarkQueued(ctx context.Context, taskID, documentID uuid.UUID, queuedAt time.Time) error {
-	result, err := r.pool.Exec(ctx, `
-		UPDATE tasks
-		SET status = $1, queued_at = $2, updated_at = NOW()
-		WHERE id = $3 AND document_id = $4`,
-		TaskStatusQueued, queuedAt, taskID, documentID)
+	_, err = tx.Exec(ctx, `
+		INSERT INTO outbox_events (id, task_id, event_type, payload, status, attempts)
+		VALUES ($1, $2, $3, $4, 'pending', 0)`,
+		event.ID,
+		event.TaskID,
+		event.EventType,
+		event.Payload,
+	)
 	if err != nil {
-		return fmt.Errorf("mark task queued: %w", err)
+		return fmt.Errorf("insert outbox event: %w", err)
 	}
-	if result.RowsAffected() != 1 {
-		return fmt.Errorf("task %s for document %s not found", taskID, documentID)
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit document/task/outbox transaction: %w", err)
 	}
 	return nil
 }
 
-// MarkFailed marks a document and its associated task as failed in the database. It updates the status and error message for both the document and task, and ensures that the changes are made within a transaction. If any part of the operation fails, it rolls back the transaction and returns an error.
-func (r *PostgresRepository) MarkFailed(ctx context.Context, taskID, documentID uuid.UUID, message string) error {
-	message = boundErrorMessage(message)
+func (r *PostgresRepository) ClaimOutboxEvents(ctx context.Context, now time.Time, lease time.Duration, limit int) ([]OutboxMessage, error) {
+	if limit <= 0 {
+		return []OutboxMessage{}, nil
+	}
 
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin failed transition: %w", err)
+		return nil, fmt.Errorf("begin outbox claim transaction: %w", err)
 	}
 	defer tx.Rollback(ctx)
 
-	result, err := tx.Exec(ctx, `
-		UPDATE documents
-		SET status = $1, error_message = $2, updated_at = NOW()
-		WHERE id = $3`,
-		DocumentStatusFailed, message, documentID)
+	rows, err := tx.Query(ctx, `
+		SELECT id, task_id, event_type, payload, attempts
+		FROM outbox_events
+		WHERE (status = 'pending' AND available_at <= $1)
+		   OR (status = 'processing' AND locked_until <= $1)
+		ORDER BY created_at, id
+		FOR UPDATE SKIP LOCKED
+		LIMIT $2`, now, limit)
 	if err != nil {
-		return fmt.Errorf("mark document failed: %w", err)
-	}
-	if result.RowsAffected() != 1 {
-		return fmt.Errorf("document %s not found", documentID)
+		return nil, fmt.Errorf("select claimable outbox events: %w", err)
 	}
 
-	result, err = tx.Exec(ctx, `
-		UPDATE tasks
-		SET status = $1, error_message = $2, updated_at = NOW()
-		WHERE id = $3 AND document_id = $4`,
-		TaskStatusFailed, message, taskID, documentID)
-	if err != nil {
-		return fmt.Errorf("mark task failed: %w", err)
+	claimed := make([]OutboxMessage, 0, limit)
+	for rows.Next() {
+		var message OutboxMessage
+		if err := rows.Scan(&message.ID, &message.TaskID, &message.EventType, &message.Payload, &message.Attempts); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scan claimable outbox event: %w", err)
+		}
+		claimed = append(claimed, message)
 	}
-	if result.RowsAffected() != 1 {
-		return fmt.Errorf("task %s for document %s not found", taskID, documentID)
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("read claimable outbox events: %w", err)
+	}
+	rows.Close()
+
+	for i := range claimed {
+		if err := tx.QueryRow(ctx, `
+			UPDATE outbox_events
+			SET status = 'processing',
+			    attempts = attempts + 1,
+			    locked_until = $2
+			WHERE id = $3
+			RETURNING attempts`, now, now.Add(lease), claimed[i].ID).Scan(&claimed[i].Attempts); err != nil {
+			return nil, fmt.Errorf("claim outbox event %s: %w", claimed[i].ID, err)
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit failed transition: %w", err)
+		return nil, fmt.Errorf("commit outbox claim transaction: %w", err)
+	}
+	return claimed, nil
+}
+
+func (r *PostgresRepository) MarkOutboxPublished(ctx context.Context, eventID uuid.UUID, publishedAt time.Time) error {
+	result, err := r.pool.Exec(ctx, `
+		UPDATE outbox_events
+		SET status = 'published', published_at = $2, locked_until = NULL, last_error = NULL
+		WHERE id = $1 AND status = 'processing'`, eventID, publishedAt)
+	if err != nil {
+		return fmt.Errorf("mark outbox event %s published: %w", eventID, err)
+	}
+	if result.RowsAffected() != 1 {
+		return fmt.Errorf("outbox event %s is not processing", eventID)
+	}
+	return nil
+}
+
+func (r *PostgresRepository) RescheduleOutboxEvent(ctx context.Context, eventID uuid.UUID, availableAt time.Time, lastError string) error {
+	result, err := r.pool.Exec(ctx, `
+		UPDATE outbox_events
+		SET status = 'pending', available_at = $2, locked_until = NULL, last_error = $3
+		WHERE id = $1 AND status = 'processing'`, eventID, availableAt, boundErrorMessage(lastError))
+	if err != nil {
+		return fmt.Errorf("reschedule outbox event %s: %w", eventID, err)
+	}
+	if result.RowsAffected() != 1 {
+		return fmt.Errorf("outbox event %s is not processing", eventID)
 	}
 	return nil
 }

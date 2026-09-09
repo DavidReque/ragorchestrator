@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -16,6 +17,9 @@ var environmentVariables = []string{
 	"RABBITMQ_ROUTING_KEY",
 	"UPLOAD_DIR",
 	"MAX_UPLOAD_BYTES",
+	"OUTBOX_POLL_INTERVAL",
+	"OUTBOX_BATCH_SIZE",
+	"OUTBOX_LEASE",
 }
 
 func clearConfigEnvironment(t *testing.T) {
@@ -47,6 +51,9 @@ func TestLoadUsesDefaults(t *testing.T) {
 	require.Equal(t, ":8080", cfg.HTTPAddr)
 	require.Equal(t, int64(25*1024*1024), cfg.MaxUploadBytes)
 	require.Equal(t, "document.process", cfg.RabbitMQKey)
+	require.Equal(t, time.Second, cfg.OutboxPollInterval)
+	require.Equal(t, 10, cfg.OutboxBatchSize)
+	require.Equal(t, 30*time.Second, cfg.OutboxLease)
 }
 
 func TestLoadRejectsNonPositiveMaxUploadBytes(t *testing.T) {
@@ -69,6 +76,58 @@ func TestLoadRejectsInvalidMaxUploadBytes(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsInvalidOutboxPollInterval(t *testing.T) {
+	for _, value := range []string{"not-a-duration", "0", "-1s"} {
+		t.Run(value, func(t *testing.T) {
+			clearConfigEnvironment(t)
+			t.Setenv("OUTBOX_POLL_INTERVAL", value)
+
+			_, err := Load()
+			require.Error(t, err)
+			require.ErrorContains(t, err, "OUTBOX_POLL_INTERVAL")
+		})
+	}
+}
+
+func TestLoadRejectsInvalidOutboxLease(t *testing.T) {
+	for _, value := range []string{"not-a-duration", "0", "-1s"} {
+		t.Run(value, func(t *testing.T) {
+			clearConfigEnvironment(t)
+			t.Setenv("OUTBOX_LEASE", value)
+
+			_, err := Load()
+			require.Error(t, err)
+			require.ErrorContains(t, err, "OUTBOX_LEASE")
+		})
+	}
+}
+
+func TestLoadRejectsNonPositiveOutboxBatchSize(t *testing.T) {
+	for _, value := range []string{"0", "-1"} {
+		t.Run(value, func(t *testing.T) {
+			clearConfigEnvironment(t)
+			t.Setenv("OUTBOX_BATCH_SIZE", value)
+
+			_, err := Load()
+			require.Error(t, err)
+			require.ErrorContains(t, err, "OUTBOX_BATCH_SIZE")
+		})
+	}
+}
+
+func TestLoadUsesOverridesOutboxSettings(t *testing.T) {
+	clearConfigEnvironment(t)
+	t.Setenv("OUTBOX_POLL_INTERVAL", "250ms")
+	t.Setenv("OUTBOX_BATCH_SIZE", "25")
+	t.Setenv("OUTBOX_LEASE", "45s")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, 250*time.Millisecond, cfg.OutboxPollInterval)
+	require.Equal(t, 25, cfg.OutboxBatchSize)
+	require.Equal(t, 45*time.Second, cfg.OutboxLease)
+}
+
 func TestLoadUsesEnvironmentOverrides(t *testing.T) {
 	clearConfigEnvironment(t)
 	for name, value := range map[string]string{
@@ -80,6 +139,9 @@ func TestLoadUsesEnvironmentOverrides(t *testing.T) {
 		"RABBITMQ_ROUTING_KEY": "document.created",
 		"UPLOAD_DIR":           "/tmp/uploads",
 		"MAX_UPLOAD_BYTES":     "1024",
+		"OUTBOX_POLL_INTERVAL": "250ms",
+		"OUTBOX_BATCH_SIZE":    "25",
+		"OUTBOX_LEASE":         "45s",
 	} {
 		t.Setenv(name, value)
 	}
@@ -87,13 +149,16 @@ func TestLoadUsesEnvironmentOverrides(t *testing.T) {
 	cfg, err := Load()
 	require.NoError(t, err)
 	require.Equal(t, Config{
-		HTTPAddr:         "127.0.0.1:9000",
-		DatabaseURL:      "postgres://db",
-		RabbitMQURL:      "amqp://broker",
-		RabbitMQExchange: "documents",
-		RabbitMQQueue:    "processing",
-		RabbitMQKey:      "document.created",
-		UploadDir:        "/tmp/uploads",
-		MaxUploadBytes:   1024,
+		HTTPAddr:           "127.0.0.1:9000",
+		DatabaseURL:        "postgres://db",
+		RabbitMQURL:        "amqp://broker",
+		RabbitMQExchange:   "documents",
+		RabbitMQQueue:      "processing",
+		RabbitMQKey:        "document.created",
+		UploadDir:          "/tmp/uploads",
+		MaxUploadBytes:     1024,
+		OutboxPollInterval: 250 * time.Millisecond,
+		OutboxBatchSize:    25,
+		OutboxLease:        45 * time.Second,
 	}, cfg)
 }
