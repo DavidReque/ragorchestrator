@@ -1,4 +1,4 @@
-package outbox
+package processing
 
 import (
 	"bytes"
@@ -13,7 +13,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
-	"ragorchestrator/internal/queue"
 	"ragorchestrator/internal/store"
 )
 
@@ -80,15 +79,15 @@ func (f *fakeOutboxRepository) RescheduleOutboxEvent(_ context.Context, eventID 
 }
 
 type fakePublisher struct {
-	Events    []queue.ProcessEvent
+	Events    []ProcessEvent
 	Err       error
 	Calls     *[]string
 	OnPublish func()
 }
 
-var _ queue.Publisher = (*fakePublisher)(nil)
+var _ Publisher = (*fakePublisher)(nil)
 
-func (f *fakePublisher) PublishDocumentProcess(_ context.Context, event queue.ProcessEvent) error {
+func (f *fakePublisher) PublishDocumentProcess(_ context.Context, event ProcessEvent) error {
 	if f.Calls != nil {
 		*f.Calls = append(*f.Calls, "publish")
 	}
@@ -103,7 +102,7 @@ func (*fakePublisher) Ping(context.Context) error { return nil }
 
 func messageWithValidProcessEvent(t *testing.T, attempts int) store.OutboxMessage {
 	t.Helper()
-	event := queue.ProcessEvent{
+	event := ProcessEvent{
 		EventType:   "document.process",
 		Version:     1,
 		TaskID:      uuid.New(),
@@ -122,11 +121,11 @@ func messageWithValidProcessEvent(t *testing.T, attempts int) store.OutboxMessag
 	}
 }
 
-func newTestDispatcher(repo store.OutboxRepository, publisher queue.Publisher) *Dispatcher {
+func newTestDispatcher(repo store.OutboxRepository, publisher Publisher) *Dispatcher {
 	return newTestDispatcherWithPollInterval(repo, publisher, time.Millisecond)
 }
 
-func newTestDispatcherWithPollInterval(repo store.OutboxRepository, publisher queue.Publisher, pollInterval time.Duration) *Dispatcher {
+func newTestDispatcherWithPollInterval(repo store.OutboxRepository, publisher Publisher, pollInterval time.Duration) *Dispatcher {
 	dispatcher, err := NewDispatcher(repo, publisher, Config{
 		PollInterval: pollInterval,
 		BatchSize:    10,
@@ -209,7 +208,7 @@ func TestDispatchBatchReschedulesPayloadWithWrongEventType(t *testing.T) {
 
 func TestDispatchBatchReschedulesPayloadEventTypeMismatch(t *testing.T) {
 	message := messageWithValidProcessEvent(t, 1)
-	event := queue.ProcessEvent{EventType: "document.other", Version: 1, TaskID: message.TaskID}
+	event := ProcessEvent{EventType: "document.other", Version: 1, TaskID: message.TaskID}
 	payload, err := json.Marshal(event)
 	require.NoError(t, err)
 	message.Payload = payload

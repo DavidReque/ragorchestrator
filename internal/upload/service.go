@@ -1,4 +1,4 @@
-package document
+package upload
 
 import (
 	"context"
@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"ragorchestrator/internal/queue"
+	"ragorchestrator/internal/processing"
 	"ragorchestrator/internal/storage"
 	"ragorchestrator/internal/store"
 )
@@ -93,7 +93,7 @@ func (s *Service) Upload(ctx context.Context, tenantID uuid.UUID, src io.Reader,
 		Status:     store.TaskStatusQueued,
 	}
 
-	event := queue.ProcessEvent{
+	event := processing.ProcessEvent{
 		EventType:   "document.process",
 		Version:     1,
 		TaskID:      taskID,

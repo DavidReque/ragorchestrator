@@ -4,12 +4,12 @@ RAG Orchestrator accepts PDF uploads, records documents and processing tasks in 
 
 ## Repository Layout
 
-- `cmd/api/` — API entrypoint (`main.go`): loads configuration, wires the repository, publisher, document service, outbox dispatcher, and HTTP server, and handles ordered shutdown. Composition only, no business logic.
+- `cmd/api/` — API entrypoint (`main.go`): loads configuration, wires the repository, publisher, upload service, processing dispatcher, and HTTP server, and handles ordered shutdown. Composition only, no business logic.
 - `internal/config/` — Environment configuration (`DATABASE_URL`, `RABBITMQ_*`, `UPLOAD_DIR`, `OUTBOX_*`) with defaults and strict validation.
-- `internal/document/` — Upload use case: validates the tenant, stores the PDF, and persists document, `queued` task, and outbox event in one transaction. It does not know RabbitMQ.
-- `internal/http/` — Handlers for `POST /upload`, `GET /healthz`, and `GET /readyz` (readiness checks PostgreSQL and RabbitMQ).
-- `internal/outbox/` — Outbox dispatcher: polls `outbox_events`, claims batches with leases, publishes to RabbitMQ with confirms, and marks rows `published` or reschedules them with backoff. Designed to be extractable into a separate process.
-- `internal/queue/` — RabbitMQ publisher: owns the durable topology (exchange, queue, binding), publishes `document.process` events with confirms, and automatically reopens the connection after a broker drop. Defines the `ProcessEvent` JSON contract consumed by the parser.
+- `internal/upload/` — upload feature, service, validation, persistence orchestration, and `POST /upload` handler.
+- `internal/status/` — liveness and readiness endpoints.
+- `internal/processing/` — `document.process` contract, RabbitMQ publisher, and Outbox dispatcher.
+- `internal/http/` — HTTP router composition only.
 - `internal/storage/` — Local filesystem PDF storage (`UPLOAD_DIR`) with PDF signature and 25 MB size validation.
 - `internal/store/` — PostgreSQL repository (pgx): `Document`/`Task`/`OutboxEvent` models, the atomic three-row transaction, and the outbox claim/publish/reschedule operations.
 - `db/migrations/` — Versioned schema (`000001_init` for tenants/documents/tasks, `000002_outbox` for `outbox_events`), applied by the `migrate` service before the API starts.

@@ -1,0 +1,55 @@
+package http
+
+import (
+	stdhttp "net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestNewRouterDelegatesFeatureRoutes(t *testing.T) {
+	var uploadCalls, statusCalls int
+	upload := stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		uploadCalls++
+		w.WriteHeader(stdhttp.StatusCreated)
+	})
+	status := stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		statusCalls++
+		w.WriteHeader(stdhttp.StatusOK)
+	})
+	router := NewRouter(upload, status)
+
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		wantStatus int
+	}{
+		{name: "upload", method: stdhttp.MethodPost, path: "/upload", wantStatus: stdhttp.StatusCreated},
+		{name: "health", method: stdhttp.MethodGet, path: "/healthz", wantStatus: stdhttp.StatusOK},
+		{name: "readiness", method: stdhttp.MethodGet, path: "/readyz", wantStatus: stdhttp.StatusOK},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(test.method, test.path, nil)
+			response := httptest.NewRecorder()
+
+			router.ServeHTTP(response, request)
+
+			require.Equal(t, test.wantStatus, response.Code)
+		})
+	}
+	require.Equal(t, 1, uploadCalls)
+	require.Equal(t, 2, statusCalls)
+}
+
+func TestNewRouterReturnsNotFoundForUnknownRoute(t *testing.T) {
+	router := NewRouter(stdhttp.HandlerFunc(func(stdhttp.ResponseWriter, *stdhttp.Request) {}), stdhttp.HandlerFunc(func(stdhttp.ResponseWriter, *stdhttp.Request) {}))
+	request := httptest.NewRequest(stdhttp.MethodGet, "/unknown", nil)
+	response := httptest.NewRecorder()
+
+	router.ServeHTTP(response, request)
+
+	require.Equal(t, stdhttp.StatusNotFound, response.Code)
+}

@@ -1,4 +1,4 @@
-package http
+package upload
 
 import (
 	"bytes"
@@ -14,7 +14,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
-	"ragorchestrator/internal/document"
 	"ragorchestrator/internal/storage"
 	"ragorchestrator/internal/store"
 )
@@ -67,45 +66,21 @@ func (s *serviceStorage) SavePDF(_ context.Context, _ io.Reader, _, _ string, _ 
 
 func (*serviceStorage) Delete(context.Context, string) error { return nil }
 
-type healthRepository struct {
-	pingErr   error
-	pingCalls int
-}
-
-func (r *healthRepository) Ping(context.Context) error {
-	r.pingCalls++
-	return r.pingErr
-}
-
-type healthPublisher struct {
-	pingErr   error
-	pingCalls int
-}
-
-func (p *healthPublisher) Ping(context.Context) error {
-	p.pingCalls++
-	return p.pingErr
-}
-
-func successfulHandlerService() (*document.Service, *serviceRepository) {
+func successfulHandlerService() (*Service, *serviceRepository) {
 	repo := &serviceRepository{active: true}
 	fileStorage := &serviceStorage{stored: storage.StoredFile{
 		Path:           "/uploads/file.pdf",
 		SizeBytes:      13,
 		ChecksumSHA256: "checksum",
 	}}
-	return document.NewService(repo, fileStorage), repo
+	return NewService(repo, fileStorage), repo
 }
 
-func handlerServiceWithErrors() (*document.Service, *serviceRepository, *serviceStorage) {
+func handlerServiceWithErrors() (*Service, *serviceRepository, *serviceStorage) {
 	repo := &serviceRepository{active: true}
 	fileStorage := &serviceStorage{stored: storage.StoredFile{Path: "/uploads/file.pdf"}}
-	return document.NewService(repo, fileStorage), repo, fileStorage
+	return NewService(repo, fileStorage), repo, fileStorage
 }
-
-func healthyRepo() *healthRepository { return &healthRepository{} }
-
-func healthyPublisher() *healthPublisher { return &healthPublisher{} }
 
 func multipartBody(t *testing.T, field, filename, content string) (io.Reader, string) {
 	t.Helper()
@@ -145,9 +120,7 @@ func requireJSONResponse(t *testing.T, response *httptest.ResponseRecorder) {
 
 func TestUploadReturnsCreatedIDs(t *testing.T) {
 	service, repo := successfulHandlerService()
-	repoHealth := healthyRepo()
-	publisherHealth := healthyPublisher()
-	handler := NewHandler(service, repoHealth, publisherHealth)
+	handler := NewHandler(service)
 	body, contentType := multipartBody(t, "file", "report.pdf", "%PDF-1.7\nbody")
 	req := newUploadRequest(t, body, contentType, testTenantID.String())
 	response := httptest.NewRecorder()
@@ -195,7 +168,7 @@ func TestUploadRejectsInvalidRequests(t *testing.T) {
 			req := newUploadRequest(t, body, contentType, test.tenant)
 			response := httptest.NewRecorder()
 
-			NewHandler(service, healthyRepo(), healthyPublisher()).ServeHTTP(response, req)
+			NewHandler(service).ServeHTTP(response, req)
 
 			require.Equal(t, http.StatusBadRequest, response.Code)
 			requireJSONResponse(t, response)
@@ -254,72 +227,11 @@ func TestUploadMapsServiceErrors(t *testing.T) {
 			req := newUploadRequest(t, body, contentType, testTenantID.String())
 			response := httptest.NewRecorder()
 
-			NewHandler(service, healthyRepo(), healthyPublisher()).ServeHTTP(response, req)
+			NewHandler(service).ServeHTTP(response, req)
 
 			require.Equal(t, test.wantStatus, response.Code)
 			requireJSONResponse(t, response)
 			require.JSONEq(t, `{"error":"`+test.wantError+`"}`, response.Body.String())
-		})
-	}
-}
-
-func TestHealthDoesNotCheckDependencies(t *testing.T) {
-	repo := healthyRepo()
-	publisher := healthyPublisher()
-	service, _ := successfulHandlerService()
-	request := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	response := httptest.NewRecorder()
-
-	NewHandler(service, repo, publisher).ServeHTTP(response, request)
-
-	require.Equal(t, http.StatusOK, response.Code)
-	requireJSONResponse(t, response)
-	require.JSONEq(t, `{"status":"ok"}`, response.Body.String())
-	require.Zero(t, repo.pingCalls)
-	require.Zero(t, publisher.pingCalls)
-}
-
-func TestReadinessRequiresBothDependencies(t *testing.T) {
-	repo := healthyRepo()
-	publisher := healthyPublisher()
-	service, _ := successfulHandlerService()
-	request := httptest.NewRequest(http.MethodGet, "/readyz", nil)
-	response := httptest.NewRecorder()
-
-	NewHandler(service, repo, publisher).ServeHTTP(response, request)
-
-	require.Equal(t, http.StatusOK, response.Code)
-	requireJSONResponse(t, response)
-	require.JSONEq(t, `{"status":"ready"}`, response.Body.String())
-	require.Equal(t, 1, repo.pingCalls)
-	require.Equal(t, 1, publisher.pingCalls)
-}
-
-func TestReadinessReturnsNotReadyWhenDependencyFails(t *testing.T) {
-	tests := []struct {
-		name          string
-		repoErr       error
-		publisherErr  error
-		wantRepoCalls int
-	}{
-		{name: "repository", repoErr: errors.New("database down"), wantRepoCalls: 1},
-		{name: "publisher", publisherErr: errors.New("broker down"), wantRepoCalls: 1},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			repo := &healthRepository{pingErr: test.repoErr}
-			publisher := &healthPublisher{pingErr: test.publisherErr}
-			service, _ := successfulHandlerService()
-			request := httptest.NewRequest(http.MethodGet, "/readyz", nil)
-			response := httptest.NewRecorder()
-
-			NewHandler(service, repo, publisher).ServeHTTP(response, request)
-
-			require.Equal(t, http.StatusServiceUnavailable, response.Code)
-			requireJSONResponse(t, response)
-			require.JSONEq(t, `{"error":"not_ready"}`, response.Body.String())
-			require.Equal(t, test.wantRepoCalls, repo.pingCalls)
 		})
 	}
 }

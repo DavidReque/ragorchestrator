@@ -1,4 +1,4 @@
-package outbox
+package processing
 
 import (
 	"context"
@@ -8,7 +8,6 @@ import (
 	"log"
 	"time"
 
-	"ragorchestrator/internal/queue"
 	"ragorchestrator/internal/store"
 )
 
@@ -29,11 +28,11 @@ type Config struct {
 
 type Dispatcher struct {
 	repo      store.OutboxRepository
-	publisher queue.Publisher
+	publisher Publisher
 	cfg       Config
 }
 
-func NewDispatcher(repo store.OutboxRepository, publisher queue.Publisher, cfg Config) (*Dispatcher, error) {
+func NewDispatcher(repo store.OutboxRepository, publisher Publisher, cfg Config) (*Dispatcher, error) {
 	if repo == nil {
 		return nil, errors.New("outbox repository is required")
 	}
@@ -118,13 +117,13 @@ func (d *Dispatcher) dispatchBatch(ctx context.Context, now time.Time) error {
 	return firstErr
 }
 
-func decodeProcessEvent(message store.OutboxMessage) (queue.ProcessEvent, error) {
-	var event queue.ProcessEvent
+func decodeProcessEvent(message store.OutboxMessage) (ProcessEvent, error) {
+	var event ProcessEvent
 	if err := json.Unmarshal(message.Payload, &event); err != nil {
-		return queue.ProcessEvent{}, fmt.Errorf("decode outbox payload: %w", err)
+		return ProcessEvent{}, fmt.Errorf("decode outbox payload: %w", err)
 	}
 	if message.EventType != processEventType || event.EventType != message.EventType {
-		return queue.ProcessEvent{}, fmt.Errorf("outbox event type %q does not match row type %q", event.EventType, message.EventType)
+		return ProcessEvent{}, fmt.Errorf("outbox event type %q does not match row type %q", event.EventType, message.EventType)
 	}
 	return event, nil
 }

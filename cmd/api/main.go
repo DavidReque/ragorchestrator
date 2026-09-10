@@ -12,12 +12,12 @@ import (
 	"time"
 
 	"ragorchestrator/internal/config"
-	"ragorchestrator/internal/document"
 	httpapi "ragorchestrator/internal/http"
-	"ragorchestrator/internal/outbox"
-	"ragorchestrator/internal/queue"
+	"ragorchestrator/internal/processing"
+	"ragorchestrator/internal/status"
 	"ragorchestrator/internal/storage"
 	"ragorchestrator/internal/store"
+	"ragorchestrator/internal/upload"
 )
 
 // publisherCloser is an interface that defines a Close method for closing a publisher resource. It is used to ensure that the publisher can be properly closed when it is no longer needed, allowing for resource cleanup and preventing potential memory leaks or other issues related to open connections.
@@ -65,7 +65,7 @@ func run() (runErr error) {
 		}
 	}()
 
-	publisher, err := queue.NewRabbitPublisher(
+	publisher, err := processing.NewRabbitPublisher(
 		context.Background(),
 		cfg.RabbitMQURL,
 		cfg.RabbitMQExchange,
@@ -81,10 +81,12 @@ func run() (runErr error) {
 	}
 
 	fileStorage := storage.NewLocalStorage(cfg.UploadDir)
-	service := document.NewService(repo, fileStorage)
-	handler := httpapi.NewHandler(service, repo, publisher)
+	service := upload.NewService(repo, fileStorage)
+	uploadHandler := upload.NewHandler(service)
+	statusHandler := status.NewHandler(repo, publisher)
+	handler := httpapi.NewRouter(uploadHandler, statusHandler)
 
-	dispatcher, err := outbox.NewDispatcher(repo, publisher, outbox.Config{
+	dispatcher, err := processing.NewDispatcher(repo, publisher, processing.Config{
 		PollInterval: cfg.OutboxPollInterval,
 		BatchSize:    cfg.OutboxBatchSize,
 		Lease:        cfg.OutboxLease,
