@@ -8,6 +8,8 @@ data:
   RABBITMQ_QUEUE: document-processing
   RABBITMQ_ROUTING_KEY: document.process
   UPLOAD_DIR: /var/lib/rag/uploads
+  PARSER_MAX_ATTEMPTS: "3"
+  PARSER_VERSION: pymupdf-v1
   MAX_UPLOAD_BYTES: "26214400"
 ---
 apiVersion: v1

@@ -82,14 +82,21 @@ services:
       context: ../../workers/parser
       dockerfile: Dockerfile
     depends_on:
+      postgres:
+        condition: service_healthy
       rabbitmq:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     environment:
+      DATABASE_URL: postgres://rag:rag@postgres:5432/rag?sslmode=disable
       RABBITMQ_URL: amqp://rag:rag@rabbitmq:5672/
       RABBITMQ_EXCHANGE: rag.events
       RABBITMQ_QUEUE: document-processing
       RABBITMQ_ROUTING_KEY: document.process
       UPLOAD_DIR: /var/lib/rag/uploads
+      PARSER_MAX_ATTEMPTS: "3"
+      PARSER_VERSION: pymupdf-v1
     volumes:
       - rag-uploads:/var/lib/rag/uploads
     restart: unless-stopped

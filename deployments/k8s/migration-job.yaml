@@ -1,0 +1,36 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: rag-migrations
+  labels:
+    app: rag
+    component: migrations
+spec:
+  backoffLimit: 4
+  template:
+    metadata:
+      labels:
+        app: rag
+        component: migrations
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: migrate
+          image: migrate/migrate
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: rag-secrets
+                  key: DATABASE_URL
+          command: ["/bin/sh", "-c"]
+          args:
+            - exec /migrate -path /migrations -database "$DATABASE_URL" up
+          volumeMounts:
+            - name: migrations
+              mountPath: /migrations
+              readOnly: true
+      volumes:
+        - name: migrations
+          configMap:
+            name: rag-migrations
