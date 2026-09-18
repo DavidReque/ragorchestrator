@@ -12,8 +12,8 @@ RAG Orchestrator accepts PDF uploads, records documents and processing tasks in 
 - `internal/http/` — HTTP router composition only.
 - `internal/storage/` — Local filesystem PDF storage (`UPLOAD_DIR`) with PDF signature and 25 MB size validation.
 - `internal/store/` — PostgreSQL repository (pgx): `Document`/`Task`/`OutboxEvent` models, the atomic three-row transaction, and the outbox claim/publish/reschedule operations.
-- `db/migrations/` — Versioned schema (`000001_init` for tenants/documents/tasks, `000002_outbox` for `outbox_events`), applied by the `migrate` service before the API starts.
-- `workers/parser/` — Independent Python worker: `app/` consumes and acknowledges `document.process` events, `tests/` covers the event contract with pytest.
+- `db/migrations/` — Versioned schema (`000001_init` for tenants/documents/tasks, `000002_outbox` for `outbox_events`, `000003_document_processing` for extracted document pages), applied by the `migrate` service before the API starts.
+- `workers/parser/` — Independent Python worker: `app/` consumes `document.process` events, extracts PDF content, persists document pages, and acknowledges completed processing, while `tests/` covers the event contract and persistence behavior with pytest.
 - `deployments/docker/` — Local stack (`docker-compose.yml` with postgres, rabbitmq, migrate, api, parser) and the API multi-stage `Dockerfile`.
 - `deployments/k8s/` — Kubernetes manifests (API and parser deployments, Service, shared-uploads PVC). Secrets (`DATABASE_URL`, `RABBITMQ_URL`) are created separately with `kubectl`.
 - `docs/superpowers/` — Approved design specs (`specs/`) and implementation plans (`plans/`), one per feature.
@@ -28,7 +28,7 @@ The Docker Compose stack is intended for local development and acceptance testin
 | `rabbitmq` | Carries document-processing events | AMQP on port `5672`; management UI at `http://localhost:15672` |
 | `migrate` | Applies database migrations before the API starts | Uses the local `postgres` service |
 | `api` | Exposes the upload and health endpoints and runs the outbox dispatcher | HTTP on port `8080` |
-| `parser` | Consumes and acknowledges document-processing events | Shares uploads with `api` |
+| `parser` | Extracts PDF content, persists document pages, and acknowledges document-processing events | Shares uploads with `api` |
 
 The Compose credentials `rag/rag` are development-only credentials for this local stack. They are not production configuration. The API and parser use the internal service URLs `postgres:5432` and `rabbitmq:5672`; from the host, PostgreSQL is available on port `5432`, RabbitMQ AMQP on port `5672`, RabbitMQ management on port `15672`, and the API on port `8080`.
 
@@ -53,8 +53,23 @@ Validate the manifests with a client-side dry run before applying them. The dry 
 
 ```text
 kubectl apply --dry-run=client -f deployments/k8s/
-kubectl apply -f deployments/k8s/
 ```
+
+The database migration Job reads migration files from a pre-created ConfigMap. Generate that ConfigMap from the repository's `db/migrations/` directory; do not hand-write or commit a second SQL copy. The Job reads `DATABASE_URL` from `rag-secrets`, and neither the Job manifest nor the generated ConfigMap command contains credentials.
+
+Release Kubernetes resources in this order:
+
+```text
+kubectl create configmap rag-migrations --from-file=db/migrations/
+kubectl apply -f deployments/k8s/migration-job.yaml
+kubectl wait --for=condition=complete job/rag-migrations
+kubectl apply -f deployments/k8s/config.yaml \
+  -f deployments/k8s/api-deployment.yaml \
+  -f deployments/k8s/api-service.yaml \
+  -f deployments/k8s/parser-deployment.yaml
+```
+
+The ConfigMap is generated from the repository migrations, so the migration Job runs the same SQL used by the Docker Compose migration service. Apply the API and parser Deployments only after `rag-migrations` completes successfully; no SQL or credential values are embedded in the Kubernetes manifests.
 
 The workloads use the development images `rag-api:dev` and `rag-parser:dev`. The API exposes `/readyz` and `/healthz` probes and is served through a `ClusterIP` Service.
 
@@ -86,7 +101,7 @@ flowchart TB
         Outbox[("7b. PostgreSQL<br/>outbox_events")]
         Dispatcher["8. Outbox dispatcher<br/>in the api container"]
         Event["9. document.process<br/>event"]
-        Parser["10. Parser worker<br/>consume and ACK"]
+        Parser["10. Parser worker<br/>extract and persist content<br/>then ACK"]
 
         Client -->|multipart PDF + X-Tenant-ID| API
         API --> Validate
@@ -124,7 +139,7 @@ flowchart TD
     I -->|NACK or error| J["Reschedule<br/>pending + backoff<br/>1s, 2s, 4s ... 1m"]
     J --> G
     I -->|ACK| K["10. Mark published<br/>published_at"]
-    K --> L["11. Parser consumes<br/>ACK, idempotent<br/>by task_id"]
+    K --> L["11. Parser extracts content<br/>persists pages<br/>then ACKs idempotently"]
     I -->|crash before mark| M["Lease expires<br/>republish<br/>duplicate"]
     M --> L
 ```
@@ -159,7 +174,7 @@ Before running either acceptance command block, configure the host shell with `T
 
 ## Acceptance Flow
 
-After starting the stack with the first command in either block, wait until the `api` service health check reports `healthy` before issuing the upload request. If detached startup has not completed when you reach the upload command, retry the upload after the `api` health check is healthy.
+After starting the stack with the first command in either block, wait until the `api` service health check reports `healthy` before issuing the upload request. If detached startup has not completed when you reach the upload command, retry the upload after the `api` health check is healthy. The upload initially returns a queued task; poll the database queries after the upload until the document and task reach their final completed states.
 
 ### POSIX Shell
 
@@ -187,19 +202,29 @@ After starting the stack with the first command in either block, wait until the 
    curl -i -X POST http://localhost:8080/upload -H "X-Tenant-ID: $tenant_id" -F "file=@sample.pdf;type=application/pdf"
    ```
 
-5. Inspect the API and parser logs:
+5. Poll the processing results:
+
+   ```bash
+   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT id, status, page_count, parser_version FROM documents ORDER BY created_at DESC LIMIT 1;"
+   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT document_id, page_number, left(text_content, 120), metadata FROM document_pages ORDER BY page_number;"
+   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT id, attempts, status, error_message FROM tasks ORDER BY created_at DESC LIMIT 1;"
+   ```
+
+   The expected final states are document `completed`, task `completed`, and one `document_pages` row per PDF page.
+
+6. Inspect the API and parser logs:
 
    ```text
    docker compose -f deployments/docker/docker-compose.yml logs api parser
    ```
 
-6. Run the Go tests:
+7. Run the Go tests:
 
    ```text
    go test ./...
    ```
 
-7. Run the parser tests:
+8. Run the parser tests:
 
    ```text
    python -m pytest workers/parser/tests -q
@@ -231,19 +256,29 @@ After starting the stack with the first command in either block, wait until the 
    curl.exe -i -X POST http://localhost:8080/upload -H "X-Tenant-ID: $tenantId" -F "file=@sample.pdf;type=application/pdf"
    ```
 
-5. Inspect the API and parser logs:
+5. Poll the processing results:
+
+   ```powershell
+   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT id, status, page_count, parser_version FROM documents ORDER BY created_at DESC LIMIT 1;"
+   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT document_id, page_number, LEFT(text_content, 120), metadata FROM document_pages ORDER BY page_number;"
+   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT id, attempts, status, error_message FROM tasks ORDER BY created_at DESC LIMIT 1;"
+   ```
+
+   The expected final states are document `completed`, task `completed`, and one `document_pages` row per PDF page.
+
+6. Inspect the API and parser logs:
 
    ```powershell
    docker compose -f deployments/docker/docker-compose.yml logs api parser
    ```
 
-6. Run the Go tests:
+7. Run the Go tests:
 
    ```powershell
    go test ./...
    ```
 
-7. Run the parser tests:
+8. Run the parser tests:
 
    ```powershell
    python -m pytest workers/parser/tests -q
@@ -253,11 +288,11 @@ After starting the stack with the first command in either block, wait until the 
 
 1. Verify the upload response:
 
-   The upload should return HTTP `201`. Its response should include document and task IDs, with the task in `queued` status.
+   The upload should return HTTP `201` with document and task IDs. The initial task status is `queued`; poll the document and task queries from the acceptance flow until processing completes.
 
 2. Verify the parser accepted the event:
 
-   The API and parser logs should show that the parser accepted the document-processing event.
+   The parser logs should show `completed process event task_id=... document_id=... tenant_id=...` after extraction and persistence, before the event is acknowledged.
 
 3. Inspect the document row:
 
@@ -271,7 +306,7 @@ After starting the stack with the first command in either block, wait until the 
    docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT id, document_id, status FROM tasks ORDER BY created_at DESC LIMIT 1;"
    ```
 
-   The task status `queued` reflects the processing task in `tasks.status` only; it does not say anything about event delivery.
+   Poll until the document status is `completed`, the task status is `completed`, and `page_count` matches the number of persisted page rows. A transient `queued` or `processing` status is expected while the parser is working.
 
 5. Inspect the outbox events:
 
@@ -279,11 +314,11 @@ After starting the stack with the first command in either block, wait until the 
    docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT id, task_id, status, attempts, available_at, locked_until, last_error FROM outbox_events ORDER BY created_at DESC LIMIT 10;"
    ```
 
-   The outbox event should transition to `published` once the dispatcher delivers it to RabbitMQ. `outbox_events.status = published` and `task.status = queued` are independent states: `published` means the event left the outbox, while `queued` only describes the task lifecycle.
+   The outbox event should transition to `published` once the dispatcher delivers it to RabbitMQ. `outbox_events.status = published` and the processing statuses are independent states: `published` means the event left the outbox, while `completed` means extraction and persistence finished.
 
 6. Verify the shared file and rows:
 
-   The uploaded file must exist under `/var/lib/rag/uploads` in both the `api` and `parser` containers. Exactly one document row and one task row should exist for this upload, and the task must be `queued`. If the API was restarted during the flow, the dispatcher may have published a duplicate `document.process` message; the parser consumes duplicates idempotently.
+   The uploaded file must exist under `/var/lib/rag/uploads` in both the `api` and `parser` containers. Exactly one document row and one task row should exist for this upload, the document and task must be `completed`, and there must be one page row per PDF page. If the API was restarted during the flow, the dispatcher may have published a duplicate `document.process` message; the parser consumes duplicates idempotently without inserting another page set.
 
 ## Cleanup
 
