@@ -1,74 +1,169 @@
-import json
-from uuid import UUID
-
 import pytest
 
-from app.main import parse_event
+from app import main as main_module
+from app.config import Settings
+from app.main import ProcessEvent, parse_event
 
 
-TASK_ID = "11111111-1111-4111-8111-111111111111"
-DOCUMENT_ID = "22222222-2222-4222-8222-222222222222"
-TENANT_ID = "33333333-3333-4333-8333-333333333333"
+def test_main_reexports_event_contract():
+    assert ProcessEvent.__module__ == "app.event"
+    assert parse_event.__module__ == "app.event"
 
 
-def valid_event_json(*, version=1, event_type="document.process") -> bytes:
-    return json.dumps(
+def test_settings_from_env_uses_parser_defaults(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
+    for name in (
+        "RABBITMQ_URL",
+        "RABBITMQ_EXCHANGE",
+        "RABBITMQ_QUEUE",
+        "RABBITMQ_ROUTING_KEY",
+        "PARSER_MAX_ATTEMPTS",
+        "PARSER_VERSION",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    settings = Settings.from_env()
+
+    assert settings.database_url == "postgres://db/rag"
+    assert settings.upload_dir == tmp_path.resolve()
+    assert settings.parser_max_attempts == 3
+    assert settings.parser_version == "pymupdf-v1"
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_error"),
+    [
+        ({"PARSER_MAX_ATTEMPTS": "invalid"}, "PARSER_MAX_ATTEMPTS"),
+        ({"DATABASE_URL": None}, "DATABASE_URL"),
+        ({"UPLOAD_DIR": None}, "UPLOAD_DIR"),
+    ],
+)
+def test_invalid_configuration_fails_before_rabbitmq_connection(
+    monkeypatch, tmp_path, overrides, expected_error
+):
+    connection_attempts = []
+
+    class FakePika:
+        class BlockingConnection:
+            def __init__(self, _):
+                connection_attempts.append(True)
+
+    monkeypatch.setattr(main_module, "pika", FakePika)
+    for name in ("DATABASE_URL", "UPLOAD_DIR", "PARSER_MAX_ATTEMPTS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
+    for name, value in overrides.items():
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+    with pytest.raises(ValueError, match=expected_error) as error:
+        main_module.main()
+
+    assert expected_error in str(error.value)
+
+    assert connection_attempts == []
+
+
+def test_main_declares_durable_topology_and_closes_resources(monkeypatch, tmp_path):
+    events = []
+
+    settings = Settings(
+        database_url="postgres://db/rag",
+        rabbitmq_url="amqp://rabbit",
+        rabbitmq_exchange="rag.events",
+        rabbitmq_queue="document-processing",
+        rabbitmq_routing_key="document.process",
+        upload_dir=tmp_path,
+        parser_max_attempts=3,
+        parser_version="pymupdf-v1",
+    )
+
+    class FakeRepository:
+        def __init__(self, database_url, **kwargs):
+            events.append(("repository", database_url, kwargs))
+
+        def close(self):
+            events.append("repository.close")
+
+    class FakeChannel:
+        def exchange_declare(self, **kwargs):
+            events.append(("exchange_declare", kwargs))
+
+        def queue_declare(self, **kwargs):
+            events.append(("queue_declare", kwargs))
+
+        def queue_bind(self, **kwargs):
+            events.append(("queue_bind", kwargs))
+
+        def basic_qos(self, **kwargs):
+            events.append(("basic_qos", kwargs))
+
+        def basic_consume(self, **kwargs):
+            events.append(("basic_consume", kwargs))
+            kwargs["on_message_callback"]("channel", "method", "properties", b"body")
+
+        def start_consuming(self):
+            raise KeyboardInterrupt
+
+        def close(self):
+            events.append("channel.close")
+
+    class FakeConnection:
+        def channel(self):
+            return FakeChannel()
+
+        def close(self):
+            events.append("connection.close")
+
+    class FakePika:
+        @staticmethod
+        def URLParameters(url):
+            events.append(("url_parameters", url))
+            return url
+
+        @staticmethod
+        def BlockingConnection(parameters):
+            events.append(("connection", parameters))
+            return FakeConnection()
+
+    def fake_process_message(channel, method, properties, body, repository, settings):
+        events.append(("callback", channel, method, properties, body, repository, settings))
+
+    monkeypatch.setattr(main_module, "pika", FakePika)
+    monkeypatch.setattr(main_module, "ProcessingRepository", FakeRepository)
+    monkeypatch.setattr(main_module, "process_message", fake_process_message)
+    monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls: settings))
+
+    main_module.main()
+
+    assert (
+        "repository",
+        "postgres://db/rag",
+        {"max_attempts": 3},
+    ) in events
+    assert ("url_parameters", "amqp://rabbit") in events
+    assert (
+        "exchange_declare",
+        {"exchange": "rag.events", "exchange_type": "direct", "durable": True},
+    ) in events
+    assert ("queue_declare", {"queue": "document-processing", "durable": True}) in events
+    assert (
+        "queue_bind",
         {
-            "event_type": event_type,
-            "version": version,
-            "task_id": TASK_ID,
-            "document_id": DOCUMENT_ID,
-            "tenant_id": TENANT_ID,
-            "storage_path": "/var/lib/rag/uploads/example.pdf",
-        }
-    ).encode()
-
-
-def test_parse_event_accepts_document_process_v1():
-    event = parse_event(valid_event_json())
-
-    assert event.event_type == "document.process"
-    assert event.version == 1
-    assert event.task_id == UUID(TASK_ID)
-    assert event.document_id == UUID(DOCUMENT_ID)
-    assert event.tenant_id == UUID(TENANT_ID)
-    assert event.storage_path == "/var/lib/rag/uploads/example.pdf"
-
-
-def test_parse_event_rejects_missing_fields():
-    payload = json.loads(valid_event_json())
-    del payload["storage_path"]
-
-    with pytest.raises(ValueError, match="invalid process event"):
-        parse_event(json.dumps(payload).encode())
-
-
-def test_parse_event_rejects_wrong_event_type():
-    with pytest.raises(ValueError, match="unexpected event type"):
-        parse_event(valid_event_json(event_type="document.created"))
-
-
-def test_parse_event_rejects_unknown_version():
-    with pytest.raises(ValueError, match="unsupported event version"):
-        parse_event(valid_event_json(version=2))
-
-
-def test_parse_event_rejects_invalid_json():
-    with pytest.raises(ValueError, match="invalid process event"):
-        parse_event(b"not-json")
-
-
-def test_parse_event_rejects_invalid_field_type():
-    payload = json.loads(valid_event_json())
-    payload["task_id"] = "not-a-uuid"
-
-    with pytest.raises(ValueError, match="invalid process event"):
-        parse_event(json.dumps(payload).encode())
-
-
-def test_parse_event_rejects_extra_fields():
-    payload = json.loads(valid_event_json())
-    payload["unexpected"] = "value"
-
-    with pytest.raises(ValueError, match="invalid process event"):
-        parse_event(json.dumps(payload).encode())
+            "queue": "document-processing",
+            "exchange": "rag.events",
+            "routing_key": "document.process",
+        },
+    ) in events
+    assert ("basic_qos", {"prefetch_count": 1}) in events
+    consume = next(item for item in events if item[0] == "basic_consume")
+    assert consume[1]["queue"] == "document-processing"
+    assert consume[1]["auto_ack"] is False
+    callback = next(item for item in events if item[0] == "callback")
+    assert callback[1:5] == ("channel", "method", "properties", b"body")
+    assert callback[6] is settings
+    assert events[-3:] == ["channel.close", "connection.close", "repository.close"]
