@@ -1,0 +1,316 @@
+import hashlib
+from uuid import uuid4
+
+import psycopg
+import pytest
+from psycopg.types.json import Json
+
+from app.chunker import ChunkResult
+from app.event import ChunkEvent
+from app.repository import ChunkingRepository
+
+
+@pytest.fixture
+def repo(database_connection):
+    with database_connection.cursor() as cursor:
+        cursor.execute("SELECT current_schema()")
+        schema_name = cursor.fetchone()[0]
+
+    def connect():
+        connection = psycopg.connect(database_connection.info.dsn)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT set_config('search_path', %s, false)",
+                (f'"{schema_name}", public',),
+            )
+        connection.commit()
+        return connection
+
+    repository = ChunkingRepository(
+        database_connection.info.dsn,
+        connection_factory=connect,
+    )
+    yield repository
+    repository.close()
+
+
+@pytest.fixture
+def chunk_event(chunking_fixture):
+    return ChunkEvent(
+        event_type="document.chunk",
+        version=1,
+        task_id=chunking_fixture["task_id"],
+        document_id=chunking_fixture["document_id"],
+        tenant_id=chunking_fixture["tenant_id"],
+    )
+
+
+def fetch_task(connection, task_id):
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT status, attempts, error_message FROM tasks WHERE id = %s",
+            (task_id,),
+        )
+        return cursor.fetchone()
+
+
+def fetch_document(connection, document_id):
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT status FROM documents WHERE id = %s",
+            (document_id,),
+        )
+        return cursor.fetchone()
+
+
+def count_chunks(connection, document_id):
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT count(*) FROM document_chunks WHERE document_id = %s",
+            (document_id,),
+        )
+        return cursor.fetchone()[0]
+
+
+def make_chunk(index, text="chunk text", version="chars-v1"):
+    return ChunkResult(
+        chunk_index=index,
+        text_content=text,
+        page_start=1,
+        page_end=1,
+        char_start=index * 10,
+        char_end=index * 10 + 10,
+        content_hash=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        chunker_version=version,
+    )
+
+
+def test_claim_task_marks_processing_and_increments_attempts(
+    repo, database_connection, chunk_event
+):
+    result = repo.claim_task(chunk_event)
+
+    assert result.claimed is True
+    assert result.terminal is False
+    assert result.attempts == 1
+    assert result.payload == {
+        "chunk_size_chars": 4000,
+        "chunk_overlap_chars": 400,
+        "chunker_version": "chars-v1",
+    }
+    status, attempts, _ = fetch_task(database_connection, chunk_event.task_id)
+    assert status == "processing"
+    assert attempts == 1
+    assert fetch_document(database_connection, chunk_event.document_id)[0] == (
+        "completed"
+    )
+
+
+def test_completed_task_is_terminal(repo, database_connection, chunk_event):
+    repo.claim_task(chunk_event)
+    repo.complete_task(chunk_event, (make_chunk(0),))
+
+    result = repo.claim_task(chunk_event)
+
+    assert result.claimed is False
+    assert result.terminal is True
+    assert count_chunks(database_connection, chunk_event.document_id) == 1
+    assert fetch_document(database_connection, chunk_event.document_id)[0] == (
+        "completed"
+    )
+
+
+def test_fetch_pages_returns_page_order(
+    repo, database_connection, chunk_event
+):
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            "DELETE FROM document_pages WHERE document_id = %s",
+            (chunk_event.document_id,),
+        )
+        for page_number, text_content in (
+            (3, "third"),
+            (1, "first"),
+            (2, "second"),
+        ):
+            cursor.execute(
+                """
+                INSERT INTO document_pages (
+                    document_id, page_number, text_content, metadata
+                )
+                VALUES (%s, %s, %s, %s)
+                """,
+                (
+                    chunk_event.document_id,
+                    page_number,
+                    text_content,
+                    Json({}),
+                ),
+            )
+    database_connection.commit()
+
+    pages = repo.fetch_pages(chunk_event)
+
+    assert [page.page_number for page in pages] == [1, 2, 3]
+    assert [page.text_content for page in pages] == [
+        "first",
+        "second",
+        "third",
+    ]
+    assert fetch_document(database_connection, chunk_event.document_id)[0] == (
+        "completed"
+    )
+
+
+def test_complete_task_replaces_chunks_and_marks_completed(
+    repo, database_connection, chunk_event
+):
+    repo.claim_task(chunk_event)
+    with database_connection.cursor() as cursor:
+        stale = make_chunk(0, text="stale chunk")
+        cursor.execute(
+            """
+            INSERT INTO document_chunks (
+                document_id, chunk_index, text_content,
+                page_start, page_end, char_start, char_end,
+                content_hash, chunker_version
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                chunk_event.document_id,
+                stale.chunk_index,
+                stale.text_content,
+                stale.page_start,
+                stale.page_end,
+                stale.char_start,
+                stale.char_end,
+                stale.content_hash,
+                stale.chunker_version,
+            ),
+        )
+    database_connection.commit()
+    assert count_chunks(database_connection, chunk_event.document_id) == 1
+
+    fresh = (make_chunk(0, text="fresh one"), make_chunk(1, text="fresh two"))
+    repo.complete_task(chunk_event, fresh)
+
+    assert count_chunks(database_connection, chunk_event.document_id) == 2
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT chunk_index, text_content
+            FROM document_chunks
+            WHERE document_id = %s
+            ORDER BY chunk_index
+            """,
+            (chunk_event.document_id,),
+        )
+        rows = cursor.fetchall()
+    assert rows == [(0, "fresh one"), (1, "fresh two")]
+    assert fetch_task(database_connection, chunk_event.task_id)[0] == (
+        "completed"
+    )
+    assert fetch_document(database_connection, chunk_event.document_id)[0] == (
+        "completed"
+    )
+
+
+def test_complete_task_rolls_back_on_duplicate_chunk_index(
+    repo, database_connection, chunk_event
+):
+    repo.claim_task(chunk_event)
+    with database_connection.cursor() as cursor:
+        existing = make_chunk(0, text="existing chunk")
+        cursor.execute(
+            """
+            INSERT INTO document_chunks (
+                document_id, chunk_index, text_content,
+                page_start, page_end, char_start, char_end,
+                content_hash, chunker_version
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                chunk_event.document_id,
+                existing.chunk_index,
+                existing.text_content,
+                existing.page_start,
+                existing.page_end,
+                existing.char_start,
+                existing.char_end,
+                existing.content_hash,
+                existing.chunker_version,
+            ),
+        )
+    database_connection.commit()
+
+    duplicate = (
+        make_chunk(0, text="first duplicate"),
+        make_chunk(0, text="second duplicate"),
+    )
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        repo.complete_task(chunk_event, duplicate)
+
+    assert count_chunks(database_connection, chunk_event.document_id) == 1
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT text_content FROM document_chunks WHERE document_id = %s",
+            (chunk_event.document_id,),
+        )
+        assert cursor.fetchone()[0] == "existing chunk"
+    assert fetch_task(database_connection, chunk_event.task_id)[0] == (
+        "processing"
+    )
+    assert fetch_document(database_connection, chunk_event.document_id)[0] == (
+        "completed"
+    )
+
+
+def test_fail_task_bounds_error_to_1024_code_points(
+    repo, database_connection, chunk_event
+):
+    repo.claim_task(chunk_event)
+    message = "é" * 1100
+
+    repo.fail_task(chunk_event, message)
+
+    status, _, error_message = fetch_task(
+        database_connection, chunk_event.task_id
+    )
+    assert status == "failed"
+    assert error_message == message[:1024]
+    assert len(error_message) == 1024
+    assert fetch_document(database_connection, chunk_event.document_id)[0] == (
+        "completed"
+    )
+
+
+def test_retry_or_fail_requeues_below_limit(
+    repo, database_connection, chunk_event
+):
+    repo.claim_task(chunk_event)
+
+    assert repo.retry_or_fail(chunk_event, "temporary failure", 3) is True
+
+    status, attempts, _ = fetch_task(database_connection, chunk_event.task_id)
+    assert status == "queued"
+    assert attempts == 1
+    assert fetch_document(database_connection, chunk_event.document_id)[0] == (
+        "completed"
+    )
+
+
+def test_retry_or_fail_marks_failed_at_limit(
+    repo, database_connection, chunk_event
+):
+    repo.claim_task(chunk_event)
+
+    assert repo.retry_or_fail(chunk_event, "permanent failure", 1) is False
+
+    assert fetch_task(database_connection, chunk_event.task_id)[0] == (
+        "failed"
+    )
+    assert fetch_document(database_connection, chunk_event.document_id)[0] == (
+        "completed"
+    )
