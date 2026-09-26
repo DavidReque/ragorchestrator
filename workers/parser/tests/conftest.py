@@ -44,6 +44,7 @@ def database_connection():
             "000001_init.up.sql",
             "000002_outbox.up.sql",
             "000003_document_processing.up.sql",
+            "000004_document_chunking.up.sql",
         ):
             apply_migration(connection, migration_name)
         connection.commit()

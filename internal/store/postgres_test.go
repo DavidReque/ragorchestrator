@@ -53,12 +53,14 @@ func TestMain(m *testing.M) {
 }
 
 func ensureTestSchema(ctx context.Context) error {
-	var tenantsExists, outboxExists bool
+	var tenantsExists, outboxExists, pagesExists, chunksExists bool
 	if err := testPool.QueryRow(ctx, `
 		SELECT
 			to_regclass('public.tenants') IS NOT NULL,
-			to_regclass('public.outbox_events') IS NOT NULL`).
-		Scan(&tenantsExists, &outboxExists); err != nil {
+			to_regclass('public.outbox_events') IS NOT NULL,
+			to_regclass('public.document_pages') IS NOT NULL,
+			to_regclass('public.document_chunks') IS NOT NULL`).
+		Scan(&tenantsExists, &outboxExists, &pagesExists, &chunksExists); err != nil {
 		return err
 	}
 
@@ -80,6 +82,24 @@ func ensureTestSchema(ctx context.Context) error {
 		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000002_outbox.up.sql"))
 		if err != nil {
 			return fmt.Errorf("read outbox migration: %w", err)
+		}
+		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
+			return err
+		}
+	}
+	if !pagesExists {
+		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000003_document_processing.up.sql"))
+		if err != nil {
+			return fmt.Errorf("read document processing migration: %w", err)
+		}
+		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
+			return err
+		}
+	}
+	if !chunksExists {
+		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000004_document_chunking.up.sql"))
+		if err != nil {
+			return fmt.Errorf("read document chunking migration: %w", err)
 		}
 		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
 			return err
@@ -224,6 +244,23 @@ func TestCreateDocumentTaskAndOutboxRollsBackAllRows(t *testing.T) {
 	))
 	require.False(t, repositoryHasDocument(t, document.ID))
 	require.False(t, repositoryHasTask(t, task.ID))
+}
+
+func TestCreateDocumentTaskAndOutboxAcceptsChunkEvent(t *testing.T) {
+	repo := newPostgresRepository(t)
+	tenantID := insertActiveTenant(t)
+	document := newPendingDocument(tenantID)
+	task := newQueuedTask(tenantID, document.ID)
+	event := newOutboxEvent(task.ID)
+	event.EventType = "document.chunk"
+
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(
+		context.Background(), document, task, event,
+	))
+	var status string
+	require.NoError(t, testPool.QueryRow(context.Background(),
+		`SELECT status FROM outbox_events WHERE id = $1`, event.ID).Scan(&status))
+	require.Equal(t, "pending", status)
 }
 
 func TestClaimOutboxEventsSetsLeaseAndIncrementsAttempts(t *testing.T) {
