@@ -65,13 +65,14 @@ func run() (runErr error) {
 		}
 	}()
 
-	publisher, err := processing.NewRabbitPublisher(
-		context.Background(),
-		cfg.RabbitMQURL,
-		cfg.RabbitMQExchange,
-		cfg.RabbitMQQueue,
-		cfg.RabbitMQKey,
-	)
+	publisher, err := processing.NewRabbitPublisher(context.Background(), processing.RabbitPublisherConfig{
+		URL:               cfg.RabbitMQURL,
+		Exchange:          cfg.RabbitMQExchange,
+		ProcessQueue:      cfg.RabbitMQQueue,
+		ProcessRoutingKey: cfg.RabbitMQKey,
+		ChunkQueue:        cfg.RabbitMQChunkQueue,
+		ChunkRoutingKey:   cfg.RabbitMQChunkKey,
+	})
 	if err != nil {
 		return fmt.Errorf("create publisher: %w", err)
 	}

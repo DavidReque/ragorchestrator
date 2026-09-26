@@ -79,10 +79,11 @@ func (f *fakeOutboxRepository) RescheduleOutboxEvent(_ context.Context, eventID 
 }
 
 type fakePublisher struct {
-	Events    []ProcessEvent
-	Err       error
-	Calls     *[]string
-	OnPublish func()
+	Events      []ProcessEvent
+	ChunkEvents []ChunkEvent
+	Err         error
+	Calls       *[]string
+	OnPublish   func()
 }
 
 var _ Publisher = (*fakePublisher)(nil)
@@ -92,6 +93,17 @@ func (f *fakePublisher) PublishDocumentProcess(_ context.Context, event ProcessE
 		*f.Calls = append(*f.Calls, "publish")
 	}
 	f.Events = append(f.Events, event)
+	if f.OnPublish != nil {
+		f.OnPublish()
+	}
+	return f.Err
+}
+
+func (f *fakePublisher) PublishDocumentChunk(_ context.Context, event ChunkEvent) error {
+	if f.Calls != nil {
+		*f.Calls = append(*f.Calls, "publish-chunk")
+	}
+	f.ChunkEvents = append(f.ChunkEvents, event)
 	if f.OnPublish != nil {
 		f.OnPublish()
 	}
@@ -109,6 +121,26 @@ func messageWithValidProcessEvent(t *testing.T, attempts int) store.OutboxMessag
 		DocumentID:  uuid.New(),
 		TenantID:    uuid.New(),
 		StoragePath: "/uploads/document.pdf",
+	}
+	payload, err := json.Marshal(event)
+	require.NoError(t, err)
+	return store.OutboxMessage{
+		ID:        uuid.New(),
+		TaskID:    event.TaskID,
+		EventType: event.EventType,
+		Payload:   payload,
+		Attempts:  attempts,
+	}
+}
+
+func messageWithValidChunkEvent(t *testing.T, attempts int) store.OutboxMessage {
+	t.Helper()
+	event := ChunkEvent{
+		EventType:  "document.chunk",
+		Version:    1,
+		TaskID:     uuid.New(),
+		DocumentID: uuid.New(),
+		TenantID:   uuid.New(),
 	}
 	payload, err := json.Marshal(event)
 	require.NoError(t, err)
@@ -166,6 +198,25 @@ func TestDispatchBatchPublishesBeforeMarking(t *testing.T) {
 
 	require.NoError(t, dispatcher.dispatchBatch(context.Background(), time.Unix(100, 0)))
 	require.Equal(t, []string{"claim", "publish", "mark"}, calls)
+}
+
+func TestDispatchBatchPublishesChunkEventAndMarksEvent(t *testing.T) {
+	calls := []string{}
+	message := messageWithValidChunkEvent(t, 1)
+	repo := &fakeOutboxRepository{
+		Messages: []store.OutboxMessage{message},
+		Calls:    &calls,
+	}
+	publisher := &fakePublisher{Calls: &calls}
+	dispatcher := newTestDispatcher(repo, publisher)
+
+	require.NoError(t, dispatcher.dispatchBatch(context.Background(), time.Unix(100, 0)))
+	require.Len(t, publisher.ChunkEvents, 1)
+	require.Empty(t, publisher.Events)
+	require.Equal(t, message.TaskID, publisher.ChunkEvents[0].TaskID)
+	require.Equal(t, message.ID, repo.PublishedID)
+	require.Equal(t, time.Unix(100, 0), repo.PublishedAt)
+	require.Equal(t, []string{"claim", "publish-chunk", "mark"}, calls)
 }
 
 func TestDispatchBatchReschedulesPublicationFailure(t *testing.T) {

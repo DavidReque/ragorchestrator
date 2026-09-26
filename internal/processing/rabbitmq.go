@@ -11,22 +11,24 @@ import (
 )
 
 type rabbitPublisher struct {
-	publishSlots  chan struct{}
-	stateMu       sync.Mutex
-	url           string
-	connection    *amqp091.Connection
-	channel       *amqp091.Channel
-	exchange      string
-	queue         string
-	routingKey    string
-	confirmations <-chan amqp091.Confirmation
-	closed        bool
+	publishSlots      chan struct{}
+	stateMu           sync.Mutex
+	url               string
+	connection        *amqp091.Connection
+	channel           *amqp091.Channel
+	exchange          string
+	processQueue      string
+	processRoutingKey string
+	chunkQueue        string
+	chunkRoutingKey   string
+	confirmations     <-chan amqp091.Confirmation
+	closed            bool
 }
 
 var _ Publisher = (*rabbitPublisher)(nil)
 
-func openRabbitTopology(ctx context.Context, url, exchange, queue, routingKey string) (*amqp091.Connection, *amqp091.Channel, <-chan amqp091.Confirmation, error) {
-	connection, err := amqp091.Dial(url)
+func openRabbitTopology(ctx context.Context, cfg RabbitPublisherConfig) (*amqp091.Connection, *amqp091.Channel, <-chan amqp091.Confirmation, error) {
+	connection, err := amqp091.Dial(cfg.URL)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("dial RabbitMQ: %w", err)
 	}
@@ -55,38 +57,56 @@ func openRabbitTopology(ctx context.Context, url, exchange, queue, routingKey st
 		closeResources()
 		return nil, nil, nil, err
 	}
-	if err := channel.ExchangeDeclare(exchange, "direct", true, false, false, false, nil); err != nil {
+	if err := channel.ExchangeDeclare(cfg.Exchange, "direct", true, false, false, false, nil); err != nil {
 		closeResources()
-		return nil, nil, nil, fmt.Errorf("declare RabbitMQ exchange %q: %w", exchange, err)
+		return nil, nil, nil, fmt.Errorf("declare RabbitMQ exchange %q: %w", cfg.Exchange, err)
 	}
 
 	if err := ctx.Err(); err != nil {
 		closeResources()
 		return nil, nil, nil, err
 	}
-	if _, err := channel.QueueDeclare(queue, true, false, false, false, nil); err != nil {
+	if _, err := channel.QueueDeclare(cfg.ProcessQueue, true, false, false, false, nil); err != nil {
 		closeResources()
-		return nil, nil, nil, fmt.Errorf("declare RabbitMQ queue %q: %w", queue, err)
+		return nil, nil, nil, fmt.Errorf("declare RabbitMQ queue %q: %w", cfg.ProcessQueue, err)
 	}
 
 	if err := ctx.Err(); err != nil {
 		closeResources()
 		return nil, nil, nil, err
 	}
-	if err := channel.QueueBind(queue, routingKey, exchange, false, nil); err != nil {
+	if err := channel.QueueBind(cfg.ProcessQueue, cfg.ProcessRoutingKey, cfg.Exchange, false, nil); err != nil {
 		closeResources()
-		return nil, nil, nil, fmt.Errorf("bind RabbitMQ queue %q: %w", queue, err)
+		return nil, nil, nil, fmt.Errorf("bind RabbitMQ queue %q: %w", cfg.ProcessQueue, err)
+	}
+
+	if err := ctx.Err(); err != nil {
+		closeResources()
+		return nil, nil, nil, err
+	}
+	if _, err := channel.QueueDeclare(cfg.ChunkQueue, true, false, false, false, nil); err != nil {
+		closeResources()
+		return nil, nil, nil, fmt.Errorf("declare RabbitMQ queue %q: %w", cfg.ChunkQueue, err)
+	}
+
+	if err := ctx.Err(); err != nil {
+		closeResources()
+		return nil, nil, nil, err
+	}
+	if err := channel.QueueBind(cfg.ChunkQueue, cfg.ChunkRoutingKey, cfg.Exchange, false, nil); err != nil {
+		closeResources()
+		return nil, nil, nil, fmt.Errorf("bind RabbitMQ queue %q: %w", cfg.ChunkQueue, err)
 	}
 
 	return connection, channel, confirmations, nil
 }
 
-func NewRabbitPublisher(ctx context.Context, url, exchange, queue, routingKey string) (Publisher, error) {
+func NewRabbitPublisher(ctx context.Context, cfg RabbitPublisherConfig) (Publisher, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	connection, channel, confirmations, err := openRabbitTopology(ctx, url, exchange, queue, routingKey)
+	connection, channel, confirmations, err := openRabbitTopology(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -94,14 +114,16 @@ func NewRabbitPublisher(ctx context.Context, url, exchange, queue, routingKey st
 	publishSlots := make(chan struct{}, 1)
 	publishSlots <- struct{}{}
 	return &rabbitPublisher{
-		publishSlots:  publishSlots,
-		url:           url,
-		connection:    connection,
-		channel:       channel,
-		exchange:      exchange,
-		queue:         queue,
-		routingKey:    routingKey,
-		confirmations: confirmations,
+		publishSlots:      publishSlots,
+		url:               cfg.URL,
+		connection:        connection,
+		channel:           channel,
+		exchange:          cfg.Exchange,
+		processQueue:      cfg.ProcessQueue,
+		processRoutingKey: cfg.ProcessRoutingKey,
+		chunkQueue:        cfg.ChunkQueue,
+		chunkRoutingKey:   cfg.ChunkRoutingKey,
+		confirmations:     confirmations,
 	}, nil
 }
 
@@ -133,6 +155,17 @@ func (p *rabbitPublisher) Close() error {
 	return firstErr
 }
 
+func (p *rabbitPublisher) topologyConfig() RabbitPublisherConfig {
+	return RabbitPublisherConfig{
+		URL:               p.url,
+		Exchange:          p.exchange,
+		ProcessQueue:      p.processQueue,
+		ProcessRoutingKey: p.processRoutingKey,
+		ChunkQueue:        p.chunkQueue,
+		ChunkRoutingKey:   p.chunkRoutingKey,
+	}
+}
+
 func (p *rabbitPublisher) ensureConnected(ctx context.Context) error {
 	if p.publishSlots == nil {
 		return errors.New("RabbitMQ publisher is closed")
@@ -148,7 +181,7 @@ func (p *rabbitPublisher) ensureConnected(ctx context.Context) error {
 		return nil
 	}
 
-	connection, channel, confirmations, err := openRabbitTopology(ctx, p.url, p.exchange, p.queue, p.routingKey)
+	connection, channel, confirmations, err := openRabbitTopology(ctx, p.topologyConfig())
 	if err != nil {
 		return err
 	}
@@ -199,14 +232,9 @@ func waitForConfirmation(ctx context.Context, confirmations <-chan amqp091.Confi
 	}
 }
 
-func (p *rabbitPublisher) PublishDocumentProcess(ctx context.Context, event ProcessEvent) error {
+func (p *rabbitPublisher) publish(ctx context.Context, routingKey, eventName string, body []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-
-	body, err := json.Marshal(event)
-	if err != nil {
-		return fmt.Errorf("marshal document process event: %w", err)
 	}
 
 	if p.publishSlots == nil {
@@ -237,7 +265,7 @@ func (p *rabbitPublisher) PublishDocumentProcess(ctx context.Context, event Proc
 	}
 
 	deliveryTag := channel.GetNextPublishSeqNo()
-	err = channel.PublishWithContext(ctx, p.exchange, p.routingKey, false, false, amqp091.Publishing{
+	err := channel.PublishWithContext(ctx, p.exchange, routingKey, false, false, amqp091.Publishing{
 		ContentType:  "application/json",
 		DeliveryMode: amqp091.Persistent,
 		Body:         body,
@@ -247,7 +275,7 @@ func (p *rabbitPublisher) PublishDocumentProcess(ctx context.Context, event Proc
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		return fmt.Errorf("publish document process event: %w", err)
+		return fmt.Errorf("publish %s: %w", eventName, err)
 	}
 
 	err = waitForConfirmation(ctx, confirmations, deliveryTag)
@@ -260,4 +288,30 @@ func (p *rabbitPublisher) PublishDocumentProcess(ctx context.Context, event Proc
 	}
 	p.publishSlots <- struct{}{}
 	return err
+}
+
+func (p *rabbitPublisher) PublishDocumentProcess(ctx context.Context, event ProcessEvent) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	body, err := json.Marshal(event)
+	if err != nil {
+		return fmt.Errorf("marshal document process event: %w", err)
+	}
+
+	return p.publish(ctx, p.processRoutingKey, "document process event", body)
+}
+
+func (p *rabbitPublisher) PublishDocumentChunk(ctx context.Context, event ChunkEvent) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	body, err := json.Marshal(event)
+	if err != nil {
+		return fmt.Errorf("marshal document chunk event: %w", err)
+	}
+
+	return p.publish(ctx, p.chunkRoutingKey, "document chunk event", body)
 }

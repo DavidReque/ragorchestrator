@@ -87,9 +87,24 @@ func requireRabbitMQ(t *testing.T) string {
 	return rabbitURL()
 }
 
-func newTestTopology(t *testing.T) (string, string, string) {
+func newTestTopology(t *testing.T) (string, string, string, string, string) {
 	t.Helper()
-	return "rag.events.test." + uuid.New().String(), "document-processing.test." + uuid.New().String(), "document.process"
+	return "rag.events.test." + uuid.New().String(),
+		"document-processing.test." + uuid.New().String(),
+		"document.process",
+		"document-chunking.test." + uuid.New().String(),
+		"document.chunk"
+}
+
+func newTestPublisherConfig(url, exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey string) RabbitPublisherConfig {
+	return RabbitPublisherConfig{
+		URL:               url,
+		Exchange:          exchange,
+		ProcessQueue:      processQueue,
+		ProcessRoutingKey: processRoutingKey,
+		ChunkQueue:        chunkQueue,
+		ChunkRoutingKey:   chunkRoutingKey,
+	}
 }
 
 func mustJSON(t *testing.T, event ProcessEvent) string {
@@ -99,10 +114,17 @@ func mustJSON(t *testing.T, event ProcessEvent) string {
 	return string(body)
 }
 
+func mustChunkJSON(t *testing.T, event ChunkEvent) string {
+	t.Helper()
+	body, err := json.Marshal(event)
+	require.NoError(t, err)
+	return string(body)
+}
+
 func TestNewRabbitPublisherDeclaresDurableTopologyAndPublishesPersistently(t *testing.T) {
 	url := requireRabbitMQ(t)
-	exchange, queue, routingKey := newTestTopology(t)
-	publisher, err := NewRabbitPublisher(context.Background(), url, exchange, queue, routingKey)
+	exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey := newTestTopology(t)
+	publisher, err := NewRabbitPublisher(context.Background(), newTestPublisherConfig(url, exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey))
 	require.NoError(t, err)
 	closer, ok := publisher.(interface{ Close() error })
 	require.True(t, ok)
@@ -117,27 +139,50 @@ func TestNewRabbitPublisherDeclaresDurableTopologyAndPublishesPersistently(t *te
 
 	err = channel.ExchangeDeclarePassive(exchange, "direct", true, false, false, false, nil)
 	require.NoError(t, err)
-	_, err = channel.QueueDeclarePassive(queue, true, false, false, false, nil)
+	_, err = channel.QueueDeclarePassive(processQueue, true, false, false, false, nil)
+	require.NoError(t, err)
+	_, err = channel.QueueDeclarePassive(chunkQueue, true, false, false, false, nil)
 	require.NoError(t, err)
 
-	event := ProcessEvent{
-		EventType:   routingKey,
+	processEvent := ProcessEvent{
+		EventType:   processRoutingKey,
 		Version:     1,
 		TaskID:      uuid.New(),
 		DocumentID:  uuid.New(),
 		TenantID:    uuid.New(),
 		StoragePath: "/uploads/a.pdf",
 	}
-	require.NoError(t, publisher.PublishDocumentProcess(context.Background(), event))
+	require.NoError(t, publisher.PublishDocumentProcess(context.Background(), processEvent))
 
-	deliveries, err := channel.Consume(queue, "", true, false, false, false, nil)
+	chunkEvent := ChunkEvent{
+		EventType:  chunkRoutingKey,
+		Version:    1,
+		TaskID:     uuid.New(),
+		DocumentID: uuid.New(),
+		TenantID:   uuid.New(),
+	}
+	require.NoError(t, publisher.PublishDocumentChunk(context.Background(), chunkEvent))
+
+	processDeliveries, err := channel.Consume(processQueue, "", true, false, false, false, nil)
 	require.NoError(t, err)
 	select {
-	case delivery := <-deliveries:
+	case delivery := <-processDeliveries:
 		require.Equal(t, uint8(amqp091.Persistent), delivery.DeliveryMode)
-		require.JSONEq(t, mustJSON(t, event), string(delivery.Body))
+		require.Equal(t, "application/json", delivery.ContentType)
+		require.JSONEq(t, mustJSON(t, processEvent), string(delivery.Body))
 	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for published event")
+		t.Fatal("timed out waiting for published process event")
+	}
+
+	chunkDeliveries, err := channel.Consume(chunkQueue, "", true, false, false, false, nil)
+	require.NoError(t, err)
+	select {
+	case delivery := <-chunkDeliveries:
+		require.Equal(t, uint8(amqp091.Persistent), delivery.DeliveryMode)
+		require.Equal(t, "application/json", delivery.ContentType)
+		require.JSONEq(t, mustChunkJSON(t, chunkEvent), string(delivery.Body))
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for published chunk event")
 	}
 }
 
@@ -151,8 +196,8 @@ func TestEnsureConnectedRejectsClosedPublisher(t *testing.T) {
 
 func TestPublishDocumentProcessReturnsErrorWhenRecoveryFails(t *testing.T) {
 	url := requireRabbitMQ(t)
-	exchange, queue, routingKey := newTestTopology(t)
-	publisher, err := NewRabbitPublisher(context.Background(), url, exchange, queue, routingKey)
+	exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey := newTestTopology(t)
+	publisher, err := NewRabbitPublisher(context.Background(), newTestPublisherConfig(url, exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey))
 	require.NoError(t, err)
 	closer, ok := publisher.(interface{ Close() error })
 	require.True(t, ok)
@@ -162,7 +207,7 @@ func TestPublishDocumentProcessReturnsErrorWhenRecoveryFails(t *testing.T) {
 	rabbitPublisher.url = "amqp://rag:rag@localhost:1/"
 
 	event := ProcessEvent{
-		EventType:   routingKey,
+		EventType:   processRoutingKey,
 		Version:     1,
 		TaskID:      uuid.New(),
 		DocumentID:  uuid.New(),
@@ -175,15 +220,15 @@ func TestPublishDocumentProcessReturnsErrorWhenRecoveryFails(t *testing.T) {
 
 func TestRabbitPublisherDoesNotReopenAfterClose(t *testing.T) {
 	url := requireRabbitMQ(t)
-	exchange, queue, routingKey := newTestTopology(t)
-	publisher, err := NewRabbitPublisher(context.Background(), url, exchange, queue, routingKey)
+	exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey := newTestTopology(t)
+	publisher, err := NewRabbitPublisher(context.Background(), newTestPublisherConfig(url, exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey))
 	require.NoError(t, err)
 	closer, ok := publisher.(interface{ Close() error })
 	require.True(t, ok)
 	require.NoError(t, closer.Close())
 
 	err = publisher.PublishDocumentProcess(context.Background(), ProcessEvent{
-		EventType:   routingKey,
+		EventType:   processRoutingKey,
 		Version:     1,
 		TaskID:      uuid.New(),
 		DocumentID:  uuid.New(),
@@ -195,8 +240,8 @@ func TestRabbitPublisherDoesNotReopenAfterClose(t *testing.T) {
 
 func TestRabbitPublisherPingReopensAfterConnectionClose(t *testing.T) {
 	url := requireRabbitMQ(t)
-	exchange, queue, routingKey := newTestTopology(t)
-	publisher, err := NewRabbitPublisher(context.Background(), url, exchange, queue, routingKey)
+	exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey := newTestTopology(t)
+	publisher, err := NewRabbitPublisher(context.Background(), newTestPublisherConfig(url, exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey))
 	require.NoError(t, err)
 	closer, ok := publisher.(interface{ Close() error })
 	require.True(t, ok)
@@ -209,15 +254,15 @@ func TestRabbitPublisherPingReopensAfterConnectionClose(t *testing.T) {
 
 func TestRabbitPublisherRepublishesAfterConnectionClose(t *testing.T) {
 	url := requireRabbitMQ(t)
-	exchange, queue, routingKey := newTestTopology(t)
-	publisher, err := NewRabbitPublisher(context.Background(), url, exchange, queue, routingKey)
+	exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey := newTestTopology(t)
+	publisher, err := NewRabbitPublisher(context.Background(), newTestPublisherConfig(url, exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey))
 	require.NoError(t, err)
 	closer, ok := publisher.(interface{ Close() error })
 	require.True(t, ok)
 	t.Cleanup(func() { _ = closer.Close() })
 
 	first := ProcessEvent{
-		EventType:   routingKey,
+		EventType:   processRoutingKey,
 		Version:     1,
 		TaskID:      uuid.New(),
 		DocumentID:  uuid.New(),
@@ -238,7 +283,7 @@ func TestRabbitPublisherRepublishesAfterConnectionClose(t *testing.T) {
 	}, 5*time.Second, 100*time.Millisecond, "RabbitMQ did not accept a new connection")
 
 	second := ProcessEvent{
-		EventType:   routingKey,
+		EventType:   processRoutingKey,
 		Version:     1,
 		TaskID:      uuid.New(),
 		DocumentID:  uuid.New(),
@@ -254,7 +299,7 @@ func TestRabbitPublisherRepublishesAfterConnectionClose(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = channel.Close() })
 
-	deliveries, err := channel.Consume(queue, "", true, false, false, false, nil)
+	deliveries, err := channel.Consume(processQueue, "", true, false, false, false, nil)
 	require.NoError(t, err)
 	for _, expected := range []ProcessEvent{first, second} {
 		select {

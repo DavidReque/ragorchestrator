@@ -12,8 +12,7 @@ import (
 )
 
 const (
-	processEventType     = "document.process"
-	maxErrorMessageRunes = 1024
+	maxErrorMessageRunes = 1024 // Maximum number of runes to store in the error message field of the outbox event. This limit is set to prevent excessively long error messages from being stored, which could lead to performance issues or storage constraints. By bounding the error message length, we ensure that only relevant and concise information is retained for debugging and analysis purposes.
 )
 
 type Config struct {
@@ -99,14 +98,29 @@ func (d *Dispatcher) dispatchBatch(ctx context.Context, now time.Time) error {
 
 	var firstErr error
 	for _, message := range messages {
-		event, err := decodeProcessEvent(message)
-		if err != nil {
+		var publishErr error
+		switch message.EventType {
+		case ProcessEventType:
+			event, err := decodeProcessEvent(message)
+			if err != nil {
+				firstErr = firstError(firstErr, d.reschedule(ctx, message, now, err))
+				continue
+			}
+			publishErr = d.publisher.PublishDocumentProcess(ctx, event)
+		case ChunkEventType:
+			event, err := decodeChunkEvent(message)
+			if err != nil {
+				firstErr = firstError(firstErr, d.reschedule(ctx, message, now, err))
+				continue
+			}
+			publishErr = d.publisher.PublishDocumentChunk(ctx, event)
+		default:
+			err := fmt.Errorf("unsupported outbox event type %q", message.EventType)
 			firstErr = firstError(firstErr, d.reschedule(ctx, message, now, err))
 			continue
 		}
-
-		if err := d.publisher.PublishDocumentProcess(ctx, event); err != nil {
-			firstErr = firstError(firstErr, d.reschedule(ctx, message, now, err))
+		if publishErr != nil {
+			firstErr = firstError(firstErr, d.reschedule(ctx, message, now, publishErr))
 			continue
 		}
 
@@ -122,8 +136,25 @@ func decodeProcessEvent(message store.OutboxMessage) (ProcessEvent, error) {
 	if err := json.Unmarshal(message.Payload, &event); err != nil {
 		return ProcessEvent{}, fmt.Errorf("decode outbox payload: %w", err)
 	}
-	if message.EventType != processEventType || event.EventType != message.EventType {
+	if message.EventType != ProcessEventType || event.EventType != message.EventType {
 		return ProcessEvent{}, fmt.Errorf("outbox event type %q does not match row type %q", event.EventType, message.EventType)
+	}
+	if event.Version != 1 {
+		return ProcessEvent{}, fmt.Errorf("unsupported outbox event version %d for type %q", event.Version, message.EventType)
+	}
+	return event, nil
+}
+
+func decodeChunkEvent(message store.OutboxMessage) (ChunkEvent, error) {
+	var event ChunkEvent
+	if err := json.Unmarshal(message.Payload, &event); err != nil {
+		return ChunkEvent{}, fmt.Errorf("decode outbox payload: %w", err)
+	}
+	if message.EventType != ChunkEventType || event.EventType != message.EventType {
+		return ChunkEvent{}, fmt.Errorf("outbox event type %q does not match row type %q", event.EventType, message.EventType)
+	}
+	if event.Version != 1 {
+		return ChunkEvent{}, fmt.Errorf("unsupported outbox event version %d for type %q", event.Version, message.EventType)
 	}
 	return event, nil
 }

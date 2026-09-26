@@ -15,6 +15,8 @@ var environmentVariables = []string{
 	"RABBITMQ_EXCHANGE",
 	"RABBITMQ_QUEUE",
 	"RABBITMQ_ROUTING_KEY",
+	"RABBITMQ_CHUNK_QUEUE",
+	"RABBITMQ_CHUNK_ROUTING_KEY",
 	"UPLOAD_DIR",
 	"MAX_UPLOAD_BYTES",
 	"OUTBOX_POLL_INTERVAL",
@@ -51,6 +53,8 @@ func TestLoadUsesDefaults(t *testing.T) {
 	require.Equal(t, ":8080", cfg.HTTPAddr)
 	require.Equal(t, int64(25*1024*1024), cfg.MaxUploadBytes)
 	require.Equal(t, "document.process", cfg.RabbitMQKey)
+	require.Equal(t, "document-chunking", cfg.RabbitMQChunkQueue)
+	require.Equal(t, "document.chunk", cfg.RabbitMQChunkKey)
 	require.Equal(t, time.Second, cfg.OutboxPollInterval)
 	require.Equal(t, 10, cfg.OutboxBatchSize)
 	require.Equal(t, 30*time.Second, cfg.OutboxLease)
@@ -155,6 +159,8 @@ func TestLoadUsesEnvironmentOverrides(t *testing.T) {
 		RabbitMQExchange:   "documents",
 		RabbitMQQueue:      "processing",
 		RabbitMQKey:        "document.created",
+		RabbitMQChunkQueue: "document-chunking",
+		RabbitMQChunkKey:   "document.chunk",
 		UploadDir:          "/tmp/uploads",
 		MaxUploadBytes:     1024,
 		OutboxPollInterval: 250 * time.Millisecond,
