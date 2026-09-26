@@ -4,6 +4,20 @@ from pathlib import Path
 
 
 @dataclass(frozen=True)
+class ChunkingConfig:
+    size_chars: int
+    overlap_chars: int
+    version: str
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "chunk_size_chars": self.size_chars,
+            "chunk_overlap_chars": self.overlap_chars,
+            "chunker_version": self.version,
+        }
+
+
+@dataclass(frozen=True)
 class Settings:
     database_url: str
     rabbitmq_url: str
@@ -13,6 +27,7 @@ class Settings:
     upload_dir: Path
     parser_max_attempts: int
     parser_version: str
+    chunking: ChunkingConfig
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -35,6 +50,28 @@ class Settings:
         if not 1 <= parser_max_attempts <= 100:
             raise ValueError("PARSER_MAX_ATTEMPTS must be an integer from 1 to 100")
 
+        size_value = os.getenv("CHUNK_SIZE_CHARS", "4000")
+        try:
+            size_chars = int(size_value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("CHUNK_SIZE_CHARS must be a positive integer") from exc
+        if size_chars <= 0:
+            raise ValueError("CHUNK_SIZE_CHARS must be a positive integer")
+
+        overlap_value = os.getenv("CHUNK_OVERLAP_CHARS", "400")
+        try:
+            overlap_chars = int(overlap_value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("CHUNK_OVERLAP_CHARS must be an integer >= 0") from exc
+        if overlap_chars < 0:
+            raise ValueError("CHUNK_OVERLAP_CHARS must be an integer >= 0")
+        if overlap_chars >= size_chars:
+            raise ValueError("CHUNK_OVERLAP_CHARS must be less than CHUNK_SIZE_CHARS")
+
+        chunker_version = os.getenv("CHUNKER_VERSION", "chars-v1")
+        if not chunker_version or not chunker_version.strip():
+            raise ValueError("CHUNKER_VERSION must be non-empty")
+
         return cls(
             database_url=database_url,
             rabbitmq_url=os.getenv(
@@ -48,4 +85,9 @@ class Settings:
             upload_dir=upload_dir,
             parser_max_attempts=parser_max_attempts,
             parser_version=os.getenv("PARSER_VERSION", "pymupdf-v1"),
+            chunking=ChunkingConfig(
+                size_chars=size_chars,
+                overlap_chars=overlap_chars,
+                version=chunker_version,
+            ),
         )

@@ -1,10 +1,13 @@
 from dataclasses import dataclass
 from typing import Any, Callable
+from uuid import uuid4
+import json
 
 import psycopg
 from psycopg.types.json import Json
 
-from .event import ProcessEvent
+from .config import ChunkingConfig
+from .event import ProcessEvent, build_chunk_event
 from .extractor import ExtractionResult
 
 
@@ -122,6 +125,7 @@ class ProcessingRepository:
         event: ProcessEvent,
         result: ExtractionResult,
         parser_version: str,
+        chunking: ChunkingConfig,
     ) -> None:
         with self._connection_factory() as connection:
             with connection.cursor() as cursor:
@@ -184,6 +188,60 @@ class ProcessingRepository:
                 )
                 if cursor.rowcount != 1:
                     raise RuntimeError("task is not processing")
+
+                chunk_task_id = uuid4()
+                cursor.execute(
+                    """
+                    INSERT INTO tasks (
+                        id, tenant_id, document_id, task_type, status,
+                        attempts, queued_at, payload
+                    )
+                    VALUES (%s, %s, %s, 'document.chunk', 'queued', 0, NOW(), %s)
+                    ON CONFLICT (document_id, task_type) DO NOTHING
+                    RETURNING id
+                    """,
+                    (
+                        chunk_task_id,
+                        event.tenant_id,
+                        event.document_id,
+                        Json(chunking.as_payload()),
+                    ),
+                )
+                inserted = cursor.fetchone()
+                if inserted is None:
+                    cursor.execute(
+                        """
+                        SELECT id FROM tasks
+                        WHERE document_id = %s AND task_type = 'document.chunk'
+                        FOR UPDATE
+                        """,
+                        (event.document_id,),
+                    )
+                    existing = cursor.fetchone()
+                    if existing is None:
+                        raise RuntimeError("chunk task disappeared")
+                    chunk_task_id = existing[0]
+                else:
+                    chunk_task_id = inserted[0]
+
+                chunk_event = build_chunk_event(
+                    chunk_task_id, event.document_id, event.tenant_id
+                )
+                chunk_payload = json.loads(chunk_event.model_dump_json())
+                cursor.execute(
+                    """
+                    INSERT INTO outbox_events (
+                        id, task_id, event_type, payload, status, attempts
+                    )
+                    VALUES (%s, %s, 'document.chunk', %s, 'pending', 0)
+                    ON CONFLICT (task_id, event_type) DO NOTHING
+                    """,
+                    (
+                        uuid4(),
+                        chunk_task_id,
+                        Json(chunk_payload),
+                    ),
+                )
 
     def fail_task(self, event: ProcessEvent, message: str) -> None:
         bounded_message = message[:1024]

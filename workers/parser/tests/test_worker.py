@@ -5,7 +5,7 @@ from uuid import UUID
 
 import pytest
 
-from app.config import Settings
+from app.config import ChunkingConfig, Settings
 from app.extractor import ExtractionResult, PageResult, PermanentProcessingError
 from app.repository import ClaimResult
 from app.worker import process_message
@@ -56,7 +56,7 @@ class FakeRepository:
             return self.claim_result
         return ClaimResult(True, False, False, event.storage_path, 1)
 
-    def complete_task(self, event, result, parser_version):
+    def complete_task(self, event, result, parser_version, chunking):
         self.events.append("complete")
         self.calls.append("complete")
         if self.complete_error:
@@ -102,6 +102,9 @@ def settings(tmp_path):
         upload_dir=tmp_path,
         parser_max_attempts=3,
         parser_version="test-parser",
+        chunking=ChunkingConfig(
+            size_chars=4000, overlap_chars=400, version="chars-v1"
+        ),
     )
 
 

@@ -75,7 +75,7 @@ def process_message(
         return
 
     try:
-        repository.complete_task(event, result, settings.parser_version)
+        repository.complete_task(event, result, settings.parser_version, settings.chunking)
     except Exception as exc:
         _retry_or_ack_or_requeue(
             channel, method, repository, settings, event, str(exc), exc

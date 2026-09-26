@@ -3,9 +3,13 @@ from uuid import uuid4
 import psycopg
 import pytest
 
+from app.config import ChunkingConfig
 from app.event import ProcessEvent
 from app.extractor import ExtractionResult, PageResult
 from app.repository import ClaimResult, ProcessingRepository
+
+
+CHUNKING = ChunkingConfig(size_chars=4000, overlap_chars=400, version="chars-v1")
 
 
 def table_columns(connection, table_name: str) -> set[str]:
@@ -31,6 +35,80 @@ def test_phase_2_schema_contains_page_results(database_connection):
     assert {"document_id", "page_number", "text_content", "metadata"} <= (
         page_columns
     )
+
+
+def test_phase_3_schema_contains_chunk_results(database_connection):
+    chunk_columns = table_columns(database_connection, "document_chunks")
+    assert {
+        "document_id",
+        "chunk_index",
+        "text_content",
+        "page_start",
+        "page_end",
+        "char_start",
+        "char_end",
+        "content_hash",
+        "chunker_version",
+    } <= chunk_columns
+
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT pg_get_constraintdef(oid) "
+            "FROM pg_constraint "
+            "WHERE conrelid = 'outbox_events'::regclass "
+            "AND conname = 'outbox_events_event_type_check'"
+        )
+        assert "document.chunk" in cursor.fetchone()[0]
+
+
+def test_task_type_unique_per_document(database_connection):
+    tenant_id = uuid4()
+    document_id = uuid4()
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            """
+            INSERT INTO tenants (id, name, slug)
+            VALUES (%s, %s, %s)
+            """,
+            (tenant_id, "Parser integration tenant", f"parser-{tenant_id}"),
+        )
+        cursor.execute(
+            """
+            INSERT INTO documents (
+                id, tenant_id, original_filename, content_type, size_bytes,
+                storage_path, status
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                document_id,
+                tenant_id,
+                "document.pdf",
+                "application/pdf",
+                1,
+                f"/uploads/{document_id}.pdf",
+                "pending",
+            ),
+        )
+        cursor.execute(
+            """
+            INSERT INTO tasks (id, tenant_id, document_id, task_type, status)
+            VALUES (%s, %s, %s, %s, %s)
+            """,
+            (uuid4(), tenant_id, document_id, "document.parse", "pending"),
+        )
+    database_connection.commit()
+
+    with pytest.raises(psycopg.errors.UniqueViolation):
+        with database_connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO tasks (id, tenant_id, document_id, task_type, status)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (uuid4(), tenant_id, document_id, "document.parse", "pending"),
+            )
+    database_connection.rollback()
 
 
 @pytest.fixture
@@ -316,12 +394,79 @@ def test_completed_task_is_idempotent(
     repo, database_connection, queued_event, extraction_result
 ):
     repo.claim_task(queued_event)
-    repo.complete_task(queued_event, extraction_result, "pymupdf-v1")
-    repo.complete_task(queued_event, extraction_result, "pymupdf-v1")
+    repo.complete_task(queued_event, extraction_result, "pymupdf-v1", CHUNKING)
+    repo.complete_task(queued_event, extraction_result, "pymupdf-v1", CHUNKING)
 
     assert count_document_pages(database_connection, queued_event.document_id) == len(
         extraction_result.pages
     )
+
+
+def test_complete_task_creates_chunk_task_and_outbox_event(
+    repo, database_connection, queued_event, extraction_result
+):
+    repo.claim_task(queued_event)
+    repo.complete_task(queued_event, extraction_result, "pymupdf-v1", CHUNKING)
+
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT id, tenant_id, document_id, task_type, status, payload "
+            "FROM tasks WHERE document_id = %s AND task_type = 'document.chunk'",
+            (queued_event.document_id,),
+        )
+        chunk_tasks = cursor.fetchall()
+    assert len(chunk_tasks) == 1
+    chunk_task_id, tenant_id, document_id, task_type, status, payload = chunk_tasks[0]
+    assert task_type == "document.chunk"
+    assert status == "queued"
+    assert tenant_id == queued_event.tenant_id
+    assert document_id == queued_event.document_id
+    assert payload["chunk_size_chars"] == 4000
+    assert payload["chunk_overlap_chars"] == 400
+    assert payload["chunker_version"] == "chars-v1"
+
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT task_id, event_type, payload, status FROM outbox_events "
+            "WHERE task_id = %s AND event_type = 'document.chunk'",
+            (chunk_task_id,),
+        )
+        events = cursor.fetchall()
+    assert len(events) == 1
+    event_task_id, event_type, event_payload, event_status = events[0]
+    assert event_task_id == chunk_task_id
+    assert event_type == "document.chunk"
+    assert event_status == "pending"
+    assert event_payload["task_id"] == str(chunk_task_id)
+    assert event_payload["document_id"] == str(queued_event.document_id)
+    assert event_payload["tenant_id"] == str(queued_event.tenant_id)
+
+
+def test_complete_task_does_not_duplicate_chunk_handoff_on_retry(
+    repo, database_connection, queued_event, extraction_result
+):
+    repo.claim_task(queued_event)
+    repo.complete_task(queued_event, extraction_result, "pymupdf-v1", CHUNKING)
+    repo.complete_task(queued_event, extraction_result, "pymupdf-v1", CHUNKING)
+
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT id, tenant_id, document_id, task_type, status, payload "
+            "FROM tasks WHERE document_id = %s AND task_type = 'document.chunk'",
+            (queued_event.document_id,),
+        )
+        chunk_tasks = cursor.fetchall()
+    assert len(chunk_tasks) == 1
+    chunk_task_id = chunk_tasks[0][0]
+
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT task_id, event_type, payload, status FROM outbox_events "
+            "WHERE task_id = %s AND event_type = 'document.chunk'",
+            (chunk_task_id,),
+        )
+        events = cursor.fetchall()
+    assert len(events) == 1
 
 
 def test_complete_task_rolls_back_page_inserts_on_failure(
@@ -334,10 +479,33 @@ def test_complete_task_rolls_back_page_inserts_on_failure(
     )
 
     with pytest.raises(psycopg.errors.UniqueViolation):
-        repo.complete_task(queued_event, result, "pymupdf-v1")
+        repo.complete_task(queued_event, result, "pymupdf-v1", CHUNKING)
 
     assert count_document_pages(database_connection, queued_event.document_id) == 0
     assert fetch_task(database_connection, queued_event.task_id)[0] == "processing"
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT id, tenant_id, document_id, task_type, status, payload "
+            "FROM tasks WHERE document_id = %s AND task_type = 'document.chunk'",
+            (queued_event.document_id,),
+        )
+        assert cursor.fetchall() == []
+        cursor.execute(
+            "SELECT task_id, event_type, payload, status FROM outbox_events "
+            "WHERE event_type = 'document.chunk'"
+        )
+        chunk_events = [
+            row
+            for row in cursor.fetchall()
+        ]
+    # No chunk outbox rows may reference this document's chunk task; the
+    # document has no chunk task so any chunk event would be orphaned.
+    # Filter by document id inside payload when present.
+    assert [
+        row
+        for row in chunk_events
+        if row[2].get("document_id") == str(queued_event.document_id)
+    ] == []
 
 
 def test_fail_task_truncates_error_to_1024_code_points(

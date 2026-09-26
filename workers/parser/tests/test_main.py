@@ -1,7 +1,7 @@
 import pytest
 
 from app import main as main_module
-from app.config import Settings
+from app.config import ChunkingConfig, Settings
 from app.main import ProcessEvent, parse_event
 
 
@@ -29,6 +29,75 @@ def test_settings_from_env_uses_parser_defaults(monkeypatch, tmp_path):
     assert settings.upload_dir == tmp_path.resolve()
     assert settings.parser_max_attempts == 3
     assert settings.parser_version == "pymupdf-v1"
+
+
+def test_settings_from_env_uses_chunking_defaults(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
+    for name in ("CHUNK_SIZE_CHARS", "CHUNK_OVERLAP_CHARS", "CHUNKER_VERSION"):
+        monkeypatch.delenv(name, raising=False)
+
+    settings = Settings.from_env()
+
+    assert settings.chunking.size_chars == 4000
+    assert settings.chunking.overlap_chars == 400
+    assert settings.chunking.version == "chars-v1"
+
+
+def test_settings_from_env_reads_chunking_overrides(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setenv("CHUNK_SIZE_CHARS", "1000")
+    monkeypatch.setenv("CHUNK_OVERLAP_CHARS", "100")
+    monkeypatch.setenv("CHUNKER_VERSION", "chars-v2")
+
+    settings = Settings.from_env()
+
+    assert settings.chunking.size_chars == 1000
+    assert settings.chunking.overlap_chars == 100
+    assert settings.chunking.version == "chars-v2"
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "not-an-integer"])
+def test_settings_rejects_non_positive_chunk_size(monkeypatch, tmp_path, value):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setenv("CHUNK_SIZE_CHARS", value)
+
+    with pytest.raises(ValueError, match="CHUNK_SIZE_CHARS"):
+        Settings.from_env()
+
+
+def test_settings_rejects_negative_chunk_overlap(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setenv("CHUNK_OVERLAP_CHARS", "-1")
+
+    with pytest.raises(ValueError, match="CHUNK_OVERLAP_CHARS"):
+        Settings.from_env()
+
+
+@pytest.mark.parametrize(
+    ("size", "overlap"),
+    [("100", "100"), ("100", "150")],
+)
+def test_settings_rejects_overlap_gte_size(monkeypatch, tmp_path, size, overlap):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setenv("CHUNK_SIZE_CHARS", size)
+    monkeypatch.setenv("CHUNK_OVERLAP_CHARS", overlap)
+
+    with pytest.raises(ValueError, match="CHUNK_OVERLAP_CHARS"):
+        Settings.from_env()
+
+
+def test_settings_rejects_empty_chunker_version(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setenv("CHUNKER_VERSION", "")
+
+    with pytest.raises(ValueError, match="CHUNKER_VERSION"):
+        Settings.from_env()
 
 
 @pytest.mark.parametrize(
@@ -80,6 +149,9 @@ def test_main_declares_durable_topology_and_closes_resources(monkeypatch, tmp_pa
         upload_dir=tmp_path,
         parser_max_attempts=3,
         parser_version="pymupdf-v1",
+        chunking=ChunkingConfig(
+            size_chars=4000, overlap_chars=400, version="chars-v1"
+        ),
     )
 
     class FakeRepository:

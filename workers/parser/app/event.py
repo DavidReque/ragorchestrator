@@ -26,3 +26,25 @@ def parse_event(body: bytes) -> ProcessEvent:
         raise ValueError(f"unsupported event version {event.version}")
 
     return event
+
+
+class ChunkEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    event_type: str
+    version: int
+    task_id: UUID
+    document_id: UUID
+    tenant_id: UUID
+
+
+def build_chunk_event(
+    task_id: UUID, document_id: UUID, tenant_id: UUID
+) -> ChunkEvent:
+    return ChunkEvent(
+        event_type="document.chunk",
+        version=1,
+        task_id=task_id,
+        document_id=document_id,
+        tenant_id=tenant_id,
+    )

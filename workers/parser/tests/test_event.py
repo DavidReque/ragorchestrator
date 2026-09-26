@@ -4,7 +4,8 @@ from uuid import UUID
 import pytest
 
 from app.config import Settings
-from app.event import parse_event
+from app.event import build_chunk_event, ChunkEvent, parse_event
+from pydantic import ValidationError
 
 
 TASK_ID = "11111111-1111-4111-8111-111111111111"
@@ -124,3 +125,31 @@ def test_settings_requires_existing_upload_directory(monkeypatch, tmp_path):
 
     with pytest.raises(ValueError, match="UPLOAD_DIR"):
         Settings.from_env()
+
+
+def test_build_chunk_event_has_strict_contract():
+    event = build_chunk_event(
+        UUID(TASK_ID), UUID(DOCUMENT_ID), UUID(TENANT_ID)
+    )
+
+    assert event.model_dump() == {
+        "event_type": "document.chunk",
+        "version": 1,
+        "task_id": UUID(TASK_ID),
+        "document_id": UUID(DOCUMENT_ID),
+        "tenant_id": UUID(TENANT_ID),
+    }
+
+
+def test_chunk_event_rejects_extra_fields():
+    with pytest.raises(ValidationError):
+        ChunkEvent.model_validate(
+            {
+                "event_type": "document.chunk",
+                "version": 1,
+                "task_id": TASK_ID,
+                "document_id": DOCUMENT_ID,
+                "tenant_id": TENANT_ID,
+                "unexpected": True,
+            }
+        )
