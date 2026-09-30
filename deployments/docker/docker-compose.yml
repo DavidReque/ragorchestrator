@@ -62,6 +62,8 @@ services:
       RABBITMQ_EXCHANGE: rag.events
       RABBITMQ_QUEUE: document-processing
       RABBITMQ_ROUTING_KEY: document.process
+      RABBITMQ_CHUNK_QUEUE: document-chunking
+      RABBITMQ_CHUNK_ROUTING_KEY: document.chunk
       UPLOAD_DIR: /var/lib/rag/uploads
       MAX_UPLOAD_BYTES: "26214400"
       OUTBOX_POLL_INTERVAL: 1s
@@ -97,8 +99,34 @@ services:
       UPLOAD_DIR: /var/lib/rag/uploads
       PARSER_MAX_ATTEMPTS: "3"
       PARSER_VERSION: pymupdf-v1
+      CHUNK_SIZE_CHARS: "4000"
+      CHUNK_OVERLAP_CHARS: "400"
+      CHUNKER_VERSION: chars-v1
     volumes:
       - rag-uploads:/var/lib/rag/uploads
+    restart: unless-stopped
+
+  chunker:
+    build:
+      context: ../../workers/chunker
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgres://rag:rag@postgres:5432/rag?sslmode=disable
+      RABBITMQ_URL: amqp://rag:rag@rabbitmq:5672/
+      RABBITMQ_EXCHANGE: rag.events
+      RABBITMQ_QUEUE: document-chunking
+      RABBITMQ_ROUTING_KEY: document.chunk
+      CHUNK_SIZE_CHARS: "4000"
+      CHUNK_OVERLAP_CHARS: "400"
+      CHUNKER_MAX_ATTEMPTS: "3"
+      CHUNKER_VERSION: chars-v1
     restart: unless-stopped
 
 volumes:

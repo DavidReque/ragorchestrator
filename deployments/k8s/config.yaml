@@ -11,6 +11,12 @@ data:
   PARSER_MAX_ATTEMPTS: "3"
   PARSER_VERSION: pymupdf-v1
   MAX_UPLOAD_BYTES: "26214400"
+  RABBITMQ_CHUNK_QUEUE: document-chunking
+  RABBITMQ_CHUNK_ROUTING_KEY: document.chunk
+  CHUNK_SIZE_CHARS: "4000"
+  CHUNK_OVERLAP_CHARS: "400"
+  CHUNKER_MAX_ATTEMPTS: "3"
+  CHUNKER_VERSION: chars-v1
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
