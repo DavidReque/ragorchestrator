@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$ROOT_DIR"
+
+if command -v python >/dev/null 2>&1; then
+    PYTHON_CMD=(python)
+elif command -v python3 >/dev/null 2>&1; then
+    PYTHON_CMD=(python3)
+elif command -v py >/dev/null 2>&1; then
+    PYTHON_CMD=(py -3)
+else
+    printf '%s\n' 'python, python3, or py -3 must be available' >&2
+    exit 1
+fi
+
+run_unit() {
+    go test ./cmd/api ./internal/config ./internal/http ./internal/processing ./internal/status ./internal/storage ./internal/upload -count=1
+    "${PYTHON_CMD[@]}" -m pytest \
+        workers/parser/tests/test_event.py \
+        workers/parser/tests/test_extractor.py \
+        workers/parser/tests/test_main.py \
+        workers/parser/tests/test_worker.py \
+        workers/parser/tests/test_deployment_config.py -q
+    "${PYTHON_CMD[@]}" -m pytest \
+        workers/chunker/tests/test_event.py \
+        workers/chunker/tests/test_config.py \
+        workers/chunker/tests/test_chunker.py \
+        workers/chunker/tests/test_worker.py \
+        workers/chunker/tests/test_main.py -q
+}
+
+run_integration() {
+    DATABASE_URL_VALUE="${TEST_DATABASE_URL:-${DATABASE_URL:-}}"
+    if [ -z "$DATABASE_URL_VALUE" ]; then
+        printf '%s\n' 'TEST_DATABASE_URL or DATABASE_URL must be set for integration tests' >&2
+        exit 1
+    fi
+
+    export TEST_DATABASE_URL="$DATABASE_URL_VALUE"
+    go test ./internal/store -count=1
+    "${PYTHON_CMD[@]}" -m pytest workers/parser/tests/test_repository.py workers/chunker/tests/test_repository.py -q
+}
+
+case "${1:-unit}" in
+    unit)
+        run_unit
+        ;;
+    integration)
+        run_integration
+        ;;
+    all)
+        run_unit
+        run_integration
+        ;;
+    *)
+        printf 'Usage: %s {unit|integration|all}\n' "$0" >&2
+        exit 2
+        ;;
+esac
