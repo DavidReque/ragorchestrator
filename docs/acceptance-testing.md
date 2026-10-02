@@ -1,0 +1,120 @@
+# Acceptance Testing
+
+This flow verifies upload, parser processing, chunk creation, outbox delivery, and post-completion idempotency. It is an expected procedure, not a report that has already been run.
+
+## Prerequisites
+
+Install Docker Compose, Go, Python, and `pytest`. Place a text-bearing `sample.pdf` in the repository root. Configure `TEST_DATABASE_URL` or `DATABASE_URL` for host-side Go integration tests, for example:
+
+```text
+postgres://rag:rag@localhost:5432/rag?sslmode=disable
+```
+
+The Compose environment is not inherited by host commands.
+
+## POSIX Shell
+
+1. Start the stack and wait until the API health check is healthy:
+
+   ```text
+   make acceptance-up
+   curl http://localhost:8080/healthz
+   ```
+
+2. Insert the local tenant and capture its ID:
+
+   ```text
+   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "INSERT INTO tenants (name, slug) VALUES ('Local tenant', 'local') ON CONFLICT (slug) DO NOTHING;"
+   tenant_id=$(docker compose -f deployments/docker/docker-compose.yml exec -T postgres psql -U rag -d rag -Atc "SELECT id FROM tenants WHERE slug = 'local';")
+   ```
+
+3. Stop the chunker before uploading so parser completion can be observed:
+
+   ```text
+   docker compose -f deployments/docker/docker-compose.yml stop chunker
+   ```
+
+4. Upload the PDF:
+
+   ```text
+   curl -i -X POST http://localhost:8080/upload -H "X-Tenant-ID: $tenant_id" -F "file=@sample.pdf;type=application/pdf"
+   ```
+
+   The response must be `201` with document and process-task IDs and an initial `queued` status.
+
+5. Poll until the document and parser task are completed and the chunk task is queued:
+
+   ```text
+   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT id, status, page_count, parser_version FROM documents ORDER BY created_at DESC LIMIT 1;"
+   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT id, task_type, status, attempts, payload FROM tasks WHERE document_id = (SELECT id FROM documents ORDER BY created_at DESC LIMIT 1) ORDER BY created_at;"
+   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT document_id, page_number, left(text_content, 120), metadata FROM document_pages ORDER BY page_number;"
+   ```
+
+   The expected transient state is `documents.status = completed`, the parser task is `completed`, the `document.chunk` task is `queued`, and no chunk rows exist yet. The chunk outbox event may be `pending`, `processing`, or `published` while the worker is stopped.
+
+6. Start the chunker and wait for completion:
+
+   ```text
+   docker compose -f deployments/docker/docker-compose.yml start chunker
+   ```
+
+   Poll tasks and chunks:
+
+   ```text
+   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT id, task_type, status, attempts, payload FROM tasks WHERE document_id = (SELECT id FROM documents ORDER BY created_at DESC LIMIT 1) ORDER BY created_at;"
+   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT document_id, chunk_index, page_start, page_end, char_start, char_end, content_hash, LEFT(text_content, 120) FROM document_chunks WHERE document_id = (SELECT id FROM documents ORDER BY created_at DESC LIMIT 1) ORDER BY chunk_index;"
+   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT COUNT(*) AS chunk_count, COUNT(DISTINCT chunk_index) AS unique_chunk_indexes, COUNT(*) > 0 AS has_chunks, COUNT(*) = COUNT(DISTINCT chunk_index) AS indexes_are_unique FROM document_chunks WHERE document_id = (SELECT id FROM documents ORDER BY created_at DESC LIMIT 1);"
+   ```
+
+   The final state must have a completed document, completed parser and chunk tasks, one `document.chunk` task, chunks present, and unique chunk indexes.
+
+7. Inspect logs and run the post-completion idempotency smoke check:
+
+   ```text
+   docker compose -f deployments/docker/docker-compose.yml logs api parser chunker
+   docker compose -f deployments/docker/docker-compose.yml restart chunker
+   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT document_id, chunk_index, content_hash FROM document_chunks WHERE document_id = (SELECT id FROM documents ORDER BY created_at DESC LIMIT 1) ORDER BY chunk_index;"
+   ```
+
+   The terminal chunk task and chunk rows must remain unchanged. This does not simulate a crash before ACK or prove recovery of a task left in `processing`.
+
+8. Run the tests:
+
+   ```text
+   go test ./...
+   python -m pytest workers/parser/tests -q
+   python -m pytest workers/chunker/tests -q
+   ```
+
+## PowerShell
+
+Use the same flow with these PowerShell-specific commands:
+
+```powershell
+make acceptance-up
+$tenantInsert = "INSERT INTO tenants (name, slug) VALUES ('Local tenant', 'local') ON CONFLICT (slug) DO NOTHING;"
+docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c $tenantInsert
+$tenantId = (docker compose -f deployments/docker/docker-compose.yml exec -T postgres psql -U rag -d rag -Atc "SELECT id FROM tenants WHERE slug = 'local';").Trim()
+docker compose -f deployments/docker/docker-compose.yml stop chunker
+curl.exe -i -X POST http://localhost:8080/upload -H "X-Tenant-ID: $tenantId" -F "file=@sample.pdf;type=application/pdf"
+docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT id, task_type, status FROM tasks WHERE document_id = (SELECT id FROM documents ORDER BY created_at DESC LIMIT 1) ORDER BY created_at;"
+docker compose -f deployments/docker/docker-compose.yml start chunker
+docker compose -f deployments/docker/docker-compose.yml logs api parser chunker
+go test ./...
+python -m pytest workers/parser/tests -q
+python -m pytest workers/chunker/tests -q
+```
+
+Run the PostgreSQL queries from the POSIX flow with the same `docker compose ... exec postgres psql ...` commands. Poll until the transient and final states described above are reached.
+
+## Cleanup
+
+```text
+make acceptance-down
+```
+
+To remove all local Compose volumes, including the development database, RabbitMQ state, and uploaded files:
+
+```text
+docker compose -f deployments/docker/docker-compose.yml down -v
+```
