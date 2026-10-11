@@ -81,6 +81,7 @@ func (f *fakeOutboxRepository) RescheduleOutboxEvent(_ context.Context, eventID 
 type fakePublisher struct {
 	Events      []ProcessEvent
 	ChunkEvents []ChunkEvent
+	EmbedEvents []EmbedEvent
 	Err         error
 	Calls       *[]string
 	OnPublish   func()
@@ -104,6 +105,17 @@ func (f *fakePublisher) PublishDocumentChunk(_ context.Context, event ChunkEvent
 		*f.Calls = append(*f.Calls, "publish-chunk")
 	}
 	f.ChunkEvents = append(f.ChunkEvents, event)
+	if f.OnPublish != nil {
+		f.OnPublish()
+	}
+	return f.Err
+}
+
+func (f *fakePublisher) PublishDocumentEmbed(_ context.Context, event EmbedEvent) error {
+	if f.Calls != nil {
+		*f.Calls = append(*f.Calls, "publish-embed")
+	}
+	f.EmbedEvents = append(f.EmbedEvents, event)
 	if f.OnPublish != nil {
 		f.OnPublish()
 	}
@@ -137,6 +149,26 @@ func messageWithValidChunkEvent(t *testing.T, attempts int) store.OutboxMessage 
 	t.Helper()
 	event := ChunkEvent{
 		EventType:  "document.chunk",
+		Version:    1,
+		TaskID:     uuid.New(),
+		DocumentID: uuid.New(),
+		TenantID:   uuid.New(),
+	}
+	payload, err := json.Marshal(event)
+	require.NoError(t, err)
+	return store.OutboxMessage{
+		ID:        uuid.New(),
+		TaskID:    event.TaskID,
+		EventType: event.EventType,
+		Payload:   payload,
+		Attempts:  attempts,
+	}
+}
+
+func messageWithValidEmbedEvent(t *testing.T, attempts int) store.OutboxMessage {
+	t.Helper()
+	event := EmbedEvent{
+		EventType:  "document.embed",
 		Version:    1,
 		TaskID:     uuid.New(),
 		DocumentID: uuid.New(),
@@ -217,6 +249,26 @@ func TestDispatchBatchPublishesChunkEventAndMarksEvent(t *testing.T) {
 	require.Equal(t, message.ID, repo.PublishedID)
 	require.Equal(t, time.Unix(100, 0), repo.PublishedAt)
 	require.Equal(t, []string{"claim", "publish-chunk", "mark"}, calls)
+}
+
+func TestDispatchBatchPublishesEmbedEventAndMarksEvent(t *testing.T) {
+	calls := []string{}
+	message := messageWithValidEmbedEvent(t, 1)
+	repo := &fakeOutboxRepository{
+		Messages: []store.OutboxMessage{message},
+		Calls:    &calls,
+	}
+	publisher := &fakePublisher{Calls: &calls}
+	dispatcher := newTestDispatcher(repo, publisher)
+
+	require.NoError(t, dispatcher.dispatchBatch(context.Background(), time.Unix(100, 0)))
+	require.Len(t, publisher.EmbedEvents, 1)
+	require.Empty(t, publisher.Events)
+	require.Empty(t, publisher.ChunkEvents)
+	require.Equal(t, message.TaskID, publisher.EmbedEvents[0].TaskID)
+	require.Equal(t, message.ID, repo.PublishedID)
+	require.Equal(t, time.Unix(100, 0), repo.PublishedAt)
+	require.Equal(t, []string{"claim", "publish-embed", "mark"}, calls)
 }
 
 func TestDispatchBatchReschedulesPublicationFailure(t *testing.T) {

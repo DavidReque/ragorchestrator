@@ -544,3 +544,45 @@ def test_retry_or_fail_marks_final_attempt_failed(
 
     assert fetch_task(database_connection, queued_event.task_id)[0] == "failed"
     assert fetch_document(database_connection, queued_event.document_id)[0] == "failed"
+
+
+def test_embedding_handoff_has_completed_document_and_queued_task(
+    database_connection, embedding_fixture
+):
+    document_id = embedding_fixture["document_id"]
+    task_id = embedding_fixture["task_id"]
+    event_id = embedding_fixture["event_id"]
+
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT status FROM documents WHERE id = %s",
+            (document_id,),
+        )
+        assert cursor.fetchone()[0] == "completed"
+
+        cursor.execute(
+            "SELECT count(*) FROM document_chunks WHERE document_id = %s",
+            (document_id,),
+        )
+        assert cursor.fetchone()[0] == 1
+
+        cursor.execute(
+            "SELECT task_type, status, payload FROM tasks WHERE id = %s",
+            (task_id,),
+        )
+        task_type, status, payload = cursor.fetchone()
+        assert task_type == "document.embed"
+        assert status == "queued"
+        assert payload == {
+            "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
+            "embedding_dimension": 384,
+            "embedder_version": "sentence-transformers-v1",
+        }
+
+        cursor.execute(
+            "SELECT event_type, status FROM outbox_events WHERE id = %s",
+            (event_id,),
+        )
+        event_type, event_status = cursor.fetchone()
+        assert event_type == "document.embed"
+        assert event_status == "pending"

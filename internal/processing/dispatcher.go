@@ -114,6 +114,13 @@ func (d *Dispatcher) dispatchBatch(ctx context.Context, now time.Time) error {
 				continue
 			}
 			publishErr = d.publisher.PublishDocumentChunk(ctx, event)
+		case EmbedEventType:
+			event, err := decodeEmbedEvent(message)
+			if err != nil {
+				firstErr = firstError(firstErr, d.reschedule(ctx, message, now, err))
+				continue
+			}
+			publishErr = d.publisher.PublishDocumentEmbed(ctx, event)
 		default:
 			err := fmt.Errorf("unsupported outbox event type %q", message.EventType)
 			firstErr = firstError(firstErr, d.reschedule(ctx, message, now, err))
@@ -155,6 +162,20 @@ func decodeChunkEvent(message store.OutboxMessage) (ChunkEvent, error) {
 	}
 	if event.Version != 1 {
 		return ChunkEvent{}, fmt.Errorf("unsupported outbox event version %d for type %q", event.Version, message.EventType)
+	}
+	return event, nil
+}
+
+func decodeEmbedEvent(message store.OutboxMessage) (EmbedEvent, error) {
+	var event EmbedEvent
+	if err := json.Unmarshal(message.Payload, &event); err != nil {
+		return EmbedEvent{}, fmt.Errorf("decode outbox payload: %w", err)
+	}
+	if message.EventType != EmbedEventType || event.EventType != message.EventType {
+		return EmbedEvent{}, fmt.Errorf("outbox event type %q does not match row type %q", event.EventType, message.EventType)
+	}
+	if event.Version != 1 {
+		return EmbedEvent{}, fmt.Errorf("unsupported outbox event version %d for type %q", event.Version, message.EventType)
 	}
 	return event, nil
 }

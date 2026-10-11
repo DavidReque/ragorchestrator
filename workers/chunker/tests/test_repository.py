@@ -314,3 +314,117 @@ def test_retry_or_fail_marks_failed_at_limit(
     assert fetch_document(database_connection, chunk_event.document_id)[0] == (
         "completed"
     )
+
+
+def test_phase_4_schema_contains_vector_embeddings(database_connection):
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT 1 FROM pg_extension WHERE extname = 'vector'"
+        )
+        assert cursor.fetchone() == (1,)
+
+        cursor.execute(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'document_embeddings'
+            """
+        )
+        assert {
+            "document_id",
+            "chunk_index",
+            "embedding",
+            "content_hash",
+            "model_name",
+            "embedder_version",
+        } <= {row[0] for row in cursor.fetchall()}
+
+        cursor.execute(
+            """
+            SELECT format_type(a.atttypid, a.atttypmod)
+            FROM pg_attribute AS a
+            JOIN pg_class AS c ON c.oid = a.attrelid
+            WHERE c.relname = 'document_embeddings'
+              AND a.attname = 'embedding'
+            """
+        )
+        assert cursor.fetchone()[0] == "vector(384)"
+
+
+def test_phase_4_schema_outbox_accepts_embed(database_connection):
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT pg_get_constraintdef(oid) "
+            "FROM pg_constraint "
+            "WHERE conrelid = 'outbox_events'::regclass "
+            "AND conname = 'outbox_events_event_type_check'"
+        )
+        assert "document.embed" in cursor.fetchone()[0]
+
+
+def test_embedding_foreign_key_requires_chunk(database_connection):
+    document_id = uuid4()
+    embedding_literal = "[" + ",".join(["0"] * 384) + "]"
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        with database_connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO document_embeddings (
+                    document_id, chunk_index, embedding,
+                    content_hash, model_name, embedder_version
+                )
+                VALUES (%s, %s, %s::vector, %s, %s, %s)
+                """,
+                (
+                    document_id,
+                    0,
+                    embedding_literal,
+                    "a" * 64,
+                    "sentence-transformers/all-MiniLM-L6-v2",
+                    "sentence-transformers-v1",
+                ),
+            )
+    database_connection.rollback()
+
+
+def test_embedding_handoff_has_completed_document_and_queued_task(
+    database_connection, embedding_fixture
+):
+    document_id = embedding_fixture["document_id"]
+    task_id = embedding_fixture["task_id"]
+    event_id = embedding_fixture["event_id"]
+
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT status FROM documents WHERE id = %s",
+            (document_id,),
+        )
+        assert cursor.fetchone()[0] == "completed"
+
+        cursor.execute(
+            "SELECT count(*) FROM document_chunks WHERE document_id = %s",
+            (document_id,),
+        )
+        assert cursor.fetchone()[0] == 1
+
+        cursor.execute(
+            "SELECT task_type, status, payload FROM tasks WHERE id = %s",
+            (task_id,),
+        )
+        task_type, status, payload = cursor.fetchone()
+        assert task_type == "document.embed"
+        assert status == "queued"
+        assert payload == {
+            "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
+            "embedding_dimension": 384,
+            "embedder_version": "sentence-transformers-v1",
+        }
+
+        cursor.execute(
+            "SELECT event_type, status FROM outbox_events WHERE id = %s",
+            (event_id,),
+        )
+        event_type, event_status = cursor.fetchone()
+        assert event_type == "document.embed"
+        assert event_status == "pending"

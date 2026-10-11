@@ -5,6 +5,7 @@ from uuid import uuid4
 import psycopg
 import pytest
 from psycopg import sql
+from psycopg.types.json import Json
 
 
 MIGRATIONS_DIR = (
@@ -45,6 +46,7 @@ def database_connection():
             "000002_outbox.up.sql",
             "000003_document_processing.up.sql",
             "000004_document_chunking.up.sql",
+            "000005_embedding.up.sql",
         ):
             apply_migration(connection, migration_name)
         connection.commit()
@@ -107,6 +109,117 @@ def processing_fixture(database_connection):
             "tenant_id": tenant_id,
             "document_id": document_id,
             "task_id": task_id,
+        }
+    finally:
+        with database_connection.cursor() as cursor:
+            cursor.execute("DELETE FROM tenants WHERE id = %s", (tenant_id,))
+        database_connection.commit()
+
+
+@pytest.fixture
+def embedding_fixture(database_connection):
+    tenant_id = uuid4()
+    document_id = uuid4()
+    task_id = uuid4()
+    event_id = uuid4()
+
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            """
+            INSERT INTO tenants (id, name, slug)
+            VALUES (%s, %s, %s)
+            """,
+            (
+                tenant_id,
+                "Parser embedding tenant",
+                f"parser-embed-{tenant_id}",
+            ),
+        )
+        cursor.execute(
+            """
+            INSERT INTO documents (
+                id, tenant_id, original_filename, content_type, size_bytes,
+                storage_path, status
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                document_id,
+                tenant_id,
+                "document.pdf",
+                "application/pdf",
+                1,
+                f"/uploads/{document_id}.pdf",
+                "completed",
+            ),
+        )
+        cursor.execute(
+            """
+            INSERT INTO document_chunks (
+                document_id, chunk_index, text_content,
+                page_start, page_end, char_start, char_end,
+                content_hash, chunker_version
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                document_id,
+                0,
+                "embedding handoff chunk",
+                1,
+                1,
+                0,
+                10,
+                "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                "chars-v1",
+            ),
+        )
+        cursor.execute(
+            """
+            INSERT INTO tasks (
+                id, tenant_id, document_id, task_type, status,
+                attempts, queued_at, payload
+            )
+            VALUES (%s, %s, %s, 'document.embed', 'queued', 0, NOW(), %s)
+            """,
+            (
+                task_id,
+                tenant_id,
+                document_id,
+                Json(
+                    {
+                        "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
+                        "embedding_dimension": 384,
+                        "embedder_version": "sentence-transformers-v1",
+                    }
+                ),
+            ),
+        )
+        cursor.execute(
+            """
+            INSERT INTO outbox_events (id, task_id, event_type, payload, status)
+            VALUES (%s, %s, 'document.embed', %s, 'pending')
+            """,
+            (
+                event_id,
+                task_id,
+                Json(
+                    {
+                        "task_id": str(task_id),
+                        "document_id": str(document_id),
+                        "tenant_id": str(tenant_id),
+                    }
+                ),
+            ),
+        )
+    database_connection.commit()
+
+    try:
+        yield {
+            "tenant_id": tenant_id,
+            "document_id": document_id,
+            "task_id": task_id,
+            "event_id": event_id,
         }
     finally:
         with database_connection.cursor() as cursor:

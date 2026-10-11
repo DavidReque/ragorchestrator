@@ -16,6 +16,8 @@ type Config struct {
 	RabbitMQKey        string
 	RabbitMQChunkQueue string
 	RabbitMQChunkKey   string
+	RabbitMQEmbedQueue string
+	RabbitMQEmbedKey   string
 	UploadDir          string
 	MaxUploadBytes     int64
 	OutboxPollInterval time.Duration
@@ -42,6 +44,16 @@ func Load() (Config, error) {
 	rabbitMQChunkKey, rabbitMQChunkKeySet := os.LookupEnv("RABBITMQ_CHUNK_ROUTING_KEY")
 	if !rabbitMQChunkKeySet {
 		rabbitMQChunkKey = "document.chunk"
+	}
+
+	rabbitMQEmbedQueue, rabbitMQEmbedQueueSet := os.LookupEnv("RABBITMQ_EMBED_QUEUE")
+	if !rabbitMQEmbedQueueSet {
+		rabbitMQEmbedQueue = "document-embedding"
+	}
+
+	rabbitMQEmbedKey, rabbitMQEmbedKeySet := os.LookupEnv("RABBITMQ_EMBED_ROUTING_KEY")
+	if !rabbitMQEmbedKeySet {
+		rabbitMQEmbedKey = "document.embed"
 	}
 
 	maxUploadBytesText, maxUploadBytesSet := os.LookupEnv("MAX_UPLOAD_BYTES")
@@ -88,6 +100,8 @@ func Load() (Config, error) {
 		RabbitMQKey:        rabbitMQKey,
 		RabbitMQChunkQueue: rabbitMQChunkQueue,
 		RabbitMQChunkKey:   rabbitMQChunkKey,
+		RabbitMQEmbedQueue: rabbitMQEmbedQueue,
+		RabbitMQEmbedKey:   rabbitMQEmbedKey,
 		UploadDir:          os.Getenv("UPLOAD_DIR"),
 		MaxUploadBytes:     maxUploadBytes,
 		OutboxPollInterval: outboxPollInterval,

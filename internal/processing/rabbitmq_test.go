@@ -26,6 +26,19 @@ func TestProcessEventJSONUsesStableKeys(t *testing.T) {
 	require.JSONEq(t, `{"event_type":"document.process","version":1,"task_id":"`+event.TaskID.String()+`","document_id":"`+event.DocumentID.String()+`","tenant_id":"`+event.TenantID.String()+`","storage_path":"/uploads/a.pdf"}`, string(body))
 }
 
+func TestEmbedEventJSONUsesStableKeys(t *testing.T) {
+	event := EmbedEvent{
+		EventType:  EmbedEventType,
+		Version:    1,
+		TaskID:     uuid.New(),
+		DocumentID: uuid.New(),
+		TenantID:   uuid.New(),
+	}
+	body, err := json.Marshal(event)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"event_type":"document.embed","version":1,"task_id":"`+event.TaskID.String()+`","document_id":"`+event.DocumentID.String()+`","tenant_id":"`+event.TenantID.String()+`"}`, string(body))
+}
+
 func TestWaitForConfirmationSkipsEarlierDeliveryTags(t *testing.T) {
 	confirmations := make(chan amqp091.Confirmation, 2)
 	confirmations <- amqp091.Confirmation{DeliveryTag: 1, Ack: true}
@@ -87,16 +100,18 @@ func requireRabbitMQ(t *testing.T) string {
 	return rabbitURL()
 }
 
-func newTestTopology(t *testing.T) (string, string, string, string, string) {
+func newTestTopology(t *testing.T) (string, string, string, string, string, string, string) {
 	t.Helper()
 	return "rag.events.test." + uuid.New().String(),
 		"document-processing.test." + uuid.New().String(),
 		"document.process",
 		"document-chunking.test." + uuid.New().String(),
-		"document.chunk"
+		"document.chunk",
+		"document-embedding.test." + uuid.New().String(),
+		"document.embed"
 }
 
-func newTestPublisherConfig(url, exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey string) RabbitPublisherConfig {
+func newTestPublisherConfig(url, exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey, embedQueue, embedRoutingKey string) RabbitPublisherConfig {
 	return RabbitPublisherConfig{
 		URL:               url,
 		Exchange:          exchange,
@@ -104,6 +119,8 @@ func newTestPublisherConfig(url, exchange, processQueue, processRoutingKey, chun
 		ProcessRoutingKey: processRoutingKey,
 		ChunkQueue:        chunkQueue,
 		ChunkRoutingKey:   chunkRoutingKey,
+		EmbedQueue:        embedQueue,
+		EmbedRoutingKey:   embedRoutingKey,
 	}
 }
 
@@ -121,10 +138,17 @@ func mustChunkJSON(t *testing.T, event ChunkEvent) string {
 	return string(body)
 }
 
+func mustEmbedJSON(t *testing.T, event EmbedEvent) string {
+	t.Helper()
+	body, err := json.Marshal(event)
+	require.NoError(t, err)
+	return string(body)
+}
+
 func TestNewRabbitPublisherDeclaresDurableTopologyAndPublishesPersistently(t *testing.T) {
 	url := requireRabbitMQ(t)
-	exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey := newTestTopology(t)
-	publisher, err := NewRabbitPublisher(context.Background(), newTestPublisherConfig(url, exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey))
+	exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey, embedQueue, embedRoutingKey := newTestTopology(t)
+	publisher, err := NewRabbitPublisher(context.Background(), newTestPublisherConfig(url, exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey, embedQueue, embedRoutingKey))
 	require.NoError(t, err)
 	closer, ok := publisher.(interface{ Close() error })
 	require.True(t, ok)
@@ -142,6 +166,8 @@ func TestNewRabbitPublisherDeclaresDurableTopologyAndPublishesPersistently(t *te
 	_, err = channel.QueueDeclarePassive(processQueue, true, false, false, false, nil)
 	require.NoError(t, err)
 	_, err = channel.QueueDeclarePassive(chunkQueue, true, false, false, false, nil)
+	require.NoError(t, err)
+	_, err = channel.QueueDeclarePassive(embedQueue, true, false, false, false, nil)
 	require.NoError(t, err)
 
 	processEvent := ProcessEvent{
@@ -162,6 +188,15 @@ func TestNewRabbitPublisherDeclaresDurableTopologyAndPublishesPersistently(t *te
 		TenantID:   uuid.New(),
 	}
 	require.NoError(t, publisher.PublishDocumentChunk(context.Background(), chunkEvent))
+
+	embedEvent := EmbedEvent{
+		EventType:  embedRoutingKey,
+		Version:    1,
+		TaskID:     uuid.New(),
+		DocumentID: uuid.New(),
+		TenantID:   uuid.New(),
+	}
+	require.NoError(t, publisher.PublishDocumentEmbed(context.Background(), embedEvent))
 
 	processDeliveries, err := channel.Consume(processQueue, "", true, false, false, false, nil)
 	require.NoError(t, err)
@@ -184,6 +219,17 @@ func TestNewRabbitPublisherDeclaresDurableTopologyAndPublishesPersistently(t *te
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for published chunk event")
 	}
+
+	embedDeliveries, err := channel.Consume(embedQueue, "", true, false, false, false, nil)
+	require.NoError(t, err)
+	select {
+	case delivery := <-embedDeliveries:
+		require.Equal(t, uint8(amqp091.Persistent), delivery.DeliveryMode)
+		require.Equal(t, "application/json", delivery.ContentType)
+		require.JSONEq(t, mustEmbedJSON(t, embedEvent), string(delivery.Body))
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for published embed event")
+	}
 }
 
 func TestEnsureConnectedRejectsClosedPublisher(t *testing.T) {
@@ -196,8 +242,8 @@ func TestEnsureConnectedRejectsClosedPublisher(t *testing.T) {
 
 func TestPublishDocumentProcessReturnsErrorWhenRecoveryFails(t *testing.T) {
 	url := requireRabbitMQ(t)
-	exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey := newTestTopology(t)
-	publisher, err := NewRabbitPublisher(context.Background(), newTestPublisherConfig(url, exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey))
+	exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey, embedQueue, embedRoutingKey := newTestTopology(t)
+	publisher, err := NewRabbitPublisher(context.Background(), newTestPublisherConfig(url, exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey, embedQueue, embedRoutingKey))
 	require.NoError(t, err)
 	closer, ok := publisher.(interface{ Close() error })
 	require.True(t, ok)
@@ -220,8 +266,8 @@ func TestPublishDocumentProcessReturnsErrorWhenRecoveryFails(t *testing.T) {
 
 func TestRabbitPublisherDoesNotReopenAfterClose(t *testing.T) {
 	url := requireRabbitMQ(t)
-	exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey := newTestTopology(t)
-	publisher, err := NewRabbitPublisher(context.Background(), newTestPublisherConfig(url, exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey))
+	exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey, embedQueue, embedRoutingKey := newTestTopology(t)
+	publisher, err := NewRabbitPublisher(context.Background(), newTestPublisherConfig(url, exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey, embedQueue, embedRoutingKey))
 	require.NoError(t, err)
 	closer, ok := publisher.(interface{ Close() error })
 	require.True(t, ok)
@@ -240,8 +286,8 @@ func TestRabbitPublisherDoesNotReopenAfterClose(t *testing.T) {
 
 func TestRabbitPublisherPingReopensAfterConnectionClose(t *testing.T) {
 	url := requireRabbitMQ(t)
-	exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey := newTestTopology(t)
-	publisher, err := NewRabbitPublisher(context.Background(), newTestPublisherConfig(url, exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey))
+	exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey, embedQueue, embedRoutingKey := newTestTopology(t)
+	publisher, err := NewRabbitPublisher(context.Background(), newTestPublisherConfig(url, exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey, embedQueue, embedRoutingKey))
 	require.NoError(t, err)
 	closer, ok := publisher.(interface{ Close() error })
 	require.True(t, ok)
@@ -254,8 +300,8 @@ func TestRabbitPublisherPingReopensAfterConnectionClose(t *testing.T) {
 
 func TestRabbitPublisherRepublishesAfterConnectionClose(t *testing.T) {
 	url := requireRabbitMQ(t)
-	exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey := newTestTopology(t)
-	publisher, err := NewRabbitPublisher(context.Background(), newTestPublisherConfig(url, exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey))
+	exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey, embedQueue, embedRoutingKey := newTestTopology(t)
+	publisher, err := NewRabbitPublisher(context.Background(), newTestPublisherConfig(url, exchange, processQueue, processRoutingKey, chunkQueue, chunkRoutingKey, embedQueue, embedRoutingKey))
 	require.NoError(t, err)
 	closer, ok := publisher.(interface{ Close() error })
 	require.True(t, ok)

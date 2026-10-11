@@ -72,6 +72,8 @@ func run() (runErr error) {
 		ProcessRoutingKey: cfg.RabbitMQKey,
 		ChunkQueue:        cfg.RabbitMQChunkQueue,
 		ChunkRoutingKey:   cfg.RabbitMQChunkKey,
+		EmbedQueue:        cfg.RabbitMQEmbedQueue,
+		EmbedRoutingKey:   cfg.RabbitMQEmbedKey,
 	})
 	if err != nil {
 		return fmt.Errorf("create publisher: %w", err)

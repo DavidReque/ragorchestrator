@@ -21,6 +21,8 @@ type rabbitPublisher struct {
 	processRoutingKey string
 	chunkQueue        string
 	chunkRoutingKey   string
+	embedQueue        string
+	embedRoutingKey   string
 	confirmations     <-chan amqp091.Confirmation
 	closed            bool
 }
@@ -98,6 +100,24 @@ func openRabbitTopology(ctx context.Context, cfg RabbitPublisherConfig) (*amqp09
 		return nil, nil, nil, fmt.Errorf("bind RabbitMQ queue %q: %w", cfg.ChunkQueue, err)
 	}
 
+	if err := ctx.Err(); err != nil {
+		closeResources()
+		return nil, nil, nil, err
+	}
+	if _, err := channel.QueueDeclare(cfg.EmbedQueue, true, false, false, false, nil); err != nil {
+		closeResources()
+		return nil, nil, nil, fmt.Errorf("declare RabbitMQ queue %q: %w", cfg.EmbedQueue, err)
+	}
+
+	if err := ctx.Err(); err != nil {
+		closeResources()
+		return nil, nil, nil, err
+	}
+	if err := channel.QueueBind(cfg.EmbedQueue, cfg.EmbedRoutingKey, cfg.Exchange, false, nil); err != nil {
+		closeResources()
+		return nil, nil, nil, fmt.Errorf("bind RabbitMQ queue %q: %w", cfg.EmbedQueue, err)
+	}
+
 	return connection, channel, confirmations, nil
 }
 
@@ -123,6 +143,8 @@ func NewRabbitPublisher(ctx context.Context, cfg RabbitPublisherConfig) (Publish
 		processRoutingKey: cfg.ProcessRoutingKey,
 		chunkQueue:        cfg.ChunkQueue,
 		chunkRoutingKey:   cfg.ChunkRoutingKey,
+		embedQueue:        cfg.EmbedQueue,
+		embedRoutingKey:   cfg.EmbedRoutingKey,
 		confirmations:     confirmations,
 	}, nil
 }
@@ -163,6 +185,8 @@ func (p *rabbitPublisher) topologyConfig() RabbitPublisherConfig {
 		ProcessRoutingKey: p.processRoutingKey,
 		ChunkQueue:        p.chunkQueue,
 		ChunkRoutingKey:   p.chunkRoutingKey,
+		EmbedQueue:        p.embedQueue,
+		EmbedRoutingKey:   p.embedRoutingKey,
 	}
 }
 
@@ -314,4 +338,17 @@ func (p *rabbitPublisher) PublishDocumentChunk(ctx context.Context, event ChunkE
 	}
 
 	return p.publish(ctx, p.chunkRoutingKey, "document chunk event", body)
+}
+
+func (p *rabbitPublisher) PublishDocumentEmbed(ctx context.Context, event EmbedEvent) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	body, err := json.Marshal(event)
+	if err != nil {
+		return fmt.Errorf("marshal document embed event: %w", err)
+	}
+
+	return p.publish(ctx, p.embedRoutingKey, "document embed event", body)
 }

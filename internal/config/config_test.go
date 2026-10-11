@@ -17,6 +17,8 @@ var environmentVariables = []string{
 	"RABBITMQ_ROUTING_KEY",
 	"RABBITMQ_CHUNK_QUEUE",
 	"RABBITMQ_CHUNK_ROUTING_KEY",
+	"RABBITMQ_EMBED_QUEUE",
+	"RABBITMQ_EMBED_ROUTING_KEY",
 	"UPLOAD_DIR",
 	"MAX_UPLOAD_BYTES",
 	"OUTBOX_POLL_INTERVAL",
@@ -55,6 +57,8 @@ func TestLoadUsesDefaults(t *testing.T) {
 	require.Equal(t, "document.process", cfg.RabbitMQKey)
 	require.Equal(t, "document-chunking", cfg.RabbitMQChunkQueue)
 	require.Equal(t, "document.chunk", cfg.RabbitMQChunkKey)
+	require.Equal(t, "document-embedding", cfg.RabbitMQEmbedQueue)
+	require.Equal(t, "document.embed", cfg.RabbitMQEmbedKey)
 	require.Equal(t, time.Second, cfg.OutboxPollInterval)
 	require.Equal(t, 10, cfg.OutboxBatchSize)
 	require.Equal(t, 30*time.Second, cfg.OutboxLease)
@@ -141,6 +145,8 @@ func TestLoadUsesEnvironmentOverrides(t *testing.T) {
 		"RABBITMQ_EXCHANGE":    "documents",
 		"RABBITMQ_QUEUE":       "processing",
 		"RABBITMQ_ROUTING_KEY": "document.created",
+		"RABBITMQ_EMBED_QUEUE":       "embedding-test",
+		"RABBITMQ_EMBED_ROUTING_KEY": "document.embed.test",
 		"UPLOAD_DIR":           "/tmp/uploads",
 		"MAX_UPLOAD_BYTES":     "1024",
 		"OUTBOX_POLL_INTERVAL": "250ms",
@@ -161,6 +167,8 @@ func TestLoadUsesEnvironmentOverrides(t *testing.T) {
 		RabbitMQKey:        "document.created",
 		RabbitMQChunkQueue: "document-chunking",
 		RabbitMQChunkKey:   "document.chunk",
+		RabbitMQEmbedQueue: "embedding-test",
+		RabbitMQEmbedKey:   "document.embed.test",
 		UploadDir:          "/tmp/uploads",
 		MaxUploadBytes:     1024,
 		OutboxPollInterval: 250 * time.Millisecond,

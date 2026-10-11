@@ -53,14 +53,15 @@ func TestMain(m *testing.M) {
 }
 
 func ensureTestSchema(ctx context.Context) error {
-	var tenantsExists, outboxExists, pagesExists, chunksExists bool
+	var tenantsExists, outboxExists, pagesExists, chunksExists, embeddingsExists bool
 	if err := testPool.QueryRow(ctx, `
 		SELECT
 			to_regclass('public.tenants') IS NOT NULL,
 			to_regclass('public.outbox_events') IS NOT NULL,
 			to_regclass('public.document_pages') IS NOT NULL,
-			to_regclass('public.document_chunks') IS NOT NULL`).
-		Scan(&tenantsExists, &outboxExists, &pagesExists, &chunksExists); err != nil {
+			to_regclass('public.document_chunks') IS NOT NULL,
+			to_regclass('public.document_embeddings') IS NOT NULL`).
+		Scan(&tenantsExists, &outboxExists, &pagesExists, &chunksExists, &embeddingsExists); err != nil {
 		return err
 	}
 
@@ -100,6 +101,15 @@ func ensureTestSchema(ctx context.Context) error {
 		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000004_document_chunking.up.sql"))
 		if err != nil {
 			return fmt.Errorf("read document chunking migration: %w", err)
+		}
+		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
+			return err
+		}
+	}
+	if !embeddingsExists {
+		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000005_embedding.up.sql"))
+		if err != nil {
+			return fmt.Errorf("read document embedding migration: %w", err)
 		}
 		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
 			return err
@@ -253,6 +263,23 @@ func TestCreateDocumentTaskAndOutboxAcceptsChunkEvent(t *testing.T) {
 	task := newQueuedTask(tenantID, document.ID)
 	event := newOutboxEvent(task.ID)
 	event.EventType = "document.chunk"
+
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(
+		context.Background(), document, task, event,
+	))
+	var status string
+	require.NoError(t, testPool.QueryRow(context.Background(),
+		`SELECT status FROM outbox_events WHERE id = $1`, event.ID).Scan(&status))
+	require.Equal(t, "pending", status)
+}
+
+func TestCreateDocumentTaskAndOutboxAcceptsEmbedEvent(t *testing.T) {
+	repo := newPostgresRepository(t)
+	tenantID := insertActiveTenant(t)
+	document := newPendingDocument(tenantID)
+	task := newQueuedTask(tenantID, document.ID)
+	event := newOutboxEvent(task.ID)
+	event.EventType = "document.embed"
 
 	require.NoError(t, repo.CreateDocumentTaskAndOutbox(
 		context.Background(), document, task, event,
