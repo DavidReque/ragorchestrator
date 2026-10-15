@@ -13,6 +13,28 @@ class ChunkEvent(BaseModel):
     tenant_id: UUID
 
 
+class EmbedEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    event_type: str
+    version: int
+    task_id: UUID
+    document_id: UUID
+    tenant_id: UUID
+
+
+def build_embed_event(
+    task_id: UUID, document_id: UUID, tenant_id: UUID
+) -> EmbedEvent:
+    return EmbedEvent(
+        event_type="document.embed",
+        version=1,
+        task_id=task_id,
+        document_id=document_id,
+        tenant_id=tenant_id,
+    )
+
+
 def parse_event(body: bytes) -> ChunkEvent:
     try:
         event = ChunkEvent.model_validate_json(body)

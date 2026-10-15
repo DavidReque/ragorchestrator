@@ -56,6 +56,36 @@ class ChunkingConfig:
 
 
 @dataclass(frozen=True)
+class EmbeddingConfig:
+    model_name: str
+    dimensions: int
+    version: str
+
+    @classmethod
+    def from_env(cls) -> "EmbeddingConfig":
+        model_name = os.getenv(
+            "EMBEDDING_MODEL",
+            "sentence-transformers/all-MiniLM-L6-v2",
+        ).strip()
+        dimensions = int(os.getenv("EMBEDDING_DIMENSIONS", "384"))
+        version = os.getenv("EMBEDDER_VERSION", "sentence-transformers-v1").strip()
+        if not model_name:
+            raise ValueError("EMBEDDING_MODEL must be non-empty")
+        if dimensions <= 0:
+            raise ValueError("EMBEDDING_DIMENSIONS must be positive")
+        if not version:
+            raise ValueError("EMBEDDER_VERSION must be non-empty")
+        return cls(model_name, dimensions, version)
+
+    def as_payload(self) -> dict[str, object]:
+        return {
+            "embedding_model": self.model_name,
+            "embedding_dimension": self.dimensions,
+            "embedder_version": self.version,
+        }
+
+
+@dataclass(frozen=True)
 class Settings:
     database_url: str
     rabbitmq_url: str
@@ -66,6 +96,7 @@ class Settings:
     chunk_overlap_chars: int
     chunker_max_attempts: int
     chunker_version: str
+    embedding: EmbeddingConfig
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -127,4 +158,5 @@ class Settings:
             chunk_overlap_chars=chunk_overlap_chars,
             chunker_max_attempts=chunker_max_attempts,
             chunker_version=chunker_version,
+            embedding=EmbeddingConfig.from_env(),
         )

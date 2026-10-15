@@ -1,9 +1,9 @@
 import json
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
-from app.event import parse_event
+from app.event import EmbedEvent, build_embed_event, parse_event
 
 TASK_ID = "11111111-1111-4111-8111-111111111111"
 DOCUMENT_ID = "22222222-2222-4222-8222-222222222222"
@@ -61,3 +61,35 @@ def test_parse_event_rejects_wrong_event_type():
 def test_parse_event_rejects_wrong_version():
     with pytest.raises(ValueError, match="unsupported event version"):
         parse_event(valid_event_json(version=2))
+
+
+def test_embed_event_serialization_uses_stable_keys():
+    event = EmbedEvent(
+        event_type="document.embed",
+        version=1,
+        task_id=UUID(TASK_ID),
+        document_id=UUID(DOCUMENT_ID),
+        tenant_id=UUID(TENANT_ID),
+    )
+
+    assert json.loads(event.model_dump_json()) == {
+        "event_type": "document.embed",
+        "version": 1,
+        "task_id": TASK_ID,
+        "document_id": DOCUMENT_ID,
+        "tenant_id": TENANT_ID,
+    }
+
+
+def test_build_embed_event_uses_embed_type_and_version_1():
+    task_id = uuid4()
+    document_id = uuid4()
+    tenant_id = uuid4()
+
+    event = build_embed_event(task_id, document_id, tenant_id)
+
+    assert event.event_type == "document.embed"
+    assert event.version == 1
+    assert event.task_id == task_id
+    assert event.document_id == document_id
+    assert event.tenant_id == tenant_id

@@ -1,6 +1,6 @@
 import pytest
 
-from app.config import ChunkingConfig, Settings
+from app.config import ChunkingConfig, EmbeddingConfig, Settings
 
 ENV_DEFAULTS = (
     "RABBITMQ_URL",
@@ -11,6 +11,9 @@ ENV_DEFAULTS = (
     "CHUNK_OVERLAP_CHARS",
     "CHUNKER_MAX_ATTEMPTS",
     "CHUNKER_VERSION",
+    "EMBEDDING_MODEL",
+    "EMBEDDING_DIMENSIONS",
+    "EMBEDDER_VERSION",
 )
 
 
@@ -83,6 +86,57 @@ def test_settings_rejects_empty_chunker_version(monkeypatch):
 
     with pytest.raises(ValueError, match="CHUNKER_VERSION"):
         Settings.from_env()
+
+
+def test_settings_from_env_uses_embedding_defaults(monkeypatch):
+    set_minimal_env(monkeypatch)
+    monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
+    monkeypatch.delenv("EMBEDDING_DIMENSIONS", raising=False)
+    monkeypatch.delenv("EMBEDDER_VERSION", raising=False)
+
+    settings = Settings.from_env()
+
+    assert settings.embedding.model_name == "sentence-transformers/all-MiniLM-L6-v2"
+    assert settings.embedding.dimensions == 384
+    assert settings.embedding.version == "sentence-transformers-v1"
+
+
+def test_settings_rejects_non_positive_embedding_dimensions(monkeypatch):
+    set_minimal_env(monkeypatch)
+    monkeypatch.setenv("EMBEDDING_DIMENSIONS", "0")
+
+    with pytest.raises(ValueError, match="EMBEDDING_DIMENSIONS"):
+        Settings.from_env()
+
+
+def test_settings_rejects_empty_embedding_model(monkeypatch):
+    set_minimal_env(monkeypatch)
+    monkeypatch.setenv("EMBEDDING_MODEL", "   ")
+
+    with pytest.raises(ValueError, match="EMBEDDING_MODEL"):
+        Settings.from_env()
+
+
+def test_settings_rejects_empty_embedder_version(monkeypatch):
+    set_minimal_env(monkeypatch)
+    monkeypatch.setenv("EMBEDDER_VERSION", "")
+
+    with pytest.raises(ValueError, match="EMBEDDER_VERSION"):
+        Settings.from_env()
+
+
+def test_embedding_config_as_payload_uses_stable_keys():
+    config = EmbeddingConfig(
+        model_name="sentence-transformers/all-MiniLM-L6-v2",
+        dimensions=384,
+        version="sentence-transformers-v1",
+    )
+
+    assert config.as_payload() == {
+        "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
+        "embedding_dimension": 384,
+        "embedder_version": "sentence-transformers-v1",
+    }
 
 
 def test_chunking_config_from_payload_round_trip():

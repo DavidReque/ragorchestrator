@@ -6,6 +6,7 @@ import pytest
 from psycopg.types.json import Json
 
 from app.chunker import ChunkResult
+from app.config import EmbeddingConfig
 from app.event import ChunkEvent
 from app.repository import ChunkingRepository
 
@@ -85,6 +86,13 @@ def make_chunk(index, text="chunk text", version="chars-v1"):
     )
 
 
+EMBEDDING = EmbeddingConfig(
+    model_name="sentence-transformers/all-MiniLM-L6-v2",
+    dimensions=384,
+    version="sentence-transformers-v1",
+)
+
+
 def test_claim_task_marks_processing_and_increments_attempts(
     repo, database_connection, chunk_event
 ):
@@ -108,7 +116,7 @@ def test_claim_task_marks_processing_and_increments_attempts(
 
 def test_completed_task_is_terminal(repo, database_connection, chunk_event):
     repo.claim_task(chunk_event)
-    repo.complete_task(chunk_event, (make_chunk(0),))
+    repo.complete_task(chunk_event, (make_chunk(0),), EMBEDDING)
 
     result = repo.claim_task(chunk_event)
 
@@ -193,7 +201,7 @@ def test_complete_task_replaces_chunks_and_marks_completed(
     assert count_chunks(database_connection, chunk_event.document_id) == 1
 
     fresh = (make_chunk(0, text="fresh one"), make_chunk(1, text="fresh two"))
-    repo.complete_task(chunk_event, fresh)
+    repo.complete_task(chunk_event, fresh, EMBEDDING)
 
     assert count_chunks(database_connection, chunk_event.document_id) == 2
     with database_connection.cursor() as cursor:
@@ -250,7 +258,7 @@ def test_complete_task_rolls_back_on_duplicate_chunk_index(
         make_chunk(0, text="second duplicate"),
     )
     with pytest.raises(psycopg.errors.UniqueViolation):
-        repo.complete_task(chunk_event, duplicate)
+        repo.complete_task(chunk_event, duplicate, EMBEDDING)
 
     assert count_chunks(database_connection, chunk_event.document_id) == 1
     with database_connection.cursor() as cursor:
@@ -387,10 +395,10 @@ def test_embedding_foreign_key_requires_chunk(database_connection):
             )
     database_connection.rollback()
 
-
 def test_embedding_handoff_has_completed_document_and_queued_task(
     database_connection, embedding_fixture
 ):
+
     document_id = embedding_fixture["document_id"]
     task_id = embedding_fixture["task_id"]
     event_id = embedding_fixture["event_id"]
@@ -428,3 +436,39 @@ def test_embedding_handoff_has_completed_document_and_queued_task(
         event_type, event_status = cursor.fetchone()
         assert event_type == "document.embed"
         assert event_status == "pending"
+
+
+def test_complete_task_creates_single_embed_handoff_on_retry(
+    repo, database_connection, chunk_event
+):
+    repo.claim_task(chunk_event)
+    embedding = EMBEDDING
+    chunks = (make_chunk(0),)
+
+    repo.complete_task(chunk_event, chunks, embedding)
+    repo.complete_task(chunk_event, chunks, embedding)
+
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT id, task_type, status, payload FROM tasks "
+            "WHERE document_id = %s AND task_type = 'document.embed'",
+            (chunk_event.document_id,),
+        )
+        embed_tasks = cursor.fetchall()
+    assert len(embed_tasks) == 1
+    embed_task_id, task_type, status, payload = embed_tasks[0]
+    assert task_type == "document.embed"
+    assert status == "queued"
+    assert payload == embedding.as_payload()
+
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT task_id, event_type, status FROM outbox_events "
+            "WHERE task_id = %s AND event_type = 'document.embed'",
+            (embed_task_id,),
+        )
+        events = cursor.fetchall()
+    assert len(events) == 1
+    assert events[0][0] == embed_task_id
+    assert events[0][1] == "document.embed"
+    assert events[0][2] == "pending"

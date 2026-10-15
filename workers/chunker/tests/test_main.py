@@ -1,7 +1,7 @@
 import pytest
 
 from app import main as main_module
-from app.config import Settings
+from app.config import EmbeddingConfig, Settings
 from app.main import ChunkEvent, parse_event
 
 
@@ -15,6 +15,7 @@ def test_main_reexports_event_contract():
     [
         ({"CHUNKER_MAX_ATTEMPTS": "invalid"}, "CHUNKER_MAX_ATTEMPTS"),
         ({"CHUNK_SIZE_CHARS": "0"}, "CHUNK_SIZE_CHARS"),
+        ({"EMBEDDING_DIMENSIONS": "0"}, "EMBEDDING_DIMENSIONS"),
         ({"DATABASE_URL": None}, "DATABASE_URL"),
     ],
 )
@@ -60,6 +61,11 @@ def test_main_declares_durable_topology_and_closes_resources(monkeypatch):
         chunk_overlap_chars=400,
         chunker_max_attempts=3,
         chunker_version="chars-v1",
+        embedding=EmbeddingConfig(
+            model_name="sentence-transformers/all-MiniLM-L6-v2",
+            dimensions=384,
+            version="sentence-transformers-v1",
+        ),
     )
 
     class FakeRepository:

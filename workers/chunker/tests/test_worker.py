@@ -6,7 +6,7 @@ from uuid import UUID
 import pytest
 
 from app.chunker import ChunkResult, PageInput
-from app.config import Settings
+from app.config import EmbeddingConfig, Settings
 from app.repository import ClaimResult
 from app.worker import process_message
 
@@ -53,6 +53,7 @@ class FakeRepository:
             PageInput(page_number=2, text_content="second page content"),
         )
         self.completed_chunks = None
+        self.completed_embedding = None
         self.failed_messages = []
         self.retried_messages = []
         self.retry_result = False
@@ -78,10 +79,11 @@ class FakeRepository:
             raise self.fetch_error
         return self.fetch_result
 
-    def complete_task(self, event, chunks):
+    def complete_task(self, event, chunks, embedding):
         self.events.append("complete")
         self.calls.append("complete")
         self.completed_chunks = chunks
+        self.completed_embedding = embedding
         if self.complete_error:
             raise self.complete_error
 
@@ -128,6 +130,11 @@ def settings():
         chunk_overlap_chars=400,
         chunker_max_attempts=3,
         chunker_version="chars-v1",
+        embedding=EmbeddingConfig(
+            model_name="sentence-transformers/all-MiniLM-L6-v2",
+            dimensions=384,
+            version="sentence-transformers-v1",
+        ),
     )
 
 
@@ -217,6 +224,7 @@ def test_success_fetches_chunks_completes_before_ack(
     assert events == ["claim", "fetch", "complete", "ack"]
     assert repository.completed_chunks is not None
     assert len(repository.completed_chunks) > 0
+    assert repository.completed_embedding is settings.embedding
     assert "completed chunk event" in caplog.text
 
 

@@ -1,10 +1,14 @@
 from dataclasses import dataclass
 from typing import Any, Callable
+from uuid import uuid4
+import json
 
 import psycopg
+from psycopg.types.json import Json
 
 from .chunker import ChunkResult, PageInput
-from .event import ChunkEvent
+from .config import EmbeddingConfig
+from .event import ChunkEvent, build_embed_event
 
 
 @dataclass(frozen=True)
@@ -104,7 +108,10 @@ class ChunkingRepository:
                 )
 
     def complete_task(
-        self, event: ChunkEvent, chunks: tuple[ChunkResult, ...]
+        self,
+        event: ChunkEvent,
+        chunks: tuple[ChunkResult, ...],
+        embedding: EmbeddingConfig,
     ) -> None:
         with self._connection_factory() as connection:
             with connection.cursor() as cursor:
@@ -157,6 +164,60 @@ class ChunkingRepository:
                 )
                 if cursor.rowcount != 1:
                     raise RuntimeError("task is not processing")
+
+                embed_task_id = uuid4()
+                cursor.execute(
+                    """
+                    INSERT INTO tasks (
+                        id, tenant_id, document_id, task_type, status,
+                        attempts, queued_at, payload
+                    )
+                    VALUES (%s, %s, %s, 'document.embed', 'queued', 0, NOW(), %s)
+                    ON CONFLICT (document_id, task_type) DO NOTHING
+                    RETURNING id;
+                    """,
+                    (
+                        embed_task_id,
+                        event.tenant_id,
+                        event.document_id,
+                        Json(embedding.as_payload()),
+                    ),
+                )
+                inserted = cursor.fetchone()
+                if inserted is None:
+                    cursor.execute(
+                        """
+                        SELECT id FROM tasks
+                        WHERE document_id = %s AND task_type = 'document.embed'
+                        FOR UPDATE
+                        """,
+                        (event.document_id,),
+                    )
+                    existing = cursor.fetchone()
+                    if existing is None:
+                        raise RuntimeError("embed task disappeared")
+                    embed_task_id = existing[0]
+                else:
+                    embed_task_id = inserted[0]
+
+                embed_event = build_embed_event(
+                    embed_task_id, event.document_id, event.tenant_id
+                )
+                embed_payload = json.loads(embed_event.model_dump_json())
+                cursor.execute(
+                    """
+                    INSERT INTO outbox_events (
+                        id, task_id, event_type, payload, status, attempts
+                    )
+                    VALUES (%s, %s, 'document.embed', %s, 'pending', 0)
+                    ON CONFLICT (task_id, event_type) DO NOTHING
+                    """,
+                    (
+                        uuid4(),
+                        embed_task_id,
+                        Json(embed_payload),
+                    ),
+                )
 
     def fail_task(self, event: ChunkEvent, message: str) -> None:
         bounded_message = message[:1024]
