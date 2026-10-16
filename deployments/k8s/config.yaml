@@ -17,6 +17,13 @@ data:
   CHUNK_OVERLAP_CHARS: "400"
   CHUNKER_MAX_ATTEMPTS: "3"
   CHUNKER_VERSION: chars-v1
+  RABBITMQ_EMBED_QUEUE: document-embedding
+  RABBITMQ_EMBED_ROUTING_KEY: document.embed
+  EMBEDDING_MODEL: sentence-transformers/all-MiniLM-L6-v2
+  EMBEDDING_DIMENSIONS: "384"
+  EMBEDDING_BATCH_SIZE: "32"
+  EMBEDDER_MAX_ATTEMPTS: "3"
+  EMBEDDER_VERSION: sentence-transformers-v1
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim

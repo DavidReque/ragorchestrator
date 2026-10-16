@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: pgvector/pgvector:pg16
     environment:
       POSTGRES_USER: rag
       POSTGRES_PASSWORD: rag
@@ -64,6 +64,8 @@ services:
       RABBITMQ_ROUTING_KEY: document.process
       RABBITMQ_CHUNK_QUEUE: document-chunking
       RABBITMQ_CHUNK_ROUTING_KEY: document.chunk
+      RABBITMQ_EMBED_QUEUE: document-embedding
+      RABBITMQ_EMBED_ROUTING_KEY: document.embed
       UPLOAD_DIR: /var/lib/rag/uploads
       MAX_UPLOAD_BYTES: "26214400"
       OUTBOX_POLL_INTERVAL: 1s
@@ -127,6 +129,33 @@ services:
       CHUNK_OVERLAP_CHARS: "400"
       CHUNKER_MAX_ATTEMPTS: "3"
       CHUNKER_VERSION: chars-v1
+      EMBEDDING_MODEL: sentence-transformers/all-MiniLM-L6-v2
+      EMBEDDING_DIMENSIONS: "384"
+      EMBEDDER_VERSION: sentence-transformers-v1
+    restart: unless-stopped
+
+  embedder:
+    build:
+      context: ../../workers/embedder
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgres://rag:rag@postgres:5432/rag?sslmode=disable
+      RABBITMQ_URL: amqp://rag:rag@rabbitmq:5672/
+      RABBITMQ_EXCHANGE: rag.events
+      RABBITMQ_QUEUE: document-embedding
+      RABBITMQ_ROUTING_KEY: document.embed
+      EMBEDDING_MODEL: sentence-transformers/all-MiniLM-L6-v2
+      EMBEDDING_DIMENSIONS: "384"
+      EMBEDDING_BATCH_SIZE: "32"
+      EMBEDDER_MAX_ATTEMPTS: "3"
+      EMBEDDER_VERSION: sentence-transformers-v1
     restart: unless-stopped
 
 volumes:

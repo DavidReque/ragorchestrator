@@ -1,0 +1,61 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rag-embedder
+  labels:
+    app: rag
+    component: embedder
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rag
+      component: embedder
+  template:
+    metadata:
+      labels:
+        app: rag
+        component: embedder
+    spec:
+      securityContext:
+        runAsUser: 10003
+        runAsGroup: 10003
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: embedder
+          image: rag-embedder:dev
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: rag-config
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: rag-secrets
+                  key: DATABASE_URL
+            - name: RABBITMQ_URL
+              valueFrom:
+                secretKeyRef:
+                  name: rag-secrets
+                  key: RABBITMQ_URL
+            - name: RABBITMQ_QUEUE
+              value: document-embedding
+            - name: RABBITMQ_ROUTING_KEY
+              value: document.embed
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
