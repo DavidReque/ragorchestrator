@@ -68,22 +68,47 @@ The Compose environment is not inherited by host commands.
 
    The final state must have a completed document, completed parser and chunk tasks, one `document.chunk` task, chunks present, and unique chunk indexes.
 
-7. Inspect logs and run the post-completion idempotency smoke check:
+7. Verify embedding completion. The embedder processes chunks automatically. Poll the tasks and inspect embeddings:
 
    ```text
-   docker compose -f deployments/docker/docker-compose.yml logs api parser chunker
-   docker compose -f deployments/docker/docker-compose.yml restart chunker
-   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT document_id, chunk_index, content_hash FROM document_chunks WHERE document_id = (SELECT id FROM documents ORDER BY created_at DESC LIMIT 1) ORDER BY chunk_index;"
+   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT id, task_type, status, attempts, payload FROM tasks WHERE document_id = (SELECT id FROM documents ORDER BY created_at DESC LIMIT 1) ORDER BY created_at;"
    ```
 
-   The terminal chunk task and chunk rows must remain unchanged. This does not simulate a crash before ACK or prove recovery of a task left in `processing`.
+   Expected: one `document.process` task `completed`, one `document.chunk` task `completed`, and one `document.embed` task `completed`.
 
-8. Run the tests:
+   Verify chunk and embedding alignment:
+
+   ```text
+   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT e.document_id, e.chunk_index, vector_dims(e.embedding) AS dimensions, e.content_hash, e.model_name, e.embedder_version, LEFT(c.text_content, 120) AS chunk_preview FROM document_embeddings AS e JOIN document_chunks AS c ON c.document_id = e.document_id AND c.chunk_index = e.chunk_index WHERE e.document_id = (SELECT id FROM documents ORDER BY created_at DESC LIMIT 1) ORDER BY e.chunk_index;"
+   ```
+
+   Assert equal counts and dimension 384:
+
+   ```text
+   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT (SELECT COUNT(*) FROM document_chunks WHERE document_id = (SELECT id FROM documents ORDER BY created_at DESC LIMIT 1)) AS chunk_count, (SELECT COUNT(*) FROM document_embeddings WHERE document_id = (SELECT id FROM documents ORDER BY created_at DESC LIMIT 1)) AS embedding_count, (SELECT COUNT(*) FROM document_embeddings WHERE document_id = (SELECT id FROM documents ORDER BY created_at DESC LIMIT 1) AND vector_dims(embedding) = 384) AS dim_384_count;"
+   ```
+
+   Expected: equal chunk and embedding counts, `dim_384_count` equals both counts.
+
+8. Inspect logs and run the post-completion idempotency smoke check:
+
+   ```text
+   docker compose -f deployments/docker/docker-compose.yml logs api parser chunker embedder
+   docker compose -f deployments/docker/docker-compose.yml restart chunker
+   docker compose -f deployments/docker/docker-compose.yml restart embedder
+   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT document_id, chunk_index, content_hash FROM document_chunks WHERE document_id = (SELECT id FROM documents ORDER BY created_at DESC LIMIT 1) ORDER BY chunk_index;"
+   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT document_id, chunk_index, vector_dims(embedding) AS dimensions, content_hash FROM document_embeddings WHERE document_id = (SELECT id FROM documents ORDER BY created_at DESC LIMIT 1) ORDER BY chunk_index;"
+   ```
+
+   The terminal chunk task, chunk rows, embed task, and embedding rows must remain unchanged after restart.
+
+9. Run the tests:
 
    ```text
    go test ./...
    python -m pytest workers/parser/tests -q
    python -m pytest workers/chunker/tests -q
+   python -m pytest workers/embedder/tests -q
    ```
 
 ## PowerShell
@@ -99,10 +124,12 @@ docker compose -f deployments/docker/docker-compose.yml stop chunker
 curl.exe -i -X POST http://localhost:8080/upload -H "X-Tenant-ID: $tenantId" -F "file=@sample.pdf;type=application/pdf"
 docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT id, task_type, status FROM tasks WHERE document_id = (SELECT id FROM documents ORDER BY created_at DESC LIMIT 1) ORDER BY created_at;"
 docker compose -f deployments/docker/docker-compose.yml start chunker
-docker compose -f deployments/docker/docker-compose.yml logs api parser chunker
+docker compose -f deployments/docker/docker-compose.yml logs api parser chunker embedder
+docker compose -f deployments/docker/docker-compose.yml restart embedder
 go test ./...
 python -m pytest workers/parser/tests -q
 python -m pytest workers/chunker/tests -q
+python -m pytest workers/embedder/tests -q
 ```
 
 Run the PostgreSQL queries from the POSIX flow with the same `docker compose ... exec postgres psql ...` commands. Poll until the transient and final states described above are reached.

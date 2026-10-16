@@ -36,7 +36,7 @@
 
 RAG Orchestrator is a small, event-driven document ingestion service. It accepts PDF uploads, validates and stores them, records processing state in PostgreSQL, and publishes reliable processing events through RabbitMQ.
 
-The system separates responsibilities into a Go API, a PDF parser worker, and an independent chunker worker. PostgreSQL outbox events make the upload path resilient to temporary RabbitMQ outages, while task identifiers make worker retries safe.
+The system separates responsibilities into a Go API, a PDF parser worker, an independent chunker worker, and an embedder worker. PostgreSQL outbox events make the upload path resilient to temporary RabbitMQ outages, while task identifiers make worker retries safe.
 
 ## Key Capabilities
 
@@ -44,6 +44,7 @@ The system separates responsibilities into a Go API, a PDF parser worker, and an
 - **Asynchronous processing**: the API returns `201` after persistence; parsing and chunking happen in independent workers.
 - **PDF page extraction**: the parser persists page content and metadata using PyMuPDF.
 - **Independent chunking**: the chunker reads persisted pages from PostgreSQL and writes `document_chunks` without mounting the upload volume.
+- **Local embedding**: the embedder reads chunks from PostgreSQL, generates vectors with a local `sentence-transformers/all-MiniLM-L6-v2` model, and writes `document_embeddings` without mounting the upload volume.
 - **At-least-once delivery**: the outbox dispatcher leases, publishes, retries, and reschedules events with exponential backoff.
 - **Idempotent retries**: duplicate process and chunk events do not create duplicate terminal work.
 - **Local and Kubernetes deployment**: Docker Compose supports local development; Kubernetes manifests deploy the API and workers independently.
@@ -62,6 +63,8 @@ flowchart TB
     Parser --> DB
     RabbitMQ --> Chunker["Chunker worker"]
     Chunker --> DB
+    RabbitMQ --> Embedder["Embedder worker"]
+    Embedder --> DB
 ```
 
 ### Processing Flow
@@ -70,7 +73,8 @@ flowchart TB
 2. The API validates the tenant and PDF, stores the file, and commits the document, process task, and `document.process` outbox row.
 3. The dispatcher publishes the event to RabbitMQ after leasing it from PostgreSQL.
 4. The parser extracts pages, persists them, completes the process task, and creates one `document.chunk` task and outbox event in the same transaction.
-5. The chunker reads pages from PostgreSQL, persists chunks, completes the chunk task, and acknowledges the event.
+5. The chunker reads pages from PostgreSQL, persists chunks, completes the chunk task, creates one `document.embed` task and outbox event in the same transaction, and acknowledges the event.
+6. The embedder reads chunks from PostgreSQL, generates vectors with a local model, persists `document_embeddings`, completes the embed task, and acknowledges the event.
 
 The upload responds with `201` after the database commit. It does not wait for RabbitMQ, parsing, or chunking. See [Architecture](docs/architecture.md) for state semantics and failure behavior.
 
@@ -107,11 +111,12 @@ Docker Compose starts these services:
 | Service | Responsibility | Host endpoint |
 | --- | --- | --- |
 | `postgres` | Stores application state and processing results. | `localhost:5432` |
-| `rabbitmq` | Carries parser and chunker events. | AMQP `5672`, UI `15672` |
+| `rabbitmq` | Carries parser, chunker, and embedder events. | AMQP `5672`, UI `15672` |
 | `migrate` | Applies database migrations before workloads start. | Internal service |
 | `api` | Serves uploads and health endpoints; runs the dispatcher. | `localhost:8080` |
 | `parser` | Extracts PDF pages and creates chunking work. | Internal worker |
 | `chunker` | Persists chunks from PostgreSQL pages. | Internal worker |
+| `embedder` | Generates embeddings from PostgreSQL chunks. | Internal worker |
 
 Useful commands:
 
@@ -125,7 +130,7 @@ The local Compose credentials are development-only: PostgreSQL and RabbitMQ both
 
 ## Kubernetes Deployment
 
-The Kubernetes deployment runs the API, parser, and chunker independently. The API and parser share the `rag-uploads` PVC; the chunker uses PostgreSQL and RabbitMQ only.
+The Kubernetes deployment runs the API, parser, chunker, and embedder independently. The API and parser share the `rag-uploads` PVC; the chunker and embedder use PostgreSQL and RabbitMQ only.
 
 Create `rag-secrets` with `DATABASE_URL` and `RABBITMQ_URL`, validate the manifests, and apply migrations before workloads. Do not print or commit secret values.
 
@@ -139,7 +144,8 @@ kubectl apply -f deployments/k8s/config.yaml \
   -f deployments/k8s/api-deployment.yaml \
   -f deployments/k8s/api-service.yaml \
   -f deployments/k8s/parser-deployment.yaml \
-  -f deployments/k8s/chunker-deployment.yaml
+  -f deployments/k8s/chunker-deployment.yaml \
+  -f deployments/k8s/embedder-deployment.yaml
 ```
 
 See [Kubernetes](docs/kubernetes.md) for secret creation, dry-run validation, and storage requirements.
@@ -178,6 +184,7 @@ cmd/api/              Go API entrypoint
 internal/             Go application packages
 workers/parser/       PDF parser worker and tests
 workers/chunker/      Chunker worker and tests
+workers/embedder/     Embedder worker and tests
 db/migrations/        Versioned PostgreSQL migrations
 deployments/docker/   Docker Compose stack and images
 deployments/k8s/      Kubernetes manifests

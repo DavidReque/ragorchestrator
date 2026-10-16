@@ -17,6 +17,7 @@ RAG Orchestrator accepts a PDF synchronously, persists its metadata and processi
 | `db/migrations/` | Versioned schema for tenants, documents, tasks, pages, chunks, and outbox events. |
 | `workers/parser/` | Extracts PDF content, persists pages, and creates chunking work. |
 | `workers/chunker/` | Reads persisted pages and writes `document_chunks`. |
+| `workers/embedder/` | Reads chunks from PostgreSQL and writes `document_embeddings`. |
 | `deployments/docker/` | Local Compose stack and API image. |
 | `deployments/k8s/` | Kubernetes resources for the API and workers. |
 
@@ -30,6 +31,7 @@ RAG Orchestrator accepts a PDF synchronously, persists its metadata and processi
 | `api` | Exposes upload and health endpoints and runs the outbox dispatcher. | HTTP `8080` |
 | `parser` | Extracts pages and creates chunking work. | Shares `rag-uploads` with the API |
 | `chunker` | Reads pages from PostgreSQL and persists chunks. | Does not mount `rag-uploads` |
+| `embedder` | Reads chunks from PostgreSQL and persists embeddings. | Does not mount `rag-uploads` |
 
 ## Processing Flow
 
@@ -46,19 +48,24 @@ flowchart TB
     DB --> Dispatcher
     RabbitMQ --> Chunker["Chunker worker"]
     Chunker --> DB
+    RabbitMQ --> Embedder["Embedder worker"]
+    Embedder --> DB
 ```
 
 The upload responds with `201` only after one PostgreSQL transaction has stored the document, process task, and `document.process` outbox row. RabbitMQ is not contacted during the upload.
 
 The dispatcher leases pending outbox rows, publishes them with publisher confirms, and marks them `published` only after confirmation. Failed publishes return to `pending` with exponential backoff. Delivery is at least once, so workers must handle duplicate events idempotently.
 
-The parser reads the uploaded PDF from the shared volume, persists document pages, and in the same transaction marks the process task and document complete while creating one `document.chunk` task and outbox event. The chunker reads those pages from PostgreSQL and persists `document_chunks` before acknowledging the event.
+The parser reads the uploaded PDF from the shared volume, persists document pages, and in the same transaction marks the process task and document complete while creating one `document.chunk` task and outbox event. The chunker reads those pages from PostgreSQL and persists `document_chunks` before acknowledging the event. Chunker completion also creates one `document.embed` task and outbox event atomically. The embedder reads chunks from PostgreSQL, generates vectors with a local `sentence-transformers/all-MiniLM-L6-v2` model, persists `document_embeddings`, and acknowledges the event.
 
 ## State Semantics
 
-- `documents.status = completed` means PDF parsing and page persistence finished. It does not mean chunking finished.
+- `documents.status = completed` means PDF parsing and page persistence finished. It does not mean chunking or embedding finished.
 - A `document.chunk` task with `status = completed` means chunks were persisted.
-- An outbox event with `status = published` means the event left the outbox; it does not mean the worker completed the task.
+- A `document.embed` task with `status = completed` means embeddings were persisted.
+- An outbox event with `status = published` means the event left the outbox; it does not mean the worker completed the task. A `document.embed` outbox event may be `pending`, `processing`, or `published` while the embedder is running.
 - A duplicate parser event is safe through `task_id` idempotency.
-- A duplicate chunker event is safe for a terminal chunk task and does not insert a second chunk set.
+- A duplicate chunker event is safe for a terminal chunk task and does not insert a second chunk set. Chunker completion creates the embedding task and outbox event atomically in the same transaction.
+- A duplicate embedder event is safe for a terminal embed task and does not insert a second embedding set.
+- Delivery is at least once. A terminal duplicate event is acknowledged without duplicating rows.
 - Recovery of a worker interruption that leaves a task in `processing` is outside the local acceptance flow.
