@@ -1,0 +1,1 @@
+DROP INDEX document_embeddings_embedding_hnsw_idx;

@@ -53,15 +53,16 @@ func TestMain(m *testing.M) {
 }
 
 func ensureTestSchema(ctx context.Context) error {
-	var tenantsExists, outboxExists, pagesExists, chunksExists, embeddingsExists bool
+	var tenantsExists, outboxExists, pagesExists, chunksExists, embeddingsExists, embeddingsIndexExists bool
 	if err := testPool.QueryRow(ctx, `
 		SELECT
 			to_regclass('public.tenants') IS NOT NULL,
 			to_regclass('public.outbox_events') IS NOT NULL,
 			to_regclass('public.document_pages') IS NOT NULL,
 			to_regclass('public.document_chunks') IS NOT NULL,
-			to_regclass('public.document_embeddings') IS NOT NULL`).
-		Scan(&tenantsExists, &outboxExists, &pagesExists, &chunksExists, &embeddingsExists); err != nil {
+			to_regclass('public.document_embeddings') IS NOT NULL,
+			to_regclass('public.document_embeddings_embedding_hnsw_idx') IS NOT NULL`).
+		Scan(&tenantsExists, &outboxExists, &pagesExists, &chunksExists, &embeddingsExists, &embeddingsIndexExists); err != nil {
 		return err
 	}
 
@@ -110,6 +111,15 @@ func ensureTestSchema(ctx context.Context) error {
 		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000005_embedding.up.sql"))
 		if err != nil {
 			return fmt.Errorf("read document embedding migration: %w", err)
+		}
+		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
+			return err
+		}
+	}
+	if !embeddingsIndexExists {
+		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000006_search.up.sql"))
+		if err != nil {
+			return fmt.Errorf("read search migration: %w", err)
 		}
 		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
 			return err
