@@ -55,6 +55,8 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      search:
+        condition: service_healthy
     environment:
       HTTP_ADDR: ":8080"
       DATABASE_URL: postgres://rag:rag@postgres:5432/rag?sslmode=disable
@@ -66,6 +68,8 @@ services:
       RABBITMQ_CHUNK_ROUTING_KEY: document.chunk
       RABBITMQ_EMBED_QUEUE: document-embedding
       RABBITMQ_EMBED_ROUTING_KEY: document.embed
+      SEARCH_SERVICE_URL: http://search:8090
+      SEARCH_SERVICE_TIMEOUT: 15s
       UPLOAD_DIR: /var/lib/rag/uploads
       MAX_UPLOAD_BYTES: "26214400"
       OUTBOX_POLL_INTERVAL: 1s
@@ -156,6 +160,29 @@ services:
       EMBEDDING_BATCH_SIZE: "32"
       EMBEDDER_MAX_ATTEMPTS: "3"
       EMBEDDER_VERSION: sentence-transformers-v1
+    restart: unless-stopped
+
+  search:
+    build:
+      context: ../../services/search
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgres://rag:rag@postgres:5432/rag?sslmode=disable
+      SEARCH_HTTP_ADDR: ":8090"
+      EMBEDDING_MODEL: sentence-transformers/all-MiniLM-L6-v2
+      EMBEDDING_DIMENSIONS: "384"
+      EMBEDDER_VERSION: sentence-transformers-v1
+      SENTENCE_TRANSFORMERS_HOME: /opt/model-cache
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8090/readyz')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
 
 volumes:

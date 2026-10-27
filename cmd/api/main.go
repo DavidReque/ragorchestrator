@@ -14,6 +14,7 @@ import (
 	"ragorchestrator/internal/config"
 	httpapi "ragorchestrator/internal/http"
 	"ragorchestrator/internal/processing"
+	"ragorchestrator/internal/search"
 	"ragorchestrator/internal/status"
 	"ragorchestrator/internal/storage"
 	"ragorchestrator/internal/store"
@@ -83,11 +84,17 @@ func run() (runErr error) {
 		return errors.New("publisher does not support close")
 	}
 
+	searchClient, err := search.NewClient(cfg.SearchServiceURL, cfg.SearchServiceTimeout)
+	if err != nil {
+		return fmt.Errorf("create search client: %w", err)
+	}
+
 	fileStorage := storage.NewLocalStorage(cfg.UploadDir)
 	service := upload.NewService(repo, fileStorage)
 	uploadHandler := upload.NewHandler(service)
-	statusHandler := status.NewHandler(repo, publisher)
-	handler := httpapi.NewRouter(uploadHandler, statusHandler)
+	searchHandler := search.NewHandler(searchClient)
+	statusHandler := status.NewHandler(repo, publisher, searchClient)
+	handler := httpapi.NewRouter(uploadHandler, searchHandler, statusHandler)
 
 	dispatcher, err := processing.NewDispatcher(repo, publisher, processing.Config{
 		PollInterval: cfg.OutboxPollInterval,

@@ -1,0 +1,31 @@
+package search
+
+import (
+	"context"
+	"errors"
+
+	"github.com/google/uuid"
+)
+
+var (
+	ErrInvalidQuery   = errors.New("invalid search query")
+	ErrInactiveTenant = errors.New("inactive tenant")
+	ErrUnavailable    = errors.New("search service unavailable")
+)
+
+type Result struct {
+	DocumentID uuid.UUID `json:"document_id"`
+	Filename   string    `json:"filename"`
+	ChunkIndex int       `json:"chunk_index"`
+	Content    string    `json:"content"`
+	Score      float64   `json:"score"`
+}
+
+type Searcher interface {
+	Search(context.Context, uuid.UUID, string, int) ([]Result, error)
+}
+
+type SearchClient interface {
+	Searcher
+	Ping(context.Context) error
+}

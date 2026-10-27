@@ -35,6 +35,12 @@ run_unit() {
         workers/embedder/tests/test_provider.py \
         workers/embedder/tests/test_worker.py \
         workers/embedder/tests/test_main.py -q
+    "${PYTHON_CMD[@]}" -m pytest \
+        services/search/tests/test_config.py \
+        services/search/tests/test_provider.py \
+        services/search/tests/test_service.py \
+        services/search/tests/test_api.py \
+        services/search/tests/test_deployment_config.py -q
 }
 
 run_integration() {
@@ -46,7 +52,7 @@ run_integration() {
 
     export TEST_DATABASE_URL="$DATABASE_URL_VALUE"
     go test ./internal/store -count=1
-    "${PYTHON_CMD[@]}" -m pytest workers/parser/tests/test_repository.py workers/chunker/tests/test_repository.py workers/embedder/tests/test_repository.py -q
+    "${PYTHON_CMD[@]}" -m pytest workers/parser/tests/test_repository.py workers/chunker/tests/test_repository.py workers/embedder/tests/test_repository.py services/search/tests/test_repository.py services/search/tests/test_migration.py -q
 }
 
 case "${1:-unit}" in

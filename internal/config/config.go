@@ -2,27 +2,31 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
 type Config struct {
-	HTTPAddr           string
-	DatabaseURL        string
-	RabbitMQURL        string
-	RabbitMQExchange   string
-	RabbitMQQueue      string
-	RabbitMQKey        string
-	RabbitMQChunkQueue string
-	RabbitMQChunkKey   string
-	RabbitMQEmbedQueue string
-	RabbitMQEmbedKey   string
-	UploadDir          string
-	MaxUploadBytes     int64
-	OutboxPollInterval time.Duration
-	OutboxBatchSize    int
-	OutboxLease        time.Duration
+	HTTPAddr             string
+	DatabaseURL          string
+	RabbitMQURL          string
+	RabbitMQExchange     string
+	RabbitMQQueue        string
+	RabbitMQKey          string
+	RabbitMQChunkQueue   string
+	RabbitMQChunkKey     string
+	RabbitMQEmbedQueue   string
+	RabbitMQEmbedKey     string
+	UploadDir            string
+	MaxUploadBytes       int64
+	OutboxPollInterval   time.Duration
+	OutboxBatchSize      int
+	OutboxLease          time.Duration
+	SearchServiceURL     string
+	SearchServiceTimeout time.Duration
 }
 
 func Load() (Config, error) {
@@ -91,23 +95,50 @@ func Load() (Config, error) {
 		outboxBatchSize = parsed
 	}
 
+	searchServiceURL, err := loadHTTPURL("SEARCH_SERVICE_URL", "http://search:8090")
+	if err != nil {
+		return Config{}, err
+	}
+
+	searchServiceTimeout, err := loadPositiveDuration("SEARCH_SERVICE_TIMEOUT", 15*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
-		HTTPAddr:           httpAddr,
-		DatabaseURL:        os.Getenv("DATABASE_URL"),
-		RabbitMQURL:        os.Getenv("RABBITMQ_URL"),
-		RabbitMQExchange:   os.Getenv("RABBITMQ_EXCHANGE"),
-		RabbitMQQueue:      os.Getenv("RABBITMQ_QUEUE"),
-		RabbitMQKey:        rabbitMQKey,
-		RabbitMQChunkQueue: rabbitMQChunkQueue,
-		RabbitMQChunkKey:   rabbitMQChunkKey,
-		RabbitMQEmbedQueue: rabbitMQEmbedQueue,
-		RabbitMQEmbedKey:   rabbitMQEmbedKey,
-		UploadDir:          os.Getenv("UPLOAD_DIR"),
-		MaxUploadBytes:     maxUploadBytes,
-		OutboxPollInterval: outboxPollInterval,
-		OutboxBatchSize:    outboxBatchSize,
-		OutboxLease:        outboxLease,
+		HTTPAddr:             httpAddr,
+		DatabaseURL:          os.Getenv("DATABASE_URL"),
+		RabbitMQURL:          os.Getenv("RABBITMQ_URL"),
+		RabbitMQExchange:     os.Getenv("RABBITMQ_EXCHANGE"),
+		RabbitMQQueue:        os.Getenv("RABBITMQ_QUEUE"),
+		RabbitMQKey:          rabbitMQKey,
+		RabbitMQChunkQueue:   rabbitMQChunkQueue,
+		RabbitMQChunkKey:     rabbitMQChunkKey,
+		RabbitMQEmbedQueue:   rabbitMQEmbedQueue,
+		RabbitMQEmbedKey:     rabbitMQEmbedKey,
+		UploadDir:            os.Getenv("UPLOAD_DIR"),
+		MaxUploadBytes:       maxUploadBytes,
+		OutboxPollInterval:   outboxPollInterval,
+		OutboxBatchSize:      outboxBatchSize,
+		OutboxLease:          outboxLease,
+		SearchServiceURL:     searchServiceURL,
+		SearchServiceTimeout: searchServiceTimeout,
 	}, nil
+}
+
+func loadHTTPURL(name, fallback string) (string, error) {
+	text := fallback
+	if value, set := os.LookupEnv(name); set {
+		text = value
+	}
+	parsed, err := url.Parse(strings.TrimSpace(text))
+	if err != nil {
+		return "", fmt.Errorf("parse %s: %w", name, err)
+	}
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return "", fmt.Errorf("%s must be an absolute HTTP(S) URL", name)
+	}
+	return parsed.String(), nil
 }
 
 func loadPositiveDuration(name string, fallback time.Duration) (time.Duration, error) {

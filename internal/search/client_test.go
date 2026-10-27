@@ -1,0 +1,145 @@
+package search
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+)
+
+func TestNewClientRejectsInvalidURLAndTimeout(t *testing.T) {
+	for _, value := range []string{"", "not-a-url", "ftp://search:8090", "/relative"} {
+		t.Run(value, func(t *testing.T) {
+			_, err := NewClient(value, time.Second)
+			require.Error(t, err)
+		})
+	}
+
+	_, err := NewClient("http://search:8090", 0)
+	require.Error(t, err)
+}
+
+func TestClientSearchSendsTenantQueryAndLimit(t *testing.T) {
+	tenantID := uuid.New()
+	var gotMethod, gotPath string
+	var gotBody searchRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&gotBody))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"document_id":"` + tenantID.String() + `","filename":"manual.pdf","chunk_index":2,"content":"texto","score":0.82}]}`))
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, time.Second)
+	require.NoError(t, err)
+
+	results, err := client.Search(context.Background(), tenantID, "consulta", 5)
+
+	require.NoError(t, err)
+	require.Equal(t, http.MethodPost, gotMethod)
+	require.Equal(t, "/internal/search", gotPath)
+	require.Equal(t, searchRequest{TenantID: tenantID, Query: "consulta", Limit: 5}, gotBody)
+	require.Equal(t, []Result{{
+		DocumentID: tenantID,
+		Filename:   "manual.pdf",
+		ChunkIndex: 2,
+		Content:    "texto",
+		Score:      0.82,
+	}}, results)
+}
+
+func TestClientSearchMapsUpstreamErrors(t *testing.T) {
+	tests := []struct {
+		name       string
+		statusCode int
+		wantErr    error
+	}{
+		{name: "invalid query", statusCode: http.StatusBadRequest, wantErr: ErrInvalidQuery},
+		{name: "inactive tenant", statusCode: http.StatusNotFound, wantErr: ErrInactiveTenant},
+		{name: "internal error", statusCode: http.StatusInternalServerError, wantErr: ErrUnavailable},
+		{name: "unavailable", statusCode: http.StatusServiceUnavailable, wantErr: ErrUnavailable},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(test.statusCode)
+			}))
+			defer server.Close()
+			client, err := NewClient(server.URL, time.Second)
+			require.NoError(t, err)
+
+			_, err = client.Search(context.Background(), uuid.New(), "consulta", 10)
+
+			require.ErrorIs(t, err, test.wantErr)
+		})
+	}
+}
+
+func TestClientSearchRejectsMalformedResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"results":`))
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, time.Second)
+	require.NoError(t, err)
+
+	_, err = client.Search(context.Background(), uuid.New(), "consulta", 10)
+
+	require.ErrorIs(t, err, ErrUnavailable)
+}
+
+func TestClientSearchReportsNetworkFailureAndTimeout(t *testing.T) {
+	offline := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	offlineURL := offline.URL
+	offline.Close()
+	client, err := NewClient(offlineURL, time.Second)
+	require.NoError(t, err)
+	_, err = client.Search(context.Background(), uuid.New(), "consulta", 10)
+	require.ErrorIs(t, err, ErrUnavailable)
+
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slow.Close()
+	client, err = NewClient(slow.URL, 10*time.Millisecond)
+	require.NoError(t, err)
+	_, err = client.Search(context.Background(), uuid.New(), "consulta", 10)
+	require.ErrorIs(t, err, ErrUnavailable)
+}
+
+func TestClientPingChecksReadyz(t *testing.T) {
+	var gotPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, time.Second)
+	require.NoError(t, err)
+
+	err = client.Ping(context.Background())
+
+	require.NoError(t, err)
+	require.Equal(t, "/readyz", gotPath)
+}
+
+func TestClientPingReportsUnavailable(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, time.Second)
+	require.NoError(t, err)
+
+	err = client.Ping(context.Background())
+
+	require.ErrorIs(t, err, ErrUnavailable)
+}

@@ -19,6 +19,8 @@ var environmentVariables = []string{
 	"RABBITMQ_CHUNK_ROUTING_KEY",
 	"RABBITMQ_EMBED_QUEUE",
 	"RABBITMQ_EMBED_ROUTING_KEY",
+	"SEARCH_SERVICE_URL",
+	"SEARCH_SERVICE_TIMEOUT",
 	"UPLOAD_DIR",
 	"MAX_UPLOAD_BYTES",
 	"OUTBOX_POLL_INTERVAL",
@@ -59,6 +61,8 @@ func TestLoadUsesDefaults(t *testing.T) {
 	require.Equal(t, "document.chunk", cfg.RabbitMQChunkKey)
 	require.Equal(t, "document-embedding", cfg.RabbitMQEmbedQueue)
 	require.Equal(t, "document.embed", cfg.RabbitMQEmbedKey)
+	require.Equal(t, "http://search:8090", cfg.SearchServiceURL)
+	require.Equal(t, 15*time.Second, cfg.SearchServiceTimeout)
 	require.Equal(t, time.Second, cfg.OutboxPollInterval)
 	require.Equal(t, 10, cfg.OutboxBatchSize)
 	require.Equal(t, 30*time.Second, cfg.OutboxLease)
@@ -123,6 +127,32 @@ func TestLoadRejectsNonPositiveOutboxBatchSize(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsInvalidSearchServiceURL(t *testing.T) {
+	for _, value := range []string{"", "not-a-url", "ftp://search:8090", "/relative"} {
+		t.Run(value, func(t *testing.T) {
+			clearConfigEnvironment(t)
+			t.Setenv("SEARCH_SERVICE_URL", value)
+
+			_, err := Load()
+			require.Error(t, err)
+			require.ErrorContains(t, err, "SEARCH_SERVICE_URL")
+		})
+	}
+}
+
+func TestLoadRejectsInvalidSearchServiceTimeout(t *testing.T) {
+	for _, value := range []string{"not-a-duration", "0", "-1s"} {
+		t.Run(value, func(t *testing.T) {
+			clearConfigEnvironment(t)
+			t.Setenv("SEARCH_SERVICE_TIMEOUT", value)
+
+			_, err := Load()
+			require.Error(t, err)
+			require.ErrorContains(t, err, "SEARCH_SERVICE_TIMEOUT")
+		})
+	}
+}
+
 func TestLoadUsesOverridesOutboxSettings(t *testing.T) {
 	clearConfigEnvironment(t)
 	t.Setenv("OUTBOX_POLL_INTERVAL", "250ms")
@@ -139,19 +169,21 @@ func TestLoadUsesOverridesOutboxSettings(t *testing.T) {
 func TestLoadUsesEnvironmentOverrides(t *testing.T) {
 	clearConfigEnvironment(t)
 	for name, value := range map[string]string{
-		"HTTP_ADDR":            "127.0.0.1:9000",
-		"DATABASE_URL":         "postgres://db",
-		"RABBITMQ_URL":         "amqp://broker",
-		"RABBITMQ_EXCHANGE":    "documents",
-		"RABBITMQ_QUEUE":       "processing",
-		"RABBITMQ_ROUTING_KEY": "document.created",
+		"HTTP_ADDR":                  "127.0.0.1:9000",
+		"DATABASE_URL":               "postgres://db",
+		"RABBITMQ_URL":               "amqp://broker",
+		"RABBITMQ_EXCHANGE":          "documents",
+		"RABBITMQ_QUEUE":             "processing",
+		"RABBITMQ_ROUTING_KEY":       "document.created",
 		"RABBITMQ_EMBED_QUEUE":       "embedding-test",
 		"RABBITMQ_EMBED_ROUTING_KEY": "document.embed.test",
-		"UPLOAD_DIR":           "/tmp/uploads",
-		"MAX_UPLOAD_BYTES":     "1024",
-		"OUTBOX_POLL_INTERVAL": "250ms",
-		"OUTBOX_BATCH_SIZE":    "25",
-		"OUTBOX_LEASE":         "45s",
+		"SEARCH_SERVICE_URL":         "http://search:9000",
+		"SEARCH_SERVICE_TIMEOUT":     "3s",
+		"UPLOAD_DIR":                 "/tmp/uploads",
+		"MAX_UPLOAD_BYTES":           "1024",
+		"OUTBOX_POLL_INTERVAL":       "250ms",
+		"OUTBOX_BATCH_SIZE":          "25",
+		"OUTBOX_LEASE":               "45s",
 	} {
 		t.Setenv(name, value)
 	}
@@ -159,20 +191,22 @@ func TestLoadUsesEnvironmentOverrides(t *testing.T) {
 	cfg, err := Load()
 	require.NoError(t, err)
 	require.Equal(t, Config{
-		HTTPAddr:           "127.0.0.1:9000",
-		DatabaseURL:        "postgres://db",
-		RabbitMQURL:        "amqp://broker",
-		RabbitMQExchange:   "documents",
-		RabbitMQQueue:      "processing",
-		RabbitMQKey:        "document.created",
-		RabbitMQChunkQueue: "document-chunking",
-		RabbitMQChunkKey:   "document.chunk",
-		RabbitMQEmbedQueue: "embedding-test",
-		RabbitMQEmbedKey:   "document.embed.test",
-		UploadDir:          "/tmp/uploads",
-		MaxUploadBytes:     1024,
-		OutboxPollInterval: 250 * time.Millisecond,
-		OutboxBatchSize:    25,
-		OutboxLease:        45 * time.Second,
+		HTTPAddr:             "127.0.0.1:9000",
+		DatabaseURL:          "postgres://db",
+		RabbitMQURL:          "amqp://broker",
+		RabbitMQExchange:     "documents",
+		RabbitMQQueue:        "processing",
+		RabbitMQKey:          "document.created",
+		RabbitMQChunkQueue:   "document-chunking",
+		RabbitMQChunkKey:     "document.chunk",
+		RabbitMQEmbedQueue:   "embedding-test",
+		RabbitMQEmbedKey:     "document.embed.test",
+		SearchServiceURL:     "http://search:9000",
+		SearchServiceTimeout: 3 * time.Second,
+		UploadDir:            "/tmp/uploads",
+		MaxUploadBytes:       1024,
+		OutboxPollInterval:   250 * time.Millisecond,
+		OutboxBatchSize:      25,
+		OutboxLease:          45 * time.Second,
 	}, cfg)
 }
