@@ -10,6 +10,7 @@ RAG Orchestrator accepts a PDF synchronously, persists its metadata and processi
 | `internal/config/` | Environment configuration, defaults, and validation. |
 | `internal/upload/` | Upload validation, persistence orchestration, and `POST /upload`. |
 | `internal/status/` | Liveness and readiness endpoints. |
+| `internal/search/` | Public `POST /search` handler, internal search client, and readiness probe. |
 | `internal/processing/` | Event contracts, RabbitMQ publisher, and outbox dispatcher. |
 | `internal/http/` | HTTP router composition. |
 | `internal/storage/` | Local PDF storage, signature validation, and 25 MB default size validation. |
@@ -18,6 +19,7 @@ RAG Orchestrator accepts a PDF synchronously, persists its metadata and processi
 | `workers/parser/` | Extracts PDF content, persists pages, and creates chunking work. |
 | `workers/chunker/` | Reads persisted pages and writes `document_chunks`. |
 | `workers/embedder/` | Reads chunks from PostgreSQL and writes `document_embeddings`. |
+| `services/search/` | Private HTTP service that embeds queries and retrieves similar chunks. |
 | `deployments/docker/` | Local Compose stack and API image. |
 | `deployments/k8s/` | Kubernetes resources for the API and workers. |
 
@@ -32,14 +34,17 @@ RAG Orchestrator accepts a PDF synchronously, persists its metadata and processi
 | `parser` | Extracts pages and creates chunking work. | Shares `rag-uploads` with the API |
 | `chunker` | Reads pages from PostgreSQL and persists chunks. | Does not mount `rag-uploads` |
 | `embedder` | Reads chunks from PostgreSQL and persists embeddings. | Does not mount `rag-uploads` |
+| `search` | Embeds queries and ranks tenant embeddings. | Internal only; no host port |
 
 ## Processing Flow
 
 ```mermaid
 flowchart TB
-    Client["Client: POST /upload"] --> API["Go API"]
+    Client["Client: POST /upload or POST /search"] --> API["Go API"]
     API --> Storage[("Shared uploads volume")]
     API --> DB[("PostgreSQL")]
+    API --> Search["Search service"]
+    Search --> DB
     DB --> Dispatcher["Outbox dispatcher"]
     Dispatcher --> RabbitMQ["RabbitMQ"]
     RabbitMQ --> Parser["Parser worker"]
@@ -58,11 +63,16 @@ The dispatcher leases pending outbox rows, publishes them with publisher confirm
 
 The parser reads the uploaded PDF from the shared volume, persists document pages, and in the same transaction marks the process task and document complete while creating one `document.chunk` task and outbox event. The chunker reads those pages from PostgreSQL and persists `document_chunks` before acknowledging the event. Chunker completion also creates one `document.embed` task and outbox event atomically. The embedder reads chunks from PostgreSQL, generates vectors with a local `sentence-transformers/all-MiniLM-L6-v2` model, persists `document_embeddings`, and acknowledges the event.
 
+## Search Flow
+
+The public `POST /search` handler validates `X-Tenant-ID` and the JSON body, then calls the private Python search service with the tenant, query, and limit. The service embeds the query with the same model and version used for document embeddings, then queries PostgreSQL with cosine distance (`<=>`), a tenant filter, a `completed` document, and a completed `document.embed` task. Results are ordered by distance and limited to the requested top-k. The HNSW index uses `vector_cosine_ops` and makes ranking approximate; a filtered top-k may return fewer rows than the requested limit. The service has no public port and does not mount `rag-uploads` or consume RabbitMQ.
+
 ## State Semantics
 
 - `documents.status = completed` means PDF parsing and page persistence finished. It does not mean chunking or embedding finished.
 - A `document.chunk` task with `status = completed` means chunks were persisted.
 - A `document.embed` task with `status = completed` means embeddings were persisted.
+- Search only returns chunks from completed documents whose `document.embed` task is `completed`, whose embedding model/version match the configured search model, and whose tenant matches `X-Tenant-ID`.
 - An outbox event with `status = published` means the event left the outbox; it does not mean the worker completed the task. A `document.embed` outbox event may be `pending`, `processing`, or `published` while the embedder is running.
 - A duplicate parser event is safe through `task_id` idempotency.
 - A duplicate chunker event is safe for a terminal chunk task and does not insert a second chunk set. Chunker completion creates the embedding task and outbox event atomically in the same transaction.

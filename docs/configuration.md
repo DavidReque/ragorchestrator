@@ -19,6 +19,8 @@ The API reads configuration from environment variables. Docker Compose supplies 
 | `OUTBOX_POLL_INTERVAL` | `1s` | Dispatcher polling interval. |
 | `OUTBOX_BATCH_SIZE` | `10` | Maximum events claimed per poll. |
 | `OUTBOX_LEASE` | `30s` | Duration of an outbox processing lease. |
+| `SEARCH_SERVICE_URL` | `http://search:8090` | Base URL of the internal search service. |
+| `SEARCH_SERVICE_TIMEOUT` | `15s` | Timeout for each internal search call. |
 
 Durations must use Go duration syntax such as `1s` or `500ms`. Numeric limits and durations must be greater than zero.
 
@@ -34,6 +36,21 @@ The parser and chunker use the following runtime settings in the local stack:
 | `CHUNK_OVERLAP_CHARS` | `400` | Parser and chunker |
 | `CHUNKER_MAX_ATTEMPTS` | `3` | Chunker |
 | `CHUNKER_VERSION` | `chars-v1` | Chunker |
+
+## Search Service Variables
+
+The internal Python search service loads the query embedding model before serving traffic:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `SEARCH_HTTP_ADDR` | `:8090` | Internal HTTP listen address. |
+| `DATABASE_URL` | empty | PostgreSQL connection URL. Required at runtime. |
+| `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Query embedding model. |
+| `EMBEDDING_DIMENSIONS` | `384` | Required embedding dimension; must match `vector(384)`. |
+| `EMBEDDER_VERSION` | `sentence-transformers-v1` | Embedding version expected in `document_embeddings`. |
+| `SENTENCE_TRANSFORMERS_HOME` | `/opt/model-cache` | Local model cache baked into the image. |
+
+The search service does not use RabbitMQ or `rag-uploads`. In Kubernetes, `DATABASE_URL` comes from `rag-secrets`; non-secret settings come from `rag-config`, and the API resolves the service at `http://rag-search:8090`. The service has no public ingress or host port.
 
 ## Local Credentials and Ports
 

@@ -36,7 +36,7 @@
 
 RAG Orchestrator is a small, event-driven document ingestion service. It accepts PDF uploads, validates and stores them, records processing state in PostgreSQL, and publishes reliable processing events through RabbitMQ.
 
-The system separates responsibilities into a Go API, a PDF parser worker, an independent chunker worker, and an embedder worker. PostgreSQL outbox events make the upload path resilient to temporary RabbitMQ outages, while task identifiers make worker retries safe.
+The system separates responsibilities into a Go API, a PDF parser worker, an independent chunker worker, an embedder worker, and a private Python search service. PostgreSQL outbox events make the upload path resilient to temporary RabbitMQ outages, while task identifiers make worker retries safe.
 
 ## Key Capabilities
 
@@ -45,6 +45,7 @@ The system separates responsibilities into a Go API, a PDF parser worker, an ind
 - **PDF page extraction**: the parser persists page content and metadata using PyMuPDF.
 - **Independent chunking**: the chunker reads persisted pages from PostgreSQL and writes `document_chunks` without mounting the upload volume.
 - **Local embedding**: the embedder reads chunks from PostgreSQL, generates vectors with a local `sentence-transformers/all-MiniLM-L6-v2` model, and writes `document_embeddings` without mounting the upload volume.
+- **Semantic search**: `POST /search` returns the closest chunks for a tenant using cosine similarity over completed embeddings; the query embedding runs in a private Python service.
 - **At-least-once delivery**: the outbox dispatcher leases, publishes, retries, and reschedules events with exponential backoff.
 - **Idempotent retries**: duplicate process and chunk events do not create duplicate terminal work.
 - **Local and Kubernetes deployment**: Docker Compose supports local development; Kubernetes manifests deploy the API and workers independently.
@@ -53,9 +54,11 @@ The system separates responsibilities into a Go API, a PDF parser worker, an ind
 
 ```mermaid
 flowchart TB
-    Client["Client<br/>POST /upload"] --> API["Go API"]
+    Client["Client<br/>POST /upload<br/>POST /search"] --> API["Go API"]
     API --> Storage[("Shared PDF storage")]
     API --> DB[("PostgreSQL")]
+    API --> Search["Search service"]
+    Search --> DB
     DB --> Dispatcher["Outbox dispatcher"]
     Dispatcher --> RabbitMQ["RabbitMQ"]
     RabbitMQ --> Parser["Parser worker"]
@@ -75,8 +78,24 @@ flowchart TB
 4. The parser extracts pages, persists them, completes the process task, and creates one `document.chunk` task and outbox event in the same transaction.
 5. The chunker reads pages from PostgreSQL, persists chunks, completes the chunk task, creates one `document.embed` task and outbox event in the same transaction, and acknowledges the event.
 6. The embedder reads chunks from PostgreSQL, generates vectors with a local model, persists `document_embeddings`, completes the embed task, and acknowledges the event.
+7. The client calls `POST /search`; the API delegates to the private search service, which embeds the query and ranks the tenant's completed embeddings by cosine similarity.
 
-The upload responds with `201` after the database commit. It does not wait for RabbitMQ, parsing, or chunking. See [Architecture](docs/architecture.md) for state semantics and failure behavior.
+The upload responds with `201` after the database commit. It does not wait for RabbitMQ, parsing, chunking, or embedding. See [Architecture](docs/architecture.md) for state semantics and failure behavior.
+
+### Semantic Search
+
+Once a document's `document.embed` task is `completed`, query its chunks through the public API:
+
+```bash
+curl -X POST http://localhost:8080/search \
+  -H "X-Tenant-ID: $tenant_id" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"how is the document processed?","limit":5}'
+```
+
+`results` contains `document_id`, `filename`, `chunk_index`, `content`, and `score` (`1 - cosine distance`). `limit` defaults to `10` and must be between `1` and `50`. Results only include completed embeddings for the requested tenant with the configured model and version. Ranking uses an HNSW cosine index, so it is approximate rather than an exhaustive exact search.
+
+The Python search service is internal: only the Go API exposes `/search`, and the Python service publishes no host port.
 
 ## Get Started
 
@@ -117,6 +136,7 @@ Docker Compose starts these services:
 | `parser` | Extracts PDF pages and creates chunking work. | Internal worker |
 | `chunker` | Persists chunks from PostgreSQL pages. | Internal worker |
 | `embedder` | Generates embeddings from PostgreSQL chunks. | Internal worker |
+| `search` | Embeds queries and retrieves similar chunks from PostgreSQL. | Internal service, no host port |
 
 Useful commands:
 
@@ -130,7 +150,7 @@ The local Compose credentials are development-only: PostgreSQL and RabbitMQ both
 
 ## Kubernetes Deployment
 
-The Kubernetes deployment runs the API, parser, chunker, and embedder independently. The API and parser share the `rag-uploads` PVC; the chunker and embedder use PostgreSQL and RabbitMQ only.
+The Kubernetes deployment runs the API, parser, chunker, embedder, and search service independently. The API and parser share the `rag-uploads` PVC; the chunker and embedder use PostgreSQL and RabbitMQ; search uses PostgreSQL only and has no public ingress.
 
 Create `rag-secrets` with `DATABASE_URL` and `RABBITMQ_URL`, validate the manifests, and apply migrations before workloads. Do not print or commit secret values.
 
@@ -145,7 +165,8 @@ kubectl apply -f deployments/k8s/config.yaml \
   -f deployments/k8s/api-service.yaml \
   -f deployments/k8s/parser-deployment.yaml \
   -f deployments/k8s/chunker-deployment.yaml \
-  -f deployments/k8s/embedder-deployment.yaml
+  -f deployments/k8s/embedder-deployment.yaml \
+  -f deployments/k8s/search-deployment.yaml
 ```
 
 See [Kubernetes](docs/kubernetes.md) for secret creation, dry-run validation, and storage requirements.
@@ -185,6 +206,7 @@ internal/             Go application packages
 workers/parser/       PDF parser worker and tests
 workers/chunker/      Chunker worker and tests
 workers/embedder/     Embedder worker and tests
+services/search/      Internal semantic search service and tests
 db/migrations/        Versioned PostgreSQL migrations
 deployments/docker/   Docker Compose stack and images
 deployments/k8s/      Kubernetes manifests

@@ -1,6 +1,6 @@
 # Acceptance Testing
 
-This flow verifies upload, parser processing, chunk creation, outbox delivery, and post-completion idempotency. It is an expected procedure, not a report that has already been run.
+This flow verifies upload, parser processing, chunk creation, embedding completion, semantic search, outbox delivery, and post-completion idempotency. It is an expected procedure, not a report that has already been run.
 
 ## Prerequisites
 
@@ -90,10 +90,23 @@ The Compose environment is not inherited by host commands.
 
    Expected: equal chunk and embedding counts, `dim_384_count` equals both counts.
 
-8. Inspect logs and run the post-completion idempotency smoke check:
+8. Verify semantic search after the embedding task is completed:
 
    ```text
-   docker compose -f deployments/docker/docker-compose.yml logs api parser chunker embedder
+   curl -i -X POST http://localhost:8080/search \
+     -H "X-Tenant-ID: $tenant_id" \
+     -H "Content-Type: application/json" \
+     -d '{"query":"frase conocida del PDF","limit":5}'
+   ```
+
+   Expected: `200` with a `results` array. Each item contains `document_id`, `filename`, `chunk_index`, `content`, and `score` (`1 - cosine distance`, higher is closer). The best match should contain text from the uploaded PDF. `limit` defaults to `10`; values outside `1..50` return `400`.
+
+   Before embeddings complete, a valid request returns `200` with `{"results":[]}`. An invalid `X-Tenant-ID` or body returns `400` with `{"error":"bad_request"}`. HNSW ranking is approximate, so do not assert an exact global ordering for a large corpus.
+
+9. Inspect logs and run the post-completion idempotency smoke check:
+
+   ```text
+   docker compose -f deployments/docker/docker-compose.yml logs api parser chunker embedder search
    docker compose -f deployments/docker/docker-compose.yml restart chunker
    docker compose -f deployments/docker/docker-compose.yml restart embedder
    docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT document_id, chunk_index, content_hash FROM document_chunks WHERE document_id = (SELECT id FROM documents ORDER BY created_at DESC LIMIT 1) ORDER BY chunk_index;"
@@ -102,13 +115,14 @@ The Compose environment is not inherited by host commands.
 
    The terminal chunk task, chunk rows, embed task, and embedding rows must remain unchanged after restart.
 
-9. Run the tests:
+10. Run the tests:
 
    ```text
    go test ./...
    python -m pytest workers/parser/tests -q
    python -m pytest workers/chunker/tests -q
    python -m pytest workers/embedder/tests -q
+   python -m pytest services/search/tests -q
    ```
 
 ## PowerShell
@@ -124,12 +138,15 @@ docker compose -f deployments/docker/docker-compose.yml stop chunker
 curl.exe -i -X POST http://localhost:8080/upload -H "X-Tenant-ID: $tenantId" -F "file=@sample.pdf;type=application/pdf"
 docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT id, task_type, status FROM tasks WHERE document_id = (SELECT id FROM documents ORDER BY created_at DESC LIMIT 1) ORDER BY created_at;"
 docker compose -f deployments/docker/docker-compose.yml start chunker
-docker compose -f deployments/docker/docker-compose.yml logs api parser chunker embedder
+docker compose -f deployments/docker/docker-compose.yml logs api parser chunker embedder search
 docker compose -f deployments/docker/docker-compose.yml restart embedder
+$searchBody = '{"query":"known phrase from the PDF","limit":5}'
+curl.exe -i -X POST http://localhost:8080/search -H "X-Tenant-ID: $tenantId" -H "Content-Type: application/json" -d $searchBody
 go test ./...
 python -m pytest workers/parser/tests -q
 python -m pytest workers/chunker/tests -q
 python -m pytest workers/embedder/tests -q
+python -m pytest services/search/tests -q
 ```
 
 Run the PostgreSQL queries from the POSIX flow with the same `docker compose ... exec postgres psql ...` commands. Poll until the transient and final states described above are reached.
