@@ -1,0 +1,137 @@
+from uuid import uuid4
+
+import pytest
+
+from app.config import EmbeddingConfig
+from app.provider import ProviderError, QueryTooLongError
+from app.repository import SearchResult
+from app.service import SearchService, TenantInactiveError
+
+
+CONFIG = EmbeddingConfig(
+    model_name="sentence-transformers/all-MiniLM-L6-v2",
+    dimensions=384,
+    version="sentence-transformers-v1",
+)
+
+
+class FakeRepository:
+    def __init__(self, *, active=True, results=(), error=None, events=None):
+        self.active = active
+        self.results = results
+        self.error = error
+        self.events = events if events is not None else []
+        self.search_calls = []
+
+    def tenant_is_active(self, tenant_id):
+        self.events.append("tenant_is_active")
+        return self.active
+
+    def search(self, tenant_id, vector, limit, model_name, embedder_version):
+        self.events.append("search")
+        self.search_calls.append(
+            (tenant_id, vector, limit, model_name, embedder_version)
+        )
+        if self.error is not None:
+            raise self.error
+        return self.results
+
+
+class FakeProvider:
+    def __init__(self, *, vector=(0.5,) * 384, error=None, events=None):
+        self.vector = vector
+        self.error = error
+        self.events = events if events is not None else []
+        self.queries = []
+
+    def embed_query(self, query):
+        self.events.append("embed_query")
+        self.queries.append(query)
+        if self.error is not None:
+            raise self.error
+        return self.vector
+
+
+def sample_result():
+    return SearchResult(
+        document_id=uuid4(),
+        filename="manual.pdf",
+        chunk_index=0,
+        content="contenido",
+        score=0.9,
+    )
+
+
+def test_inactive_tenant_is_rejected_before_embedding_or_searching():
+    events = []
+    repository = FakeRepository(active=False, events=events)
+    provider = FakeProvider(events=events)
+    service = SearchService(repository, provider, CONFIG)
+
+    with pytest.raises(TenantInactiveError):
+        service.search(uuid4(), "consulta", 10)
+
+    assert provider.queries == []
+    assert repository.search_calls == []
+    assert events == ["tenant_is_active"]
+
+
+def test_query_too_long_does_not_reach_repository():
+    repository = FakeRepository()
+    provider = FakeProvider(error=QueryTooLongError("too long"))
+    service = SearchService(repository, provider, CONFIG)
+
+    with pytest.raises(QueryTooLongError):
+        service.search(uuid4(), "consulta muy larga", 10)
+
+    assert repository.search_calls == []
+
+
+def test_valid_query_is_embedded_before_searching_with_configured_model():
+    events = []
+    tenant_id = uuid4()
+    vector = (0.25,) * 384
+    repository = FakeRepository(results=(sample_result(),), events=events)
+    provider = FakeProvider(vector=vector, events=events)
+    service = SearchService(repository, provider, CONFIG)
+
+    results = service.search(tenant_id, "como se procesa", 5)
+
+    assert events == ["tenant_is_active", "embed_query", "search"]
+    assert provider.queries == ["como se procesa"]
+    assert repository.search_calls == [
+        (
+            tenant_id,
+            vector,
+            5,
+            "sentence-transformers/all-MiniLM-L6-v2",
+            "sentence-transformers-v1",
+        )
+    ]
+    assert results == repository.results
+
+
+def test_empty_result_is_returned_as_empty_tuple():
+    repository = FakeRepository(results=())
+    service = SearchService(repository, FakeProvider(), CONFIG)
+
+    assert service.search(uuid4(), "consulta", 10) == ()
+
+
+def test_provider_failure_propagates_with_its_type():
+    repository = FakeRepository()
+    provider = FakeProvider(error=ProviderError("model unavailable"))
+    service = SearchService(repository, provider, CONFIG)
+
+    with pytest.raises(ProviderError):
+        service.search(uuid4(), "consulta", 10)
+
+    assert repository.search_calls == []
+
+
+def test_repository_failure_propagates():
+    repository = FakeRepository(error=RuntimeError("database down"))
+    service = SearchService(repository, FakeProvider(), CONFIG)
+
+    with pytest.raises(RuntimeError, match="database down"):
+        service.search(uuid4(), "consulta", 10)
