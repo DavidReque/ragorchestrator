@@ -1,6 +1,6 @@
 # Acceptance Testing
 
-This flow verifies upload, parser processing, chunk creation, embedding completion, semantic search, outbox delivery, and post-completion idempotency. It is an expected procedure, not a report that has already been run.
+This flow verifies upload, parser processing, chunk creation, embedding completion, semantic search, grounded answers, outbox delivery, and post-completion idempotency. It is an expected procedure, not a report that has already been run.
 
 ## Prerequisites
 
@@ -103,7 +103,18 @@ The Compose environment is not inherited by host commands.
 
    Before embeddings complete, a valid request returns `200` with `{"results":[]}`. An invalid `X-Tenant-ID` or body returns `400` with `{"error":"bad_request"}`. HNSW ranking is approximate, so do not assert an exact global ordering for a large corpus.
 
-9. Inspect logs and run the post-completion idempotency smoke check:
+9. Verify grounded answers after configuring a compatible local or external provider:
+
+   ```text
+   curl -i -X POST http://localhost:8080/answer \
+     -H "X-Tenant-ID: $tenant_id" \
+     -H "Content-Type: application/json" \
+     -d '{"query":"frase conocida del PDF","limit":5}'
+   ```
+
+   Expected: `200` with a non-null `answer` containing `[n]` markers and a `citations` array whose `id`, `document_id`, `filename`, `chunk_index`, and `content` match chunks of this tenant. `limit` defaults to `5`; values outside `1..10` return `400`. If no provider is configured, expect `503` with `{"error":"service_unavailable"}`; if the tenant has no completed embeddings, expect `200` with `{"answer":null,"citations":[]}`. Configure a compatible endpoint through the variables in [Configuration](configuration.md) before expecting a generated answer, and never commit a real key.
+
+10. Inspect logs and run the post-completion idempotency smoke check:
 
    ```text
    docker compose -f deployments/docker/docker-compose.yml logs api parser chunker embedder search
@@ -115,7 +126,7 @@ The Compose environment is not inherited by host commands.
 
    The terminal chunk task, chunk rows, embed task, and embedding rows must remain unchanged after restart.
 
-10. Run the tests:
+11. Run the tests:
 
    ```text
    go test ./...
@@ -142,6 +153,8 @@ docker compose -f deployments/docker/docker-compose.yml logs api parser chunker 
 docker compose -f deployments/docker/docker-compose.yml restart embedder
 $searchBody = '{"query":"known phrase from the PDF","limit":5}'
 curl.exe -i -X POST http://localhost:8080/search -H "X-Tenant-ID: $tenantId" -H "Content-Type: application/json" -d $searchBody
+$answerBody = '{"query":"known phrase from the PDF","limit":5}'
+curl.exe -i -X POST http://localhost:8080/answer -H "X-Tenant-ID: $tenantId" -H "Content-Type: application/json" -d $answerBody
 go test ./...
 python -m pytest workers/parser/tests -q
 python -m pytest workers/chunker/tests -q

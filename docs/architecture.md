@@ -11,6 +11,7 @@ RAG Orchestrator accepts a PDF synchronously, persists its metadata and processi
 | `internal/upload/` | Upload validation, persistence orchestration, and `POST /upload`. |
 | `internal/status/` | Liveness and readiness endpoints. |
 | `internal/search/` | Public `POST /search` handler, internal search client, and readiness probe. |
+| `internal/answer/` | Public `POST /answer` handler and internal answer client. |
 | `internal/processing/` | Event contracts, RabbitMQ publisher, and outbox dispatcher. |
 | `internal/http/` | HTTP router composition. |
 | `internal/storage/` | Local PDF storage, signature validation, and 25 MB default size validation. |
@@ -19,7 +20,7 @@ RAG Orchestrator accepts a PDF synchronously, persists its metadata and processi
 | `workers/parser/` | Extracts PDF content, persists pages, and creates chunking work. |
 | `workers/chunker/` | Reads persisted pages and writes `document_chunks`. |
 | `workers/embedder/` | Reads chunks from PostgreSQL and writes `document_embeddings`. |
-| `services/search/` | Private HTTP service that embeds queries and retrieves similar chunks. |
+| `services/search/` | Private HTTP service that embeds queries, retrieves similar chunks, and generates grounded answers. |
 | `deployments/docker/` | Local Compose stack and API image. |
 | `deployments/k8s/` | Kubernetes resources for the API and workers. |
 
@@ -34,17 +35,18 @@ RAG Orchestrator accepts a PDF synchronously, persists its metadata and processi
 | `parser` | Extracts pages and creates chunking work. | Shares `rag-uploads` with the API |
 | `chunker` | Reads pages from PostgreSQL and persists chunks. | Does not mount `rag-uploads` |
 | `embedder` | Reads chunks from PostgreSQL and persists embeddings. | Does not mount `rag-uploads` |
-| `search` | Embeds queries and ranks tenant embeddings. | Internal only; no host port |
+| `search` | Embeds queries, ranks chunks, and generates answers with the configured LLM. | Internal only; no host port |
 
 ## Processing Flow
 
 ```mermaid
 flowchart TB
-    Client["Client: POST /upload or POST /search"] --> API["Go API"]
+    Client["Client: POST /upload, /search, or /answer"] --> API["Go API"]
     API --> Storage[("Shared uploads volume")]
     API --> DB[("PostgreSQL")]
     API --> Search["Search service"]
     Search --> DB
+    Search --> LLM["Configured LLM<br/>local or external"]
     DB --> Dispatcher["Outbox dispatcher"]
     Dispatcher --> RabbitMQ["RabbitMQ"]
     RabbitMQ --> Parser["Parser worker"]
@@ -66,6 +68,12 @@ The parser reads the uploaded PDF from the shared volume, persists document page
 ## Search Flow
 
 The public `POST /search` handler validates `X-Tenant-ID` and the JSON body, then calls the private Python search service with the tenant, query, and limit. The service embeds the query with the same model and version used for document embeddings, then queries PostgreSQL with cosine distance (`<=>`), a tenant filter, a `completed` document, and a completed `document.embed` task. Results are ordered by distance and limited to the requested top-k. The HNSW index uses `vector_cosine_ops` and makes ranking approximate; a filtered top-k may return fewer rows than the requested limit. The service has no public port and does not mount `rag-uploads` or consume RabbitMQ.
+
+## Answer Flow
+
+The public `POST /answer` handler validates `X-Tenant-ID` and the JSON body, then calls the private Python service. That service reuses the search flow to retrieve up to `min(limit, ANSWER_CONTEXT_CHUNKS)` tenant-scoped chunks. If nothing is retrieved, it returns `{"answer":null,"citations":[]}` without calling a model. Otherwise it numbers the chunks, sends them to the deployment's configured OpenAI-compatible chat-completion provider, and accepts the answer only when every `[n]` reference maps to a supplied chunk. Citations are rebuilt from the retrieved `SearchResult` values, so the model cannot introduce document metadata.
+
+The provider is selected for the whole deployment, either a local OpenAI-compatible server or an external API. There is no per-request or per-tenant provider selection and no automatic fallback. External mode sends the query and retrieved chunks to that provider. The LLM is not part of `/readyz`, so a provider outage does not disable `/search`; `POST /answer` returns `503 service_unavailable` until the provider is available again.
 
 ## State Semantics
 

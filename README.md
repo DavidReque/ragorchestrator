@@ -36,7 +36,7 @@
 
 RAG Orchestrator is a small, event-driven document ingestion service. It accepts PDF uploads, validates and stores them, records processing state in PostgreSQL, and publishes reliable processing events through RabbitMQ.
 
-The system separates responsibilities into a Go API, a PDF parser worker, an independent chunker worker, an embedder worker, and a private Python search service. PostgreSQL outbox events make the upload path resilient to temporary RabbitMQ outages, while task identifiers make worker retries safe.
+The system separates responsibilities into a Go API, a PDF parser worker, an independent chunker worker, an embedder worker, and a private Python search and answer service. PostgreSQL outbox events make the upload path resilient to temporary RabbitMQ outages, while task identifiers make worker retries safe.
 
 ## Key Capabilities
 
@@ -46,6 +46,7 @@ The system separates responsibilities into a Go API, a PDF parser worker, an ind
 - **Independent chunking**: the chunker reads persisted pages from PostgreSQL and writes `document_chunks` without mounting the upload volume.
 - **Local embedding**: the embedder reads chunks from PostgreSQL, generates vectors with a local `sentence-transformers/all-MiniLM-L6-v2` model, and writes `document_embeddings` without mounting the upload volume.
 - **Semantic search**: `POST /search` returns the closest chunks for a tenant using cosine similarity over completed embeddings; the query embedding runs in a private Python service.
+- **Grounded answers**: `POST /answer` retrieves tenant chunks and asks the deployment's configured local or external LLM for an answer with verifiable source citations.
 - **At-least-once delivery**: the outbox dispatcher leases, publishes, retries, and reschedules events with exponential backoff.
 - **Idempotent retries**: duplicate process and chunk events do not create duplicate terminal work.
 - **Local and Kubernetes deployment**: Docker Compose supports local development; Kubernetes manifests deploy the API and workers independently.
@@ -54,11 +55,12 @@ The system separates responsibilities into a Go API, a PDF parser worker, an ind
 
 ```mermaid
 flowchart TB
-    Client["Client<br/>POST /upload<br/>POST /search"] --> API["Go API"]
+    Client["Client<br/>POST /upload<br/>POST /search<br/>POST /answer"] --> API["Go API"]
     API --> Storage[("Shared PDF storage")]
     API --> DB[("PostgreSQL")]
     API --> Search["Search service"]
     Search --> DB
+    Search --> LLM["LLM provider<br/>local or external"]
     DB --> Dispatcher["Outbox dispatcher"]
     Dispatcher --> RabbitMQ["RabbitMQ"]
     RabbitMQ --> Parser["Parser worker"]
@@ -79,6 +81,7 @@ flowchart TB
 5. The chunker reads pages from PostgreSQL, persists chunks, completes the chunk task, creates one `document.embed` task and outbox event in the same transaction, and acknowledges the event.
 6. The embedder reads chunks from PostgreSQL, generates vectors with a local model, persists `document_embeddings`, completes the embed task, and acknowledges the event.
 7. The client calls `POST /search`; the API delegates to the private search service, which embeds the query and ranks the tenant's completed embeddings by cosine similarity.
+8. The client calls `POST /answer`; the API delegates to the same private service, which retrieves tenant chunks and asks the deployment's configured local or external LLM for an answer with source citations.
 
 The upload responds with `201` after the database commit. It does not wait for RabbitMQ, parsing, chunking, or embedding. See [Architecture](docs/architecture.md) for state semantics and failure behavior.
 
@@ -96,6 +99,37 @@ curl -X POST http://localhost:8080/search \
 `results` contains `document_id`, `filename`, `chunk_index`, `content`, and `score` (`1 - cosine distance`). `limit` defaults to `10` and must be between `1` and `50`. Results only include completed embeddings for the requested tenant with the configured model and version. Ranking uses an HNSW cosine index, so it is approximate rather than an exhaustive exact search.
 
 The Python search service is internal: only the Go API exposes `/search`, and the Python service publishes no host port.
+
+### Grounded Answers
+
+Once a document's `document.embed` task is `completed`, ask for a synthesized answer with sources:
+
+```bash
+curl -X POST http://localhost:8080/answer \
+  -H "X-Tenant-ID: $tenant_id" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"what does the manual say about maintenance?","limit":5}'
+```
+
+The response contains an `answer` string with `[n]` citation markers and a `citations` array whose entries include `id`, `document_id`, `filename`, `chunk_index`, `content`, and `score`. `limit` defaults to `5` and must be between `1` and `10`; the deployment can reduce the context further with `ANSWER_CONTEXT_CHUNKS`. If no completed embeddings are retrieved, or the model returns no valid citations, the response is `200` with `{"answer":null,"citations":[]}`.
+
+```json
+{
+  "answer": "Maintenance is described in section 2. [1]",
+  "citations": [
+    {
+      "id": 1,
+      "document_id": "c2c29569-3678-47c6-80dc-b84bc8bdf094",
+      "filename": "manual.pdf",
+      "chunk_index": 2,
+      "content": "Chunk text that supports the answer...",
+      "score": 0.82
+    }
+  ]
+}
+```
+
+Answers remain tenant-scoped, and `/search` is unchanged. Generation uses the provider configured for the whole deployment: an OpenAI-compatible local server or an external API. See [Configuration](docs/configuration.md) for the provider variables and their privacy implications. The Python service still publishes no host port.
 
 ## Get Started
 
@@ -136,7 +170,7 @@ Docker Compose starts these services:
 | `parser` | Extracts PDF pages and creates chunking work. | Internal worker |
 | `chunker` | Persists chunks from PostgreSQL pages. | Internal worker |
 | `embedder` | Generates embeddings from PostgreSQL chunks. | Internal worker |
-| `search` | Embeds queries and retrieves similar chunks from PostgreSQL. | Internal service, no host port |
+| `search` | Embeds queries, ranks chunks, and generates grounded answers. | Internal service, no host port |
 
 Useful commands:
 
@@ -150,9 +184,9 @@ The local Compose credentials are development-only: PostgreSQL and RabbitMQ both
 
 ## Kubernetes Deployment
 
-The Kubernetes deployment runs the API, parser, chunker, embedder, and search service independently. The API and parser share the `rag-uploads` PVC; the chunker and embedder use PostgreSQL and RabbitMQ; search uses PostgreSQL only and has no public ingress.
+The Kubernetes deployment runs the API, parser, chunker, embedder, and search service independently. The API and parser share the `rag-uploads` PVC; the chunker and embedder use PostgreSQL and RabbitMQ; search uses PostgreSQL only and has no public ingress. When answer generation is configured, search also calls a local or external OpenAI-compatible model.
 
-Create `rag-secrets` with `DATABASE_URL` and `RABBITMQ_URL`, validate the manifests, and apply migrations before workloads. Do not print or commit secret values.
+Create `rag-secrets` with `DATABASE_URL` and `RABBITMQ_URL`, validate the manifests, and apply migrations before workloads. If external answer generation is enabled, add an optional `LLM_API_KEY` to the same Secret. Do not print or commit secret values.
 
 The migration ConfigMap is generated from the repository migrations, so the Job uses the same SQL as the Docker Compose migration service.
 
@@ -206,7 +240,7 @@ internal/             Go application packages
 workers/parser/       PDF parser worker and tests
 workers/chunker/      Chunker worker and tests
 workers/embedder/     Embedder worker and tests
-services/search/      Internal semantic search service and tests
+services/search/      Internal search and grounded-answer service and tests
 db/migrations/        Versioned PostgreSQL migrations
 deployments/docker/   Docker Compose stack and images
 deployments/k8s/      Kubernetes manifests

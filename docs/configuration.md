@@ -21,6 +21,7 @@ The API reads configuration from environment variables. Docker Compose supplies 
 | `OUTBOX_LEASE` | `30s` | Duration of an outbox processing lease. |
 | `SEARCH_SERVICE_URL` | `http://search:8090` | Base URL of the internal search service. |
 | `SEARCH_SERVICE_TIMEOUT` | `15s` | Timeout for each internal search call. |
+| `ANSWER_SERVICE_TIMEOUT` | `60s` | Timeout for each internal answer call; must exceed `LLM_TIMEOUT`. |
 
 Durations must use Go duration syntax such as `1s` or `500ms`. Numeric limits and durations must be greater than zero.
 
@@ -49,8 +50,35 @@ The internal Python search service loads the query embedding model before servin
 | `EMBEDDING_DIMENSIONS` | `384` | Required embedding dimension; must match `vector(384)`. |
 | `EMBEDDER_VERSION` | `sentence-transformers-v1` | Embedding version expected in `document_embeddings`. |
 | `SENTENCE_TRANSFORMERS_HOME` | `/opt/model-cache` | Local model cache baked into the image. |
+| `LLM_BACKEND` | empty | `local` or `external`; set it together with the base URL and model to enable answers. |
+| `LLM_BASE_URL` | empty | OpenAI-compatible base URL, for example `http://ollama:11434/v1`. |
+| `LLM_MODEL` | empty | Chat-completion model name. |
+| `LLM_API_KEY` | empty | Optional bearer token; required when `LLM_BACKEND=external`. |
+| `LLM_TIMEOUT` | `50s` | Provider request timeout; accepts seconds with an optional `s` suffix. |
+| `ANSWER_CONTEXT_CHUNKS` | `5` | Deployment cap on retrieved chunks, valid `1..10`. |
 
-The search service does not use RabbitMQ or `rag-uploads`. In Kubernetes, `DATABASE_URL` comes from `rag-secrets`; non-secret settings come from `rag-config`, and the API resolves the service at `http://rag-search:8090`. The service has no public ingress or host port.
+Set `LLM_BACKEND`, `LLM_BASE_URL`, and `LLM_MODEL` together to enable `POST /answer`; leave them empty to keep search only. `LLM_BACKEND=local` calls a local OpenAI-compatible server and does not require a key. `LLM_BACKEND=external` requires `LLM_API_KEY`. The service calls `<LLM_BASE_URL>/chat/completions`, so include any provider path such as `/v1` in the base URL.
+
+The provider is chosen per deployment, not per tenant or request. External mode sends the query and retrieved chunks to that provider; local mode keeps them in the deployment network. There is no silent fallback: if the provider is unavailable, `POST /answer` returns `503 service_unavailable`. Do not commit `LLM_API_KEY`; supply it through the environment or a Kubernetes Secret.
+
+Local example:
+
+```text
+LLM_BACKEND=local
+LLM_BASE_URL=http://ollama:11434/v1
+LLM_MODEL=llama3.1
+```
+
+External example (set `LLM_API_KEY` through the environment or a Secret, never in committed YAML):
+
+```text
+LLM_BACKEND=external
+LLM_BASE_URL=https://api.example.com/v1
+LLM_MODEL=example-chat-model
+LLM_API_KEY=<set-by-operator>
+```
+
+The search service does not use RabbitMQ or `rag-uploads`. In Kubernetes, `DATABASE_URL` and the optional `LLM_API_KEY` come from `rag-secrets`; non-secret settings come from `rag-config`, and the API resolves the service at `http://rag-search:8090`. The service has no public ingress or host port.
 
 ## Local Credentials and Ports
 
