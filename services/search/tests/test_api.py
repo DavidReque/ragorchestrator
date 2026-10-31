@@ -1,9 +1,10 @@
+from dataclasses import replace
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import EmbeddingConfig, Settings
+from app.config import EmbeddingConfig, LLMConfig, Settings
 from app.provider import QueryTooLongError
 from app.repository import SearchResult
 from app.api import create_app
@@ -27,14 +28,23 @@ RESULT = SearchResult(
     content="texto del chunk",
     score=0.82,
 )
+LLM_CONFIG = LLMConfig(
+    backend="local",
+    base_url="http://llm:11434/v1",
+    model="test-model",
+    api_key=None,
+    timeout_seconds=10.0,
+)
+ANSWER_SETTINGS = replace(SETTINGS, llm=LLM_CONFIG)
 DEFAULT_PROVIDER = object()
 
 
 class FakeRepository:
-    def __init__(self, *, active=True, ping_error=None, search_error=None):
+    def __init__(self, *, active=True, ping_error=None, search_error=None, results=(RESULT,)):
         self.active = active
         self.ping_error = ping_error
         self.search_error = search_error
+        self.results = results
         self.search_calls = []
 
     def tenant_is_active(self, tenant_id):
@@ -46,7 +56,7 @@ class FakeRepository:
         )
         if self.search_error is not None:
             raise self.search_error
-        return (RESULT,)
+        return self.results
 
     def ping(self):
         if self.ping_error is not None:
@@ -65,11 +75,29 @@ class FakeProvider:
         return (0.25,) * 384
 
 
-def client_for(repository=None, provider=DEFAULT_PROVIDER):
+class FakeChatProvider:
+    def __init__(self, *, response="respuesta [1]", error=None):
+        self.response = response
+        self.error = error
+        self.system_prompts = []
+        self.user_prompts = []
+
+    def complete(self, system_prompt, user_prompt):
+        self.system_prompts.append(system_prompt)
+        self.user_prompts.append(user_prompt)
+        if self.error is not None:
+            raise self.error
+        return self.response
+
+    def close(self):
+        pass
+
+
+def client_for(repository=None, provider=DEFAULT_PROVIDER, chat_provider=None, settings=SETTINGS):
     repository = repository or FakeRepository()
     if provider is DEFAULT_PROVIDER:
         provider = FakeProvider()
-    return TestClient(create_app(SETTINGS, repository, provider))
+    return TestClient(create_app(settings, repository, provider, chat_provider))
 
 
 def test_search_returns_results_with_expected_fields():
@@ -200,6 +228,170 @@ def test_readyz_requires_model_and_database():
 
 def test_readyz_succeeds_when_model_and_database_are_available():
     response = client_for().get("/readyz")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready"}
+
+
+def answer_body(**overrides):
+    body = {"tenant_id": str(TENANT_ID), "query": "consulta", "limit": 5}
+    body.update(overrides)
+    return body
+
+
+def test_answer_returns_grounded_response_with_citations():
+    response = client_for(
+        chat_provider=FakeChatProvider(response="respuesta [1]"),
+        settings=ANSWER_SETTINGS,
+    ).post("/internal/answer", json=answer_body())
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "answer": "respuesta [1]",
+        "citations": [
+            {
+                "id": 1,
+                "document_id": str(RESULT.document_id),
+                "filename": "manual.pdf",
+                "chunk_index": 2,
+                "content": "texto del chunk",
+                "score": 0.82,
+            }
+        ],
+    }
+
+
+def test_answer_uses_default_limit_of_five():
+    repository = FakeRepository()
+    client_for(
+        repository=repository,
+        chat_provider=FakeChatProvider(),
+        settings=ANSWER_SETTINGS,
+    ).post(
+        "/internal/answer",
+        json={"tenant_id": str(TENANT_ID), "query": "consulta"},
+    )
+
+    assert repository.search_calls[0][2] == 5
+
+
+def test_answer_without_results_returns_no_evidence():
+    response = client_for(
+        repository=FakeRepository(results=()),
+        chat_provider=FakeChatProvider(),
+        settings=ANSWER_SETTINGS,
+    ).post("/internal/answer", json=answer_body())
+
+    assert response.status_code == 200
+    assert response.json() == {"answer": None, "citations": []}
+
+
+def test_answer_without_valid_citation_returns_no_evidence():
+    response = client_for(
+        chat_provider=FakeChatProvider(response="sin cita"),
+        settings=ANSWER_SETTINGS,
+    ).post("/internal/answer", json=answer_body())
+
+    assert response.status_code == 200
+    assert response.json() == {"answer": None, "citations": []}
+
+
+def test_answer_rejects_invalid_bodies():
+    invalid_bodies = (
+        {"tenant_id": str(TENANT_ID), "query": "x", "extra": True},
+        {"tenant_id": str(TENANT_ID), "query": 12},
+        {"tenant_id": str(TENANT_ID), "query": "x", "limit": 0},
+        {"tenant_id": str(TENANT_ID), "query": "x", "limit": 11},
+        {"tenant_id": str(TENANT_ID), "query": "   "},
+        {"tenant_id": "not-a-uuid", "query": "x"},
+    )
+    client = client_for(
+        chat_provider=FakeChatProvider(), settings=ANSWER_SETTINGS
+    )
+
+    for body in invalid_bodies:
+        response = client.post("/internal/answer", json=body)
+        assert response.status_code == 400
+        assert response.json() == {"error": "bad_request"}
+
+
+def test_answer_query_too_long_maps_to_bad_request():
+    response = client_for(
+        provider=FakeProvider(error=QueryTooLongError("too long")),
+        chat_provider=FakeChatProvider(),
+        settings=ANSWER_SETTINGS,
+    ).post("/internal/answer", json=answer_body())
+
+    assert response.status_code == 400
+    assert response.json() == {"error": "bad_request"}
+
+
+def test_answer_inactive_tenant_maps_to_not_found():
+    response = client_for(
+        repository=FakeRepository(active=False),
+        chat_provider=FakeChatProvider(),
+        settings=ANSWER_SETTINGS,
+    ).post("/internal/answer", json=answer_body())
+
+    assert response.status_code == 404
+    assert response.json() == {"error": "tenant_inactive"}
+
+
+@pytest.mark.parametrize(
+    "repository,chat_provider,error_message",
+    [
+        (
+            FakeRepository(search_error=RuntimeError("database secret")),
+            FakeChatProvider(),
+            "database secret",
+        ),
+        (
+            FakeRepository(),
+            FakeChatProvider(error=RuntimeError("llm secret")),
+            "llm secret",
+        ),
+    ],
+)
+def test_answer_dependency_errors_are_hidden(repository, chat_provider, error_message):
+    response = client_for(
+        repository=repository,
+        chat_provider=chat_provider,
+        settings=ANSWER_SETTINGS,
+    ).post("/internal/answer", json=answer_body())
+
+    assert response.status_code == 503
+    assert response.json() == {"error": "service_unavailable"}
+    assert error_message not in response.text
+
+
+def test_answer_without_configured_llm_returns_service_unavailable():
+    response = client_for(settings=SETTINGS).post(
+        "/internal/answer", json=answer_body()
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {"error": "service_unavailable"}
+
+
+def test_search_and_readiness_remain_available_without_configured_llm():
+    client = client_for(settings=SETTINGS)
+
+    search_response = client.post(
+        "/internal/search",
+        json={"tenant_id": str(TENANT_ID), "query": "consulta"},
+    )
+    ready_response = client.get("/readyz")
+
+    assert search_response.status_code == 200
+    assert ready_response.status_code == 200
+    assert ready_response.json() == {"status": "ready"}
+
+
+def test_readyz_succeeds_when_llm_provider_errors():
+    response = client_for(
+        chat_provider=FakeChatProvider(error=RuntimeError("llm down")),
+        settings=ANSWER_SETTINGS,
+    ).get("/readyz")
 
     assert response.status_code == 200
     assert response.json() == {"status": "ready"}

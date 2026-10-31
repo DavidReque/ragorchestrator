@@ -39,6 +39,12 @@ spec:
                 secretKeyRef:
                   name: rag-secrets
                   key: DATABASE_URL
+            - name: LLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: rag-secrets
+                  key: LLM_API_KEY
+                  optional: true
           livenessProbe:
             httpGet:
               path: /healthz

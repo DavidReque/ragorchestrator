@@ -50,7 +50,26 @@ def test_compose_search_receives_model_and_database_configuration():
         "EMBEDDING_DIMENSIONS": "384",
         "EMBEDDER_VERSION": "sentence-transformers-v1",
         "SENTENCE_TRANSFORMERS_HOME": "/opt/model-cache",
+        "LLM_BACKEND": "${LLM_BACKEND:-}",
+        "LLM_BASE_URL": "${LLM_BASE_URL:-}",
+        "LLM_MODEL": "${LLM_MODEL:-}",
+        "LLM_API_KEY": "${LLM_API_KEY:-}",
+        "LLM_TIMEOUT": "50s",
+        "ANSWER_CONTEXT_CHUNKS": "5",
     }
+
+
+def test_compose_search_llm_configuration_is_optional_and_interpolated():
+    search = load_compose()["services"]["search"]
+    environment = search["environment"]
+
+    assert environment["LLM_BACKEND"] == "${LLM_BACKEND:-}"
+    assert environment["LLM_BASE_URL"] == "${LLM_BASE_URL:-}"
+    assert environment["LLM_MODEL"] == "${LLM_MODEL:-}"
+    assert environment["LLM_API_KEY"] == "${LLM_API_KEY:-}"
+    assert environment["LLM_TIMEOUT"] == "50s"
+    assert environment["ANSWER_CONTEXT_CHUNKS"] == "5"
+    assert "sk-" not in str(environment)
 
 
 def test_compose_api_calls_internal_search_and_waits_for_it():
@@ -58,6 +77,7 @@ def test_compose_api_calls_internal_search_and_waits_for_it():
 
     assert api["environment"]["SEARCH_SERVICE_URL"] == "http://search:8090"
     assert api["environment"]["SEARCH_SERVICE_TIMEOUT"] == "15s"
+    assert api["environment"]["ANSWER_SERVICE_TIMEOUT"] == "60s"
     assert api["depends_on"]["search"] == {"condition": "service_healthy"}
 
 
@@ -117,6 +137,35 @@ def test_kubernetes_config_supplies_search_runtime_values():
     assert config["data"]["EMBEDDER_VERSION"] == "sentence-transformers-v1"
 
 
+def test_kubernetes_config_supplies_answer_runtime_values():
+    config = next(
+        document
+        for document in yaml.safe_load_all(
+            (REPOSITORY_ROOT / "deployments/k8s/config.yaml").read_text()
+        )
+        if document["kind"] == "ConfigMap"
+    )
+
+    assert config["data"]["LLM_BACKEND"] == ""
+    assert config["data"]["LLM_BASE_URL"] == ""
+    assert config["data"]["LLM_MODEL"] == ""
+    assert config["data"]["LLM_TIMEOUT"] == "50s"
+    assert config["data"]["ANSWER_CONTEXT_CHUNKS"] == "5"
+    assert config["data"]["ANSWER_SERVICE_TIMEOUT"] == "60s"
+
+
+def test_kubernetes_search_reads_optional_llm_api_key_from_secret():
+    deployment, _ = load_search_manifest()
+    container = deployment["spec"]["template"]["spec"]["containers"][0]
+    env = {item["name"]: item for item in container["env"]}
+
+    assert env["LLM_API_KEY"]["valueFrom"]["secretKeyRef"] == {
+        "name": "rag-secrets",
+        "key": "LLM_API_KEY",
+        "optional": True,
+    }
+
+
 def test_search_image_preloads_the_model_and_runs_unprivileged():
     dockerfile = (REPOSITORY_ROOT / "services/search/Dockerfile").read_text()
 
@@ -160,3 +209,4 @@ def test_search_manifests_do_not_embed_credentials():
     assert "postgresql://" not in manifest_text
     assert "amqp://" not in manifest_text
     assert "rag:rag" not in manifest_text
+    assert "sk-" not in manifest_text

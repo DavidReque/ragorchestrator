@@ -27,6 +27,7 @@ type Config struct {
 	OutboxLease          time.Duration
 	SearchServiceURL     string
 	SearchServiceTimeout time.Duration
+	AnswerServiceTimeout time.Duration
 }
 
 func Load() (Config, error) {
@@ -105,6 +106,11 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	answerServiceTimeout, err := loadPositiveDuration("ANSWER_SERVICE_TIMEOUT", 60*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
 		HTTPAddr:             httpAddr,
 		DatabaseURL:          os.Getenv("DATABASE_URL"),
@@ -123,6 +129,7 @@ func Load() (Config, error) {
 		OutboxLease:          outboxLease,
 		SearchServiceURL:     searchServiceURL,
 		SearchServiceTimeout: searchServiceTimeout,
+		AnswerServiceTimeout: answerServiceTimeout,
 	}, nil
 }
 

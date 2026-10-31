@@ -10,6 +10,12 @@ SETTING_NAMES = (
     "EMBEDDING_DIMENSIONS",
     "EMBEDDER_VERSION",
     "SENTENCE_TRANSFORMERS_HOME",
+    "LLM_BACKEND",
+    "LLM_BASE_URL",
+    "LLM_MODEL",
+    "LLM_API_KEY",
+    "LLM_TIMEOUT",
+    "ANSWER_CONTEXT_CHUNKS",
 )
 
 
@@ -71,3 +77,139 @@ def test_http_addr_must_not_be_blank(monkeypatch, value):
 
     with pytest.raises(ValueError, match="SEARCH_HTTP_ADDR"):
         Settings.from_env()
+
+
+def test_llm_defaults_to_none(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+
+    settings = Settings.from_env()
+
+    assert settings.llm is None
+    assert settings.answer_context_chunks == 5
+
+
+def test_local_llm_works_without_api_key(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("LLM_BACKEND", "local")
+    monkeypatch.setenv("LLM_BASE_URL", "http://localhost:11434/v1")
+    monkeypatch.setenv("LLM_MODEL", "llama3")
+
+    settings = Settings.from_env()
+
+    assert settings.llm is not None
+    assert settings.llm.backend == "local"
+    assert settings.llm.base_url == "http://localhost:11434/v1"
+    assert settings.llm.model == "llama3"
+    assert settings.llm.api_key is None
+    assert settings.llm.timeout_seconds == 50.0
+
+
+def test_external_llm_requires_api_key(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("LLM_BACKEND", "external")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.setenv("LLM_MODEL", "gpt-test")
+
+    with pytest.raises(ValueError, match="LLM_API_KEY"):
+        Settings.from_env()
+
+
+def test_external_llm_accepts_api_key(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("LLM_BACKEND", "external")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.setenv("LLM_MODEL", "gpt-test")
+    monkeypatch.setenv("LLM_API_KEY", "sk-test")
+
+    settings = Settings.from_env()
+
+    assert settings.llm is not None
+    assert settings.llm.backend == "external"
+    assert settings.llm.api_key == "sk-test"
+
+
+@pytest.mark.parametrize(
+    "llm_vars",
+    [
+        {"LLM_BACKEND": "local"},
+        {"LLM_BASE_URL": "http://localhost:11434/v1"},
+        {"LLM_MODEL": "llama3"},
+        {"LLM_API_KEY": "sk-test"},
+        {"LLM_BACKEND": "local", "LLM_BASE_URL": "http://localhost:11434/v1"},
+        {"LLM_BACKEND": "local", "LLM_MODEL": "llama3"},
+        {"LLM_BASE_URL": "http://localhost:11434/v1", "LLM_MODEL": "llama3"},
+    ],
+)
+def test_partial_llm_configuration_is_rejected(monkeypatch, llm_vars):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    for name, value in llm_vars.items():
+        monkeypatch.setenv(name, value)
+
+    with pytest.raises(ValueError):
+        Settings.from_env()
+
+
+def test_invalid_backend_is_rejected(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("LLM_BACKEND", "cloud")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.setenv("LLM_MODEL", "gpt-test")
+
+    with pytest.raises(ValueError, match="LLM_BACKEND"):
+        Settings.from_env()
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["not-a-url", "ftp://example.com", "/relative", "http://user:pass@example.com/v1"],
+)
+def test_invalid_or_credential_bearing_url_is_rejected(monkeypatch, url):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("LLM_BACKEND", "local")
+    monkeypatch.setenv("LLM_BASE_URL", url)
+    monkeypatch.setenv("LLM_MODEL", "llama3")
+
+    with pytest.raises(ValueError, match="LLM_BASE_URL"):
+        Settings.from_env()
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "not-a-number"])
+def test_invalid_llm_timeout_is_rejected(monkeypatch, value):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("LLM_BACKEND", "local")
+    monkeypatch.setenv("LLM_BASE_URL", "http://localhost:11434/v1")
+    monkeypatch.setenv("LLM_MODEL", "llama3")
+    monkeypatch.setenv("LLM_TIMEOUT", value)
+
+    with pytest.raises(ValueError, match="LLM_TIMEOUT"):
+        Settings.from_env()
+
+
+def test_llm_timeout_accepts_positive_and_duration_suffix(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("LLM_BACKEND", "local")
+    monkeypatch.setenv("LLM_BASE_URL", "http://localhost:11434/v1")
+    monkeypatch.setenv("LLM_MODEL", "llama3")
+    monkeypatch.setenv("LLM_TIMEOUT", "30s")
+
+    settings = Settings.from_env()
+
+    assert settings.llm.timeout_seconds == 30.0
+
+
+@pytest.mark.parametrize("value", ["0", "11", "-1", "not-a-number"])
+def test_context_chunks_out_of_range_is_rejected(monkeypatch, value):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("ANSWER_CONTEXT_CHUNKS", value)
+
+    with pytest.raises(ValueError, match="ANSWER_CONTEXT_CHUNKS"):
+        Settings.from_env()
+
+
+def test_context_chunks_accepts_valid_value(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("ANSWER_CONTEXT_CHUNKS", "10")
+
+    settings = Settings.from_env()
+
+    assert settings.answer_context_chunks == 10

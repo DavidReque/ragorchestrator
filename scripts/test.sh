@@ -16,7 +16,7 @@ else
 fi
 
 run_unit() {
-    go test ./cmd/api ./internal/config ./internal/http ./internal/processing ./internal/status ./internal/storage ./internal/upload -count=1
+    go test ./cmd/api ./internal/answer ./internal/config ./internal/http ./internal/processing ./internal/status ./internal/storage ./internal/upload -count=1
     "${PYTHON_CMD[@]}" -m pytest \
         workers/parser/tests/test_event.py \
         workers/parser/tests/test_extractor.py \
@@ -38,7 +38,9 @@ run_unit() {
     "${PYTHON_CMD[@]}" -m pytest \
         services/search/tests/test_config.py \
         services/search/tests/test_provider.py \
+        services/search/tests/test_llm.py \
         services/search/tests/test_service.py \
+        services/search/tests/test_answer.py \
         services/search/tests/test_api.py \
         services/search/tests/test_deployment_config.py -q
 }

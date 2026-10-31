@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"ragorchestrator/internal/answer"
 	"ragorchestrator/internal/config"
 	httpapi "ragorchestrator/internal/http"
 	"ragorchestrator/internal/processing"
@@ -89,12 +90,18 @@ func run() (runErr error) {
 		return fmt.Errorf("create search client: %w", err)
 	}
 
+	answerClient, err := answer.NewClient(cfg.SearchServiceURL, cfg.AnswerServiceTimeout)
+	if err != nil {
+		return fmt.Errorf("create answer client: %w", err)
+	}
+
 	fileStorage := storage.NewLocalStorage(cfg.UploadDir)
 	service := upload.NewService(repo, fileStorage)
 	uploadHandler := upload.NewHandler(service)
 	searchHandler := search.NewHandler(searchClient)
+	answerHandler := answer.NewHandler(answerClient)
 	statusHandler := status.NewHandler(repo, publisher, searchClient)
-	handler := httpapi.NewRouter(uploadHandler, searchHandler, statusHandler)
+	handler := httpapi.NewRouter(uploadHandler, searchHandler, answerHandler, statusHandler)
 
 	dispatcher, err := processing.NewDispatcher(repo, publisher, processing.Config{
 		PollInterval: cfg.OutboxPollInterval,

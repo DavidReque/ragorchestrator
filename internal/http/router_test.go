@@ -9,7 +9,7 @@ import (
 )
 
 func TestNewRouterDelegatesFeatureRoutes(t *testing.T) {
-	var uploadCalls, searchCalls, statusCalls int
+	var uploadCalls, searchCalls, answerCalls, statusCalls int
 	upload := stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 		uploadCalls++
 		w.WriteHeader(stdhttp.StatusCreated)
@@ -18,11 +18,15 @@ func TestNewRouterDelegatesFeatureRoutes(t *testing.T) {
 		searchCalls++
 		w.WriteHeader(stdhttp.StatusOK)
 	})
+	answer := stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		answerCalls++
+		w.WriteHeader(stdhttp.StatusOK)
+	})
 	status := stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 		statusCalls++
 		w.WriteHeader(stdhttp.StatusOK)
 	})
-	router := NewRouter(upload, search, status)
+	router := NewRouter(upload, search, answer, status)
 
 	tests := []struct {
 		name       string
@@ -32,6 +36,7 @@ func TestNewRouterDelegatesFeatureRoutes(t *testing.T) {
 	}{
 		{name: "upload", method: stdhttp.MethodPost, path: "/upload", wantStatus: stdhttp.StatusCreated},
 		{name: "search", method: stdhttp.MethodPost, path: "/search", wantStatus: stdhttp.StatusOK},
+		{name: "answer", method: stdhttp.MethodPost, path: "/answer", wantStatus: stdhttp.StatusOK},
 		{name: "health", method: stdhttp.MethodGet, path: "/healthz", wantStatus: stdhttp.StatusOK},
 		{name: "readiness", method: stdhttp.MethodGet, path: "/readyz", wantStatus: stdhttp.StatusOK},
 	}
@@ -47,12 +52,13 @@ func TestNewRouterDelegatesFeatureRoutes(t *testing.T) {
 	}
 	require.Equal(t, 1, uploadCalls)
 	require.Equal(t, 1, searchCalls)
+	require.Equal(t, 1, answerCalls)
 	require.Equal(t, 2, statusCalls)
 }
 
 func TestNewRouterReturnsNotFoundForUnknownRoute(t *testing.T) {
 	handler := stdhttp.HandlerFunc(func(stdhttp.ResponseWriter, *stdhttp.Request) {})
-	router := NewRouter(handler, handler, handler)
+	router := NewRouter(handler, handler, handler, handler)
 	request := httptest.NewRequest(stdhttp.MethodGet, "/unknown", nil)
 	response := httptest.NewRecorder()
 

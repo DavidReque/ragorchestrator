@@ -1,0 +1,151 @@
+package answer
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+)
+
+func TestNewClientRejectsInvalidURLAndTimeout(t *testing.T) {
+	for _, value := range []string{"", "not-a-url", "ftp://answer:8090", "/relative"} {
+		t.Run(value, func(t *testing.T) {
+			_, err := NewClient(value, time.Second)
+			require.Error(t, err)
+		})
+	}
+
+	_, err := NewClient("http://answer:8090", 0)
+	require.Error(t, err)
+}
+
+func TestClientAnswerSendsTenantQueryAndLimit(t *testing.T) {
+	tenantID := uuid.New()
+	documentID := uuid.New()
+	var gotMethod, gotPath string
+	var gotBody answerRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&gotBody))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answer":"respuesta [1]","citations":[{"id":1,"document_id":"` + documentID.String() + `","filename":"manual.pdf","chunk_index":2,"content":"texto","score":0.82}]}`))
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, time.Second)
+	require.NoError(t, err)
+
+	response, err := client.Answer(context.Background(), tenantID, "consulta", 5)
+
+	require.NoError(t, err)
+	require.Equal(t, http.MethodPost, gotMethod)
+	require.Equal(t, "/internal/answer", gotPath)
+	require.Equal(t, answerRequest{TenantID: tenantID, Query: "consulta", Limit: 5}, gotBody)
+	require.NotNil(t, response.Answer)
+	require.Equal(t, "respuesta [1]", *response.Answer)
+	require.Equal(t, []Citation{{
+		ID:         1,
+		DocumentID: documentID,
+		Filename:   "manual.pdf",
+		ChunkIndex: 2,
+		Content:    "texto",
+		Score:      0.82,
+	}}, response.Citations)
+}
+
+func TestClientAnswerMapsUpstreamErrors(t *testing.T) {
+	tests := []struct {
+		name       string
+		statusCode int
+		wantErr    error
+	}{
+		{name: "invalid query", statusCode: http.StatusBadRequest, wantErr: ErrInvalidQuery},
+		{name: "inactive tenant", statusCode: http.StatusNotFound, wantErr: ErrInactiveTenant},
+		{name: "internal error", statusCode: http.StatusInternalServerError, wantErr: ErrUnavailable},
+		{name: "unavailable", statusCode: http.StatusServiceUnavailable, wantErr: ErrUnavailable},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(test.statusCode)
+			}))
+			defer server.Close()
+			client, err := NewClient(server.URL, time.Second)
+			require.NoError(t, err)
+
+			_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5)
+
+			require.ErrorIs(t, err, test.wantErr)
+		})
+	}
+}
+
+func TestClientAnswerRejectsMalformedResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"answer":`))
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, time.Second)
+	require.NoError(t, err)
+
+	_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5)
+
+	require.ErrorIs(t, err, ErrUnavailable)
+}
+
+func TestClientAnswerRejectsOversizedResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answer":"` + strings.Repeat("a", 2<<20) + `","citations":[]}`))
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, time.Second)
+	require.NoError(t, err)
+
+	_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5)
+
+	require.ErrorIs(t, err, ErrUnavailable)
+}
+
+func TestClientAnswerReportsNetworkFailureAndTimeout(t *testing.T) {
+	offline := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	offlineURL := offline.URL
+	offline.Close()
+	client, err := NewClient(offlineURL, time.Second)
+	require.NoError(t, err)
+	_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5)
+	require.ErrorIs(t, err, ErrUnavailable)
+
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slow.Close()
+	client, err = NewClient(slow.URL, 10*time.Millisecond)
+	require.NoError(t, err)
+	_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5)
+	require.ErrorIs(t, err, ErrUnavailable)
+}
+
+func TestClientAnswerNormalizesNullCitations(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"answer":null,"citations":null}`))
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, time.Second)
+	require.NoError(t, err)
+
+	response, err := client.Answer(context.Background(), uuid.New(), "consulta", 5)
+
+	require.NoError(t, err)
+	require.Nil(t, response.Answer)
+	require.NotNil(t, response.Citations)
+	require.Empty(t, response.Citations)
+}

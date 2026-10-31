@@ -70,6 +70,7 @@ services:
       RABBITMQ_EMBED_ROUTING_KEY: document.embed
       SEARCH_SERVICE_URL: http://search:8090
       SEARCH_SERVICE_TIMEOUT: 15s
+      ANSWER_SERVICE_TIMEOUT: 60s
       UPLOAD_DIR: /var/lib/rag/uploads
       MAX_UPLOAD_BYTES: "26214400"
       OUTBOX_POLL_INTERVAL: 1s
@@ -178,6 +179,12 @@ services:
       EMBEDDING_DIMENSIONS: "384"
       EMBEDDER_VERSION: sentence-transformers-v1
       SENTENCE_TRANSFORMERS_HOME: /opt/model-cache
+      LLM_BACKEND: "${LLM_BACKEND:-}"
+      LLM_BASE_URL: "${LLM_BASE_URL:-}"
+      LLM_MODEL: "${LLM_MODEL:-}"
+      LLM_API_KEY: "${LLM_API_KEY:-}"
+      LLM_TIMEOUT: 50s
+      ANSWER_CONTEXT_CHUNKS: "5"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8090/readyz')"]
       interval: 10s

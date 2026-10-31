@@ -21,6 +21,7 @@ var environmentVariables = []string{
 	"RABBITMQ_EMBED_ROUTING_KEY",
 	"SEARCH_SERVICE_URL",
 	"SEARCH_SERVICE_TIMEOUT",
+	"ANSWER_SERVICE_TIMEOUT",
 	"UPLOAD_DIR",
 	"MAX_UPLOAD_BYTES",
 	"OUTBOX_POLL_INTERVAL",
@@ -63,6 +64,7 @@ func TestLoadUsesDefaults(t *testing.T) {
 	require.Equal(t, "document.embed", cfg.RabbitMQEmbedKey)
 	require.Equal(t, "http://search:8090", cfg.SearchServiceURL)
 	require.Equal(t, 15*time.Second, cfg.SearchServiceTimeout)
+	require.Equal(t, 60*time.Second, cfg.AnswerServiceTimeout)
 	require.Equal(t, time.Second, cfg.OutboxPollInterval)
 	require.Equal(t, 10, cfg.OutboxBatchSize)
 	require.Equal(t, 30*time.Second, cfg.OutboxLease)
@@ -153,6 +155,19 @@ func TestLoadRejectsInvalidSearchServiceTimeout(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsInvalidAnswerServiceTimeout(t *testing.T) {
+	for _, value := range []string{"not-a-duration", "0", "-1s"} {
+		t.Run(value, func(t *testing.T) {
+			clearConfigEnvironment(t)
+			t.Setenv("ANSWER_SERVICE_TIMEOUT", value)
+
+			_, err := Load()
+			require.Error(t, err)
+			require.ErrorContains(t, err, "ANSWER_SERVICE_TIMEOUT")
+		})
+	}
+}
+
 func TestLoadUsesOverridesOutboxSettings(t *testing.T) {
 	clearConfigEnvironment(t)
 	t.Setenv("OUTBOX_POLL_INTERVAL", "250ms")
@@ -179,6 +194,7 @@ func TestLoadUsesEnvironmentOverrides(t *testing.T) {
 		"RABBITMQ_EMBED_ROUTING_KEY": "document.embed.test",
 		"SEARCH_SERVICE_URL":         "http://search:9000",
 		"SEARCH_SERVICE_TIMEOUT":     "3s",
+		"ANSWER_SERVICE_TIMEOUT":     "20s",
 		"UPLOAD_DIR":                 "/tmp/uploads",
 		"MAX_UPLOAD_BYTES":           "1024",
 		"OUTBOX_POLL_INTERVAL":       "250ms",
@@ -203,6 +219,7 @@ func TestLoadUsesEnvironmentOverrides(t *testing.T) {
 		RabbitMQEmbedKey:     "document.embed.test",
 		SearchServiceURL:     "http://search:9000",
 		SearchServiceTimeout: 3 * time.Second,
+		AnswerServiceTimeout: 20 * time.Second,
 		UploadDir:            "/tmp/uploads",
 		MaxUploadBytes:       1024,
 		OutboxPollInterval:   250 * time.Millisecond,
