@@ -16,7 +16,7 @@ else
 fi
 
 run_unit() {
-    go test ./cmd/api ./internal/answer ./internal/config ./internal/http ./internal/processing ./internal/status ./internal/storage ./internal/upload -count=1
+    go test ./cmd/api ./internal/admin ./internal/answer ./internal/auth ./internal/config ./internal/http ./internal/processing ./internal/search ./internal/status ./internal/storage ./internal/upload -count=1
     "${PYTHON_CMD[@]}" -m pytest \
         workers/parser/tests/test_event.py \
         workers/parser/tests/test_extractor.py \

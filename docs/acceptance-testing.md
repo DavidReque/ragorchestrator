@@ -21,11 +21,19 @@ The Compose environment is not inherited by host commands.
    curl http://localhost:8080/healthz
    ```
 
-2. Insert the local tenant and capture its ID:
+2. Create the local tenant and issue an API key using the configured `ADMIN_API_KEY` (`dev-admin-key` by default in Compose):
 
    ```text
-   docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "INSERT INTO tenants (name, slug) VALUES ('Local tenant', 'local') ON CONFLICT (slug) DO NOTHING;"
-   tenant_id=$(docker compose -f deployments/docker/docker-compose.yml exec -T postgres psql -U rag -d rag -Atc "SELECT id FROM tenants WHERE slug = 'local';")
+   tenant_json=$(curl -s -X POST http://localhost:8080/admin/tenants \
+     -H "Authorization: Bearer dev-admin-key" \
+     -H "Content-Type: application/json" \
+     -d '{"name":"Local tenant","slug":"local"}')
+   tenant_id=$(echo "$tenant_json" | python -c "import sys, json; print(json.load(sys.stdin)['id'])")
+   key_json=$(curl -s -X POST "http://localhost:8080/admin/tenants/$tenant_id/keys" \
+     -H "Authorization: Bearer dev-admin-key" \
+     -H "Content-Type: application/json" \
+     -d '{"name":"acceptance"}')
+   tenant_api_key=$(echo "$key_json" | python -c "import sys, json; print(json.load(sys.stdin)['api_key'])")
    ```
 
 3. Stop the chunker before uploading so parser completion can be observed:
@@ -37,7 +45,7 @@ The Compose environment is not inherited by host commands.
 4. Upload the PDF:
 
    ```text
-   curl -i -X POST http://localhost:8080/upload -H "X-Tenant-ID: $tenant_id" -F "file=@sample.pdf;type=application/pdf"
+   curl -i -X POST http://localhost:8080/upload -H "Authorization: Bearer $tenant_api_key" -F "file=@sample.pdf;type=application/pdf"
    ```
 
    The response must be `201` with document and process-task IDs and an initial `queued` status.
@@ -94,7 +102,7 @@ The Compose environment is not inherited by host commands.
 
    ```text
    curl -i -X POST http://localhost:8080/search \
-     -H "X-Tenant-ID: $tenant_id" \
+     -H "Authorization: Bearer $tenant_api_key" \
      -H "Content-Type: application/json" \
      -d '{"query":"frase conocida del PDF","limit":5}'
    ```
@@ -107,14 +115,26 @@ The Compose environment is not inherited by host commands.
 
    ```text
    curl -i -X POST http://localhost:8080/answer \
-     -H "X-Tenant-ID: $tenant_id" \
+     -H "Authorization: Bearer $tenant_api_key" \
      -H "Content-Type: application/json" \
      -d '{"query":"frase conocida del PDF","limit":5}'
    ```
 
    Expected: `200` with a non-null `answer` containing `[n]` markers and a `citations` array whose `id`, `document_id`, `filename`, `chunk_index`, and `content` match chunks of this tenant. `limit` defaults to `5`; values outside `1..10` return `400`. If no provider is configured, expect `503` with `{"error":"service_unavailable"}`; if the tenant has no completed embeddings, expect `200` with `{"answer":null,"citations":[]}`. Configure a compatible endpoint through the variables in [Configuration](configuration.md) before expecting a generated answer, and never commit a real key.
 
-10. Inspect logs and run the post-completion idempotency smoke check:
+10. (Optional) Verify key revocation: capture the key ID from the key creation response and revoke it; subsequent `/upload`, `/search`, or `/answer` calls must return `401 {"error":"unauthorized"}`:
+
+   ```text
+   key_id=$(echo "$key_json" | python -c "import sys, json; print(json.load(sys.stdin)['id'])")
+   curl -i -X DELETE "http://localhost:8080/admin/tenants/$tenant_id/keys/$key_id" \
+     -H "Authorization: Bearer dev-admin-key"
+   curl -i -X POST http://localhost:8080/search \
+     -H "Authorization: Bearer $tenant_api_key" \
+     -H "Content-Type: application/json" \
+     -d '{"query":"frase conocida del PDF","limit":5}'
+   ```
+
+11. Inspect logs and run the post-completion idempotency smoke check:
 
    ```text
    docker compose -f deployments/docker/docker-compose.yml logs api parser chunker embedder search
@@ -126,7 +146,7 @@ The Compose environment is not inherited by host commands.
 
    The terminal chunk task, chunk rows, embed task, and embedding rows must remain unchanged after restart.
 
-11. Run the tests:
+12. Run the tests:
 
    ```text
    go test ./...
@@ -142,19 +162,29 @@ Use the same flow with these PowerShell-specific commands:
 
 ```powershell
 make acceptance-up
-$tenantInsert = "INSERT INTO tenants (name, slug) VALUES ('Local tenant', 'local') ON CONFLICT (slug) DO NOTHING;"
-docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c $tenantInsert
-$tenantId = (docker compose -f deployments/docker/docker-compose.yml exec -T postgres psql -U rag -d rag -Atc "SELECT id FROM tenants WHERE slug = 'local';").Trim()
+$adminKey = "dev-admin-key"
+$tenantJson = (curl.exe -s -X POST http://localhost:8080/admin/tenants `
+  -H "Authorization: Bearer $adminKey" `
+  -H "Content-Type: application/json" `
+  -d '{"name":"Local tenant","slug":"local"}' | ConvertFrom-Json)
+$tenantId = $tenantJson.id
+$keyJson = (curl.exe -s -X POST "http://localhost:8080/admin/tenants/$tenantId/keys" `
+  -H "Authorization: Bearer $adminKey" `
+  -H "Content-Type: application/json" `
+  -d '{"name":"acceptance"}' | ConvertFrom-Json)
+$tenantApiKey = $keyJson.api_key
 docker compose -f deployments/docker/docker-compose.yml stop chunker
-curl.exe -i -X POST http://localhost:8080/upload -H "X-Tenant-ID: $tenantId" -F "file=@sample.pdf;type=application/pdf"
+curl.exe -i -X POST http://localhost:8080/upload -H "Authorization: Bearer $tenantApiKey" -F "file=@sample.pdf;type=application/pdf"
 docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT id, task_type, status FROM tasks WHERE document_id = (SELECT id FROM documents ORDER BY created_at DESC LIMIT 1) ORDER BY created_at;"
 docker compose -f deployments/docker/docker-compose.yml start chunker
 docker compose -f deployments/docker/docker-compose.yml logs api parser chunker embedder search
 docker compose -f deployments/docker/docker-compose.yml restart embedder
 $searchBody = '{"query":"known phrase from the PDF","limit":5}'
-curl.exe -i -X POST http://localhost:8080/search -H "X-Tenant-ID: $tenantId" -H "Content-Type: application/json" -d $searchBody
+curl.exe -i -X POST http://localhost:8080/search -H "Authorization: Bearer $tenantApiKey" -H "Content-Type: application/json" -d $searchBody
 $answerBody = '{"query":"known phrase from the PDF","limit":5}'
-curl.exe -i -X POST http://localhost:8080/answer -H "X-Tenant-ID: $tenantId" -H "Content-Type: application/json" -d $answerBody
+curl.exe -i -X POST http://localhost:8080/answer -H "Authorization: Bearer $tenantApiKey" -H "Content-Type: application/json" -d $answerBody
+# Optional: revoke the key and verify 401
+# curl.exe -i -X DELETE "http://localhost:8080/admin/tenants/$tenantId/keys/$($keyJson.id)" -H "Authorization: Bearer $adminKey"
 go test ./...
 python -m pytest workers/parser/tests -q
 python -m pytest workers/chunker/tests -q

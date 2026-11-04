@@ -8,6 +8,8 @@ RAG Orchestrator accepts a PDF synchronously, persists its metadata and processi
 | --- | --- |
 | `cmd/api/` | Loads configuration, wires dependencies, starts the HTTP server, and handles shutdown. |
 | `internal/config/` | Environment configuration, defaults, and validation. |
+| `internal/auth/` | Tenant API key validation and authentication middleware. |
+| `internal/admin/` | Operator-protected tenant and API key management endpoints. |
 | `internal/upload/` | Upload validation, persistence orchestration, and `POST /upload`. |
 | `internal/status/` | Liveness and readiness endpoints. |
 | `internal/search/` | Public `POST /search` handler, internal search client, and readiness probe. |
@@ -31,7 +33,7 @@ RAG Orchestrator accepts a PDF synchronously, persists its metadata and processi
 | `postgres` | Stores tenants, documents, pages, tasks, chunks, and outbox events. | Port `5432` |
 | `rabbitmq` | Carries document-processing events. | AMQP `5672`; management UI `15672` |
 | `migrate` | Applies migrations before application services start. | Uses local PostgreSQL |
-| `api` | Exposes upload and health endpoints and runs the outbox dispatcher. | HTTP `8080` |
+| `api` | Exposes upload, search, answer and admin endpoints and runs the outbox dispatcher. | HTTP `8080` |
 | `parser` | Extracts pages and creates chunking work. | Shares `rag-uploads` with the API |
 | `chunker` | Reads pages from PostgreSQL and persists chunks. | Does not mount `rag-uploads` |
 | `embedder` | Reads chunks from PostgreSQL and persists embeddings. | Does not mount `rag-uploads` |
@@ -60,6 +62,14 @@ flowchart TB
 ```
 
 The upload responds with `201` only after one PostgreSQL transaction has stored the document, process task, and `document.process` outbox row. RabbitMQ is not contacted during the upload.
+
+## Authentication Flow
+
+All public endpoints (`POST /upload`, `POST /search`, `POST /answer`) require a tenant API key in the `Authorization: Bearer <api_key>` header. The key is resolved against the `tenant_api_keys` table using the `SHA-256` hash of the provided token; the stored row is joined with `tenants` to verify that the tenant is active. If the client also sends `X-Tenant-ID`, it must match the tenant ID associated with the authenticated key.
+
+Tenant and key management happens through `/admin/*`, which is protected by a single deployment-wide `ADMIN_API_KEY` compared in constant time. When `ADMIN_API_KEY` is not configured, `/admin/*` returns `503 service_unavailable`; invalid or missing bearer tokens return `401 unauthorized`.
+
+The service does not store API keys in plain text. PostgreSQL holds only a short `key_prefix` (for identification) and the `key_hash`. The plaintext key is returned once, in the `201` response of `POST /admin/tenants/{tenant_id}/keys`.
 
 The dispatcher leases pending outbox rows, publishes them with publisher confirms, and marks them `published` only after confirmation. Failed publishes return to `pending` with exponential backoff. Delivery is at least once, so workers must handle duplicate events idempotently.
 

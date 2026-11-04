@@ -11,12 +11,22 @@ The manifests deploy the API, parser, and chunker independently. The API and par
 
 ## Create Secrets
 
-Create `rag-secrets` with exactly these keys. Use shell variables and do not print or commit their values:
+Create `rag-secrets` with these keys. Use shell variables and do not print or commit their values:
 
 ```text
 kubectl create secret generic rag-secrets \
   --from-literal=DATABASE_URL="$DATABASE_URL" \
   --from-literal=RABBITMQ_URL="$RABBITMQ_URL"
+```
+
+If you want to use `/admin/*` endpoints inside the cluster, add `ADMIN_API_KEY` to the same Secret:
+
+```text
+kubectl create secret generic rag-secrets \
+  --from-literal=DATABASE_URL="$DATABASE_URL" \
+  --from-literal=RABBITMQ_URL="$RABBITMQ_URL" \
+  --from-literal=ADMIN_API_KEY="$ADMIN_API_KEY" \
+  --dry-run=client -o yaml | kubectl apply -f -
 ```
 
 ## Validate Manifests

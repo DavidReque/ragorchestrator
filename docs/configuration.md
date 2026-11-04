@@ -22,8 +22,15 @@ The API reads configuration from environment variables. Docker Compose supplies 
 | `SEARCH_SERVICE_URL` | `http://search:8090` | Base URL of the internal search service. |
 | `SEARCH_SERVICE_TIMEOUT` | `15s` | Timeout for each internal search call. |
 | `ANSWER_SERVICE_TIMEOUT` | `60s` | Timeout for each internal answer call; must exceed `LLM_TIMEOUT`. |
+| `ADMIN_API_KEY` | empty | Bearer token for `/admin/*` endpoints. Required to create tenants and issue API keys. |
 
 Durations must use Go duration syntax such as `1s` or `500ms`. Numeric limits and durations must be greater than zero.
+
+### Authentication and tenant API keys
+
+All public API calls (`/upload`, `/search`, `/answer`) require `Authorization: Bearer <tenant_api_key>`. The API key is generated once via `POST /admin/tenants/{tenant_id}/keys` and is stored only as its `SHA-256` hash in PostgreSQL. The `X-Tenant-ID` header is optional and, when present, must match the tenant ID associated with the bearer key.
+
+The operator creates tenants and keys through `/admin/*`, which requires `Authorization: Bearer <ADMIN_API_KEY>`. The local Compose stack sets `ADMIN_API_KEY` to a development-only value (`dev-admin-key`); production deployments must set it through an environment variable or Kubernetes Secret.
 
 ## Worker Variables
 
@@ -78,7 +85,7 @@ LLM_MODEL=example-chat-model
 LLM_API_KEY=<set-by-operator>
 ```
 
-The search service does not use RabbitMQ or `rag-uploads`. In Kubernetes, `DATABASE_URL` and the optional `LLM_API_KEY` come from `rag-secrets`; non-secret settings come from `rag-config`, and the API resolves the service at `http://rag-search:8090`. The service has no public ingress or host port.
+The search service does not use RabbitMQ or `rag-uploads`. In Kubernetes, `DATABASE_URL`, the optional `LLM_API_KEY`, and the optional `ADMIN_API_KEY` come from `rag-secrets`; non-secret settings come from `rag-config`, and the API resolves the service at `http://rag-search:8090`. The service has no public ingress or host port.
 
 ## Local Credentials and Ports
 

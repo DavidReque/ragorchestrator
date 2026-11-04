@@ -23,6 +23,15 @@ def load_search_manifest() -> tuple[dict, dict]:
     return deployment, service
 
 
+def load_api_manifest() -> dict:
+    documents = list(
+        yaml.safe_load_all(
+            (REPOSITORY_ROOT / "deployments/k8s/api-deployment.yaml").read_text()
+        )
+    )
+    return next(document for document in documents if document["kind"] == "Deployment")
+
+
 def test_compose_search_is_internal_and_depends_on_postgres_and_migrations():
     search = load_compose()["services"]["search"]
 
@@ -78,6 +87,7 @@ def test_compose_api_calls_internal_search_and_waits_for_it():
     assert api["environment"]["SEARCH_SERVICE_URL"] == "http://search:8090"
     assert api["environment"]["SEARCH_SERVICE_TIMEOUT"] == "15s"
     assert api["environment"]["ANSWER_SERVICE_TIMEOUT"] == "60s"
+    assert api["environment"]["ADMIN_API_KEY"] == "${ADMIN_API_KEY:-dev-admin-key}"
     assert api["depends_on"]["search"] == {"condition": "service_healthy"}
 
 
@@ -154,6 +164,29 @@ def test_kubernetes_config_supplies_answer_runtime_values():
     assert config["data"]["ANSWER_SERVICE_TIMEOUT"] == "60s"
 
 
+def test_kubernetes_api_reads_optional_admin_api_key_from_secret():
+    deployment = load_api_manifest()
+    container = deployment["spec"]["template"]["spec"]["containers"][0]
+    env = {item["name"]: item for item in container["env"]}
+
+    assert env["ADMIN_API_KEY"]["valueFrom"]["secretKeyRef"] == {
+        "name": "rag-secrets",
+        "key": "ADMIN_API_KEY",
+        "optional": True,
+    }
+
+
+def test_kubernetes_config_does_not_contain_admin_api_key():
+    config = next(
+        document
+        for document in yaml.safe_load_all(
+            (REPOSITORY_ROOT / "deployments/k8s/config.yaml").read_text()
+        )
+        if document["kind"] == "ConfigMap"
+    )
+    assert "ADMIN_API_KEY" not in config["data"]
+
+
 def test_kubernetes_search_reads_optional_llm_api_key_from_secret():
     deployment, _ = load_search_manifest()
     container = deployment["spec"]["template"]["spec"]["containers"][0]
@@ -198,6 +231,12 @@ def test_build_and_test_scripts_include_the_search_service():
         "services/search/tests/test_migration.py",
     ):
         assert path in test_script
+
+
+def test_test_script_includes_auth_and_admin_packages():
+    test_script = (REPOSITORY_ROOT / "scripts/test.sh").read_text()
+    assert "./internal/auth" in test_script
+    assert "./internal/admin" in test_script
 
 
 def test_search_manifests_do_not_embed_credentials():

@@ -74,16 +74,34 @@ flowchart TB
 
 ### Processing Flow
 
-1. The client uploads a PDF with `X-Tenant-ID` to `POST /upload`.
+1. The operator creates a tenant and API key through `POST /admin/tenants` and `POST /admin/tenants/{tenant_id}/keys` using the configured `ADMIN_API_KEY`. The client then uploads a PDF with `Authorization: Bearer <tenant_api_key>` to `POST /upload`.
 2. The API validates the tenant and PDF, stores the file, and commits the document, process task, and `document.process` outbox row.
 3. The dispatcher publishes the event to RabbitMQ after leasing it from PostgreSQL.
 4. The parser extracts pages, persists them, completes the process task, and creates one `document.chunk` task and outbox event in the same transaction.
 5. The chunker reads pages from PostgreSQL, persists chunks, completes the chunk task, creates one `document.embed` task and outbox event in the same transaction, and acknowledges the event.
 6. The embedder reads chunks from PostgreSQL, generates vectors with a local model, persists `document_embeddings`, completes the embed task, and acknowledges the event.
-7. The client calls `POST /search`; the API delegates to the private search service, which embeds the query and ranks the tenant's completed embeddings by cosine similarity.
-8. The client calls `POST /answer`; the API delegates to the same private service, which retrieves tenant chunks and asks the deployment's configured local or external LLM for an answer with source citations.
+7. The client calls `POST /search` with `Authorization: Bearer <tenant_api_key>`; the API delegates to the private search service, which embeds the query and ranks the tenant's completed embeddings by cosine similarity.
+8. The client calls `POST /answer` with `Authorization: Bearer <tenant_api_key>`; the API delegates to the same private service, which retrieves tenant chunks and asks the deployment's configured local or external LLM for an answer with source citations.
 
 The upload responds with `201` after the database commit. It does not wait for RabbitMQ, parsing, chunking, or embedding. See [Architecture](docs/architecture.md) for state semantics and failure behavior.
+
+### Tenant Provisioning and Authentication
+
+The API uses per-tenant API keys. The operator creates a tenant and issues a key using the configured `ADMIN_API_KEY`:
+
+```bash
+curl -X POST http://localhost:8080/admin/tenants \
+  -H "Authorization: Bearer $ADMIN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Acme Corp","slug":"acme"}'
+
+curl -X POST http://localhost:8080/admin/tenants/$tenant_id/keys \
+  -H "Authorization: Bearer $ADMIN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"default"}'
+```
+
+All public endpoints (`/upload`, `/search`, `/answer`) require `Authorization: Bearer <tenant_api_key>`. The optional `X-Tenant-ID` header must match the tenant associated with the bearer key if it is provided.
 
 ### Semantic Search
 
@@ -91,7 +109,7 @@ Once a document's `document.embed` task is `completed`, query its chunks through
 
 ```bash
 curl -X POST http://localhost:8080/search \
-  -H "X-Tenant-ID: $tenant_id" \
+  -H "Authorization: Bearer $tenant_api_key" \
   -H "Content-Type: application/json" \
   -d '{"query":"how is the document processed?","limit":5}'
 ```
@@ -106,7 +124,7 @@ Once a document's `document.embed` task is `completed`, ask for a synthesized an
 
 ```bash
 curl -X POST http://localhost:8080/answer \
-  -H "X-Tenant-ID: $tenant_id" \
+  -H "Authorization: Bearer $tenant_api_key" \
   -H "Content-Type: application/json" \
   -d '{"query":"what does the manual say about maintenance?","limit":5}'
 ```

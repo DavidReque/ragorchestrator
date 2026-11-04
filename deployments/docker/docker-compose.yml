@@ -71,6 +71,7 @@ services:
       SEARCH_SERVICE_URL: http://search:8090
       SEARCH_SERVICE_TIMEOUT: 15s
       ANSWER_SERVICE_TIMEOUT: 60s
+      ADMIN_API_KEY: "${ADMIN_API_KEY:-dev-admin-key}"
       UPLOAD_DIR: /var/lib/rag/uploads
       MAX_UPLOAD_BYTES: "26214400"
       OUTBOX_POLL_INTERVAL: 1s
