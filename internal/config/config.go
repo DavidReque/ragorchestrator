@@ -28,6 +28,7 @@ type Config struct {
 	SearchServiceURL     string
 	SearchServiceTimeout time.Duration
 	AnswerServiceTimeout time.Duration
+	AdminAPIKey          string
 }
 
 func Load() (Config, error) {
@@ -130,6 +131,7 @@ func Load() (Config, error) {
 		SearchServiceURL:     searchServiceURL,
 		SearchServiceTimeout: searchServiceTimeout,
 		AnswerServiceTimeout: answerServiceTimeout,
+		AdminAPIKey:          strings.TrimSpace(os.Getenv("ADMIN_API_KEY")),
 	}, nil
 }
 

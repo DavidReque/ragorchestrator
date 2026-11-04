@@ -11,6 +11,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+
+	"ragorchestrator/internal/auth"
 )
 
 type fakeAnswerer struct {
@@ -32,11 +34,11 @@ func (f *fakeAnswerer) Answer(_ context.Context, tenantID uuid.UUID, query strin
 
 var testTenantID = uuid.MustParse("11111111-1111-1111-1111-111111111111")
 
-func newAnswerRequest(tenant, body string) *http.Request {
+func newAnswerRequest(tenantID uuid.UUID, body string) *http.Request {
 	request := httptest.NewRequest(http.MethodPost, "/answer", strings.NewReader(body))
 	request.Header.Set("Content-Type", "application/json")
-	if tenant != "" {
-		request.Header.Set("X-Tenant-ID", tenant)
+	if tenantID != uuid.Nil {
+		request = request.WithContext(auth.WithTenantID(request.Context(), tenantID))
 	}
 	return request
 }
@@ -62,7 +64,7 @@ func TestAnswerReturnsGroundedResponseAndPassesArguments(t *testing.T) {
 		}},
 	}}
 
-	response := serveAnswer(answerer, newAnswerRequest(testTenantID.String(), `{"query":"consulta"}`))
+	response := serveAnswer(answerer, newAnswerRequest(testTenantID, `{"query":"consulta"}`))
 
 	require.Equal(t, http.StatusOK, response.Code)
 	require.JSONEq(t, `{"answer":"respuesta [1]","citations":[{"id":1,"document_id":"`+documentID.String()+`","filename":"manual.pdf","chunk_index":2,"content":"texto","score":0.82}]}`, response.Body.String())
@@ -72,11 +74,20 @@ func TestAnswerReturnsGroundedResponseAndPassesArguments(t *testing.T) {
 	require.Equal(t, 5, answerer.limit)
 }
 
+func TestAnswerRejectsUnauthenticatedContext(t *testing.T) {
+	answerer := &fakeAnswerer{}
+	response := serveAnswer(answerer, newAnswerRequest(uuid.Nil, `{"query":"consulta"}`))
+
+	require.Equal(t, http.StatusUnauthorized, response.Code)
+	require.JSONEq(t, `{"error":"unauthorized"}`, response.Body.String())
+	require.Zero(t, answerer.calls)
+}
+
 func TestAnswerAcceptsLimitRange(t *testing.T) {
 	for _, limit := range []int{1, 10} {
 		t.Run(strconv.Itoa(limit), func(t *testing.T) {
 			answerer := &fakeAnswerer{}
-			response := serveAnswer(answerer, newAnswerRequest(testTenantID.String(), `{"query":"consulta","limit":`+strconv.Itoa(limit)+`}`))
+			response := serveAnswer(answerer, newAnswerRequest(testTenantID, `{"query":"consulta","limit":`+strconv.Itoa(limit)+`}`))
 
 			require.Equal(t, http.StatusOK, response.Code)
 			require.Equal(t, limit, answerer.limit)
@@ -86,26 +97,23 @@ func TestAnswerAcceptsLimitRange(t *testing.T) {
 
 func TestAnswerRejectsInvalidRequests(t *testing.T) {
 	tests := []struct {
-		name   string
-		tenant string
-		body   string
+		name string
+		body string
 	}{
-		{name: "missing tenant", tenant: "", body: `{"query":"consulta"}`},
-		{name: "invalid tenant", tenant: "not-a-uuid", body: `{"query":"consulta"}`},
-		{name: "invalid json", tenant: testTenantID.String(), body: `{"query":`},
-		{name: "extra field", tenant: testTenantID.String(), body: `{"query":"consulta","extra":true}`},
-		{name: "multiple values", tenant: testTenantID.String(), body: `{"query":"consulta"}{"query":"otra"}`},
-		{name: "empty query", tenant: testTenantID.String(), body: `{"query":"   "}`},
-		{name: "zero limit", tenant: testTenantID.String(), body: `{"query":"consulta","limit":0}`},
-		{name: "negative limit", tenant: testTenantID.String(), body: `{"query":"consulta","limit":-1}`},
-		{name: "limit over maximum", tenant: testTenantID.String(), body: `{"query":"consulta","limit":11}`},
-		{name: "body over 16 KiB", tenant: testTenantID.String(), body: `{"query":"` + strings.Repeat("a", 17*1024) + `"}`},
+		{name: "invalid json", body: `{"query":`},
+		{name: "extra field", body: `{"query":"consulta","extra":true}`},
+		{name: "multiple values", body: `{"query":"consulta"}{"query":"otra"}`},
+		{name: "empty query", body: `{"query":"   "}`},
+		{name: "zero limit", body: `{"query":"consulta","limit":0}`},
+		{name: "negative limit", body: `{"query":"consulta","limit":-1}`},
+		{name: "limit over maximum", body: `{"query":"consulta","limit":11}`},
+		{name: "body over 16 KiB", body: `{"query":"` + strings.Repeat("a", 17*1024) + `"}`},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			answerer := &fakeAnswerer{}
-			response := serveAnswer(answerer, newAnswerRequest(test.tenant, test.body))
+			response := serveAnswer(answerer, newAnswerRequest(testTenantID, test.body))
 
 			require.Equal(t, http.StatusBadRequest, response.Code)
 			require.JSONEq(t, `{"error":"bad_request"}`, response.Body.String())
@@ -117,7 +125,7 @@ func TestAnswerRejectsInvalidRequests(t *testing.T) {
 func TestAnswerReturnsNullAnswerAndEmptyCitations(t *testing.T) {
 	answerer := &fakeAnswerer{}
 
-	response := serveAnswer(answerer, newAnswerRequest(testTenantID.String(), `{"query":"consulta"}`))
+	response := serveAnswer(answerer, newAnswerRequest(testTenantID, `{"query":"consulta"}`))
 
 	require.Equal(t, http.StatusOK, response.Code)
 	require.JSONEq(t, `{"answer":null,"citations":[]}`, response.Body.String())
@@ -137,7 +145,7 @@ func TestAnswerMapsAnswererErrors(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			response := serveAnswer(&fakeAnswerer{err: test.err}, newAnswerRequest(testTenantID.String(), `{"query":"consulta"}`))
+			response := serveAnswer(&fakeAnswerer{err: test.err}, newAnswerRequest(testTenantID, `{"query":"consulta"}`))
 
 			require.Equal(t, test.wantStatus, response.Code)
 			require.JSONEq(t, `{"error":"`+test.wantError+`"}`, response.Body.String())

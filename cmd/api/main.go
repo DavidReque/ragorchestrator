@@ -11,7 +11,9 @@ import (
 	"syscall"
 	"time"
 
+	"ragorchestrator/internal/admin"
 	"ragorchestrator/internal/answer"
+	"ragorchestrator/internal/auth"
 	"ragorchestrator/internal/config"
 	httpapi "ragorchestrator/internal/http"
 	"ragorchestrator/internal/processing"
@@ -97,11 +99,12 @@ func run() (runErr error) {
 
 	fileStorage := storage.NewLocalStorage(cfg.UploadDir)
 	service := upload.NewService(repo, fileStorage)
-	uploadHandler := upload.NewHandler(service)
-	searchHandler := search.NewHandler(searchClient)
-	answerHandler := answer.NewHandler(answerClient)
+	uploadHandler := auth.RequireTenant(repo, upload.NewHandler(service))
+	searchHandler := auth.RequireTenant(repo, search.NewHandler(searchClient))
+	answerHandler := auth.RequireTenant(repo, answer.NewHandler(answerClient))
+	adminHandler := admin.NewHandler(repo, cfg.AdminAPIKey)
 	statusHandler := status.NewHandler(repo, publisher, searchClient)
-	handler := httpapi.NewRouter(uploadHandler, searchHandler, answerHandler, statusHandler)
+	handler := httpapi.NewRouter(uploadHandler, searchHandler, answerHandler, adminHandler, statusHandler)
 
 	dispatcher, err := processing.NewDispatcher(repo, publisher, processing.Config{
 		PollInterval: cfg.OutboxPollInterval,

@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	"ragorchestrator/internal/auth"
 	"ragorchestrator/internal/storage"
 	"ragorchestrator/internal/store"
 )
@@ -103,12 +104,12 @@ func multipartValueBody(t *testing.T, field, value string) (io.Reader, string) {
 	return &body, writer.FormDataContentType()
 }
 
-func newUploadRequest(t *testing.T, body io.Reader, contentType, tenant string) *http.Request {
+func newUploadRequest(t *testing.T, body io.Reader, contentType string, tenantID uuid.UUID) *http.Request {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/upload", body)
 	req.Header.Set("Content-Type", contentType)
-	if tenant != "" {
-		req.Header.Set("X-Tenant-ID", tenant)
+	if tenantID != uuid.Nil {
+		req = req.WithContext(auth.WithTenantID(req.Context(), tenantID))
 	}
 	return req
 }
@@ -122,7 +123,7 @@ func TestUploadReturnsCreatedIDs(t *testing.T) {
 	service, repo := successfulHandlerService()
 	handler := NewHandler(service)
 	body, contentType := multipartBody(t, "file", "report.pdf", "%PDF-1.7\nbody")
-	req := newUploadRequest(t, body, contentType, testTenantID.String())
+	req := newUploadRequest(t, body, contentType, testTenantID)
 	response := httptest.NewRecorder()
 
 	handler.ServeHTTP(response, req)
@@ -132,29 +133,27 @@ func TestUploadReturnsCreatedIDs(t *testing.T) {
 	require.Equal(t, "application/json", response.Header().Get("Content-Type"))
 }
 
+func TestUploadRejectsUnauthenticatedContext(t *testing.T) {
+	service, repo := successfulHandlerService()
+	body, contentType := multipartBody(t, "file", "report.pdf", "%PDF-1.7\nbody")
+	req := newUploadRequest(t, body, contentType, uuid.Nil)
+	response := httptest.NewRecorder()
+
+	NewHandler(service).ServeHTTP(response, req)
+
+	require.Equal(t, http.StatusUnauthorized, response.Code)
+	requireJSONResponse(t, response)
+	require.JSONEq(t, `{"error":"unauthorized"}`, response.Body.String())
+	require.Zero(t, repo.tenantCalls)
+}
+
 func TestUploadRejectsInvalidRequests(t *testing.T) {
 	tests := []struct {
-		name   string
-		tenant string
-		body   func(*testing.T) (io.Reader, string)
+		name string
+		body func(*testing.T) (io.Reader, string)
 	}{
 		{
-			name:   "missing tenant",
-			tenant: "",
-			body: func(t *testing.T) (io.Reader, string) {
-				return multipartBody(t, "file", "report.pdf", "%PDF-1.7\nbody")
-			},
-		},
-		{
-			name:   "malformed tenant",
-			tenant: "not-a-uuid",
-			body: func(t *testing.T) (io.Reader, string) {
-				return multipartBody(t, "file", "report.pdf", "%PDF-1.7\nbody")
-			},
-		},
-		{
-			name:   "missing file",
-			tenant: testTenantID.String(),
+			name: "missing file",
 			body: func(t *testing.T) (io.Reader, string) {
 				return multipartValueBody(t, "other", "value")
 			},
@@ -165,7 +164,7 @@ func TestUploadRejectsInvalidRequests(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			service, repo := successfulHandlerService()
 			body, contentType := test.body(t)
-			req := newUploadRequest(t, body, contentType, test.tenant)
+			req := newUploadRequest(t, body, contentType, testTenantID)
 			response := httptest.NewRecorder()
 
 			NewHandler(service).ServeHTTP(response, req)
@@ -224,7 +223,7 @@ func TestUploadMapsServiceErrors(t *testing.T) {
 			service, repo, fileStorage := handlerServiceWithErrors()
 			test.configure(repo, fileStorage)
 			body, contentType := multipartBody(t, "file", "report.pdf", "%PDF-1.7\nbody")
-			req := newUploadRequest(t, body, contentType, testTenantID.String())
+			req := newUploadRequest(t, body, contentType, testTenantID)
 			response := httptest.NewRecorder()
 
 			NewHandler(service).ServeHTTP(response, req)

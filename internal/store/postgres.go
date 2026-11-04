@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn" // For handling PostgreSQL-specific errors
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -18,8 +19,11 @@ type PostgresRepository struct {
 
 const maxErrorMessageLength = 1024
 
+// Ensure PostgresRepository implements the required interfaces
 var _ Repository = (*PostgresRepository)(nil)
 var _ OutboxRepository = (*PostgresRepository)(nil)
+var _ TenantAuthenticator = (*PostgresRepository)(nil)
+var _ TenantAdminRepository = (*PostgresRepository)(nil)
 
 // NewPostgresRepository creates a new PostgresRepository with a connection pool to the PostgreSQL database.
 func NewPostgresRepository(ctx context.Context, databaseURL string) (*PostgresRepository, error) {
@@ -62,6 +66,101 @@ func (r *PostgresRepository) TenantIsActive(ctx context.Context, tenantID uuid.U
 		return false, fmt.Errorf("query tenant activity: %w", err)
 	}
 	return active, nil
+}
+
+func (r *PostgresRepository) CreateTenant(ctx context.Context, name, slug string) (Tenant, error) {
+	var tenant Tenant
+	err := r.pool.QueryRow(ctx, `
+		INSERT INTO tenants (name, slug)
+		VALUES ($1, $2)
+		RETURNING id, name, slug, is_active, created_at`,
+		name, slug,
+	).Scan(&tenant.ID, &tenant.Name, &tenant.Slug, &tenant.IsActive, &tenant.CreatedAt)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return Tenant{}, ErrTenantConflict
+		}
+		return Tenant{}, fmt.Errorf("insert tenant: %w", err)
+	}
+	return tenant, nil
+}
+
+func (r *PostgresRepository) SetTenantActive(ctx context.Context, tenantID uuid.UUID, isActive bool) (Tenant, error) {
+	var tenant Tenant
+	err := r.pool.QueryRow(ctx, `
+		UPDATE tenants
+		SET is_active = $2, updated_at = NOW()
+		WHERE id = $1
+		RETURNING id, name, slug, is_active, created_at`,
+		tenantID, isActive,
+	).Scan(&tenant.ID, &tenant.Name, &tenant.Slug, &tenant.IsActive, &tenant.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Tenant{}, ErrTenantNotFound
+	}
+	if err != nil {
+		return Tenant{}, fmt.Errorf("update tenant active state: %w", err)
+	}
+	return tenant, nil
+}
+
+func (r *PostgresRepository) CreateTenantAPIKey(ctx context.Context, tenantID uuid.UUID, name, keyPrefix, keyHash string) (TenantAPIKey, error) {
+	var apiKey TenantAPIKey
+	err := r.pool.QueryRow(ctx, `
+		INSERT INTO tenant_api_keys (tenant_id, name, key_prefix, key_hash)
+		VALUES ($1, $2, $3, $4)
+		RETURNING id, tenant_id, name, key_prefix, key_hash, created_at, revoked_at`,
+		tenantID, name, keyPrefix, keyHash,
+	).Scan(&apiKey.ID, &apiKey.TenantID, &apiKey.Name, &apiKey.KeyPrefix, &apiKey.KeyHash, &apiKey.CreatedAt, &apiKey.RevokedAt)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+			return TenantAPIKey{}, ErrTenantNotFound
+		}
+		return TenantAPIKey{}, fmt.Errorf("insert tenant api key: %w", err)
+	}
+	return apiKey, nil
+}
+
+func (r *PostgresRepository) RevokeTenantAPIKey(ctx context.Context, tenantID, keyID uuid.UUID) error {
+	result, err := r.pool.Exec(ctx, `
+		UPDATE tenant_api_keys
+		SET revoked_at = COALESCE(revoked_at, NOW())
+		WHERE id = $1 AND tenant_id = $2`,
+		keyID, tenantID,
+	)
+	if err != nil {
+		return fmt.Errorf("revoke tenant api key: %w", err)
+	}
+	if result.RowsAffected() == 0 {
+		return ErrAPIKeyNotFound
+	}
+	return nil
+}
+
+func (r *PostgresRepository) AuthenticateTenantKey(ctx context.Context, keyHash string) (Tenant, error) {
+	var tenant Tenant
+	var revokedAt *time.Time
+	err := r.pool.QueryRow(ctx, `
+		SELECT t.id, t.name, t.slug, t.is_active, t.created_at, k.revoked_at
+		FROM tenant_api_keys k
+		JOIN tenants t ON t.id = k.tenant_id
+		WHERE k.key_hash = $1`,
+		keyHash,
+	).Scan(&tenant.ID, &tenant.Name, &tenant.Slug, &tenant.IsActive, &tenant.CreatedAt, &revokedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Tenant{}, ErrInvalidAPIKey
+	}
+	if err != nil {
+		return Tenant{}, fmt.Errorf("authenticate tenant key: %w", err)
+	}
+	if revokedAt != nil {
+		return Tenant{}, ErrInvalidAPIKey
+	}
+	if !tenant.IsActive {
+		return Tenant{}, ErrInactiveTenant
+	}
+	return tenant, nil
 }
 
 func (r *PostgresRepository) CreateDocumentTaskAndOutbox(ctx context.Context, document Document, task Task, event OutboxEvent) error {

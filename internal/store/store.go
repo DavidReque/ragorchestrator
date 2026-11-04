@@ -2,9 +2,18 @@ package store
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
+)
+
+var (
+	ErrInvalidAPIKey  = errors.New("invalid api key")
+	ErrInactiveTenant = errors.New("inactive tenant")
+	ErrTenantConflict = errors.New("tenant slug conflict")
+	ErrTenantNotFound = errors.New("tenant not found")
+	ErrAPIKeyNotFound = errors.New("api key not found")
 )
 
 const (
@@ -19,6 +28,24 @@ const (
 	TaskStatusCompleted  = "completed"
 	TaskStatusFailed     = "failed"
 )
+
+type Tenant struct {
+	ID        uuid.UUID
+	Name      string
+	Slug      string
+	IsActive  bool
+	CreatedAt time.Time
+}
+
+type TenantAPIKey struct {
+	ID        uuid.UUID
+	TenantID  uuid.UUID
+	Name      string
+	KeyPrefix string
+	KeyHash   string
+	CreatedAt time.Time
+	RevokedAt *time.Time
+}
 
 // Document represents a document stored in the system.
 type Document struct {
@@ -48,6 +75,17 @@ type OutboxMessage struct {
 	EventType string
 	Payload   []byte
 	Attempts  int
+}
+
+type TenantAuthenticator interface {
+	AuthenticateTenantKey(ctx context.Context, keyHash string) (Tenant, error)
+}
+
+type TenantAdminRepository interface {
+	CreateTenant(ctx context.Context, name, slug string) (Tenant, error)
+	SetTenantActive(ctx context.Context, tenantID uuid.UUID, isActive bool) (Tenant, error)
+	CreateTenantAPIKey(ctx context.Context, tenantID uuid.UUID, name, keyPrefix, keyHash string) (TenantAPIKey, error)
+	RevokeTenantAPIKey(ctx context.Context, tenantID, keyID uuid.UUID) error
 }
 
 type Repository interface {

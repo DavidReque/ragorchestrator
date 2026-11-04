@@ -4,9 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strings"
 
-	"github.com/google/uuid"
+	"ragorchestrator/internal/auth"
 )
 
 const (
@@ -29,14 +28,9 @@ func NewHandler(service *Service) http.Handler {
 }
 
 func handleUpload(w http.ResponseWriter, r *http.Request, service *Service) {
-	tenantText := r.Header.Get("X-Tenant-ID")
-	if tenantText == "" {
-		writeJSONError(w, http.StatusBadRequest, "bad_request")
-		return
-	}
-	tenantID, err := uuid.Parse(strings.TrimSpace(tenantText))
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "bad_request")
+	tenantID, ok := auth.TenantIDFromContext(r.Context())
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 

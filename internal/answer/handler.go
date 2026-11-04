@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/google/uuid"
+	"ragorchestrator/internal/auth"
 )
 
 const maxRequestBodyBytes = 16 * 1024
@@ -26,9 +26,9 @@ func NewHandler(answerer Answerer) http.Handler {
 }
 
 func handleAnswer(w http.ResponseWriter, r *http.Request, answerer Answerer) {
-	tenantID, err := uuid.Parse(strings.TrimSpace(r.Header.Get("X-Tenant-ID")))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request")
+	tenantID, ok := auth.TenantIDFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 

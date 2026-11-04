@@ -27,6 +27,7 @@ var environmentVariables = []string{
 	"OUTBOX_POLL_INTERVAL",
 	"OUTBOX_BATCH_SIZE",
 	"OUTBOX_LEASE",
+	"ADMIN_API_KEY",
 }
 
 func clearConfigEnvironment(t *testing.T) {
@@ -68,6 +69,21 @@ func TestLoadUsesDefaults(t *testing.T) {
 	require.Equal(t, time.Second, cfg.OutboxPollInterval)
 	require.Equal(t, 10, cfg.OutboxBatchSize)
 	require.Equal(t, 30*time.Second, cfg.OutboxLease)
+	require.Equal(t, "", cfg.AdminAPIKey)
+}
+
+func TestLoadTrimsAdminAPIKeyAndTreatsWhitespaceAsEmpty(t *testing.T) {
+	clearConfigEnvironment(t)
+	t.Setenv("ADMIN_API_KEY", "   ")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, "", cfg.AdminAPIKey)
+
+	t.Setenv("ADMIN_API_KEY", "  secret-admin-key  ")
+	cfg, err = Load()
+	require.NoError(t, err)
+	require.Equal(t, "secret-admin-key", cfg.AdminAPIKey)
 }
 
 func TestLoadRejectsNonPositiveMaxUploadBytes(t *testing.T) {
@@ -200,6 +216,7 @@ func TestLoadUsesEnvironmentOverrides(t *testing.T) {
 		"OUTBOX_POLL_INTERVAL":       "250ms",
 		"OUTBOX_BATCH_SIZE":          "25",
 		"OUTBOX_LEASE":               "45s",
+		"ADMIN_API_KEY":              "admin-key-override",
 	} {
 		t.Setenv(name, value)
 	}
@@ -225,5 +242,6 @@ func TestLoadUsesEnvironmentOverrides(t *testing.T) {
 		OutboxPollInterval:   250 * time.Millisecond,
 		OutboxBatchSize:      25,
 		OutboxLease:          45 * time.Second,
+		AdminAPIKey:          "admin-key-override",
 	}, cfg)
 }

@@ -53,7 +53,7 @@ func TestMain(m *testing.M) {
 }
 
 func ensureTestSchema(ctx context.Context) error {
-	var tenantsExists, outboxExists, pagesExists, chunksExists, embeddingsExists, embeddingsIndexExists bool
+	var tenantsExists, outboxExists, pagesExists, chunksExists, embeddingsExists, embeddingsIndexExists, tenantAPIKeysExists bool
 	if err := testPool.QueryRow(ctx, `
 		SELECT
 			to_regclass('public.tenants') IS NOT NULL,
@@ -61,8 +61,9 @@ func ensureTestSchema(ctx context.Context) error {
 			to_regclass('public.document_pages') IS NOT NULL,
 			to_regclass('public.document_chunks') IS NOT NULL,
 			to_regclass('public.document_embeddings') IS NOT NULL,
-			to_regclass('public.document_embeddings_embedding_hnsw_idx') IS NOT NULL`).
-		Scan(&tenantsExists, &outboxExists, &pagesExists, &chunksExists, &embeddingsExists, &embeddingsIndexExists); err != nil {
+			to_regclass('public.document_embeddings_embedding_hnsw_idx') IS NOT NULL,
+			to_regclass('public.tenant_api_keys') IS NOT NULL`).
+		Scan(&tenantsExists, &outboxExists, &pagesExists, &chunksExists, &embeddingsExists, &embeddingsIndexExists, &tenantAPIKeysExists); err != nil {
 		return err
 	}
 
@@ -120,6 +121,15 @@ func ensureTestSchema(ctx context.Context) error {
 		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000006_search.up.sql"))
 		if err != nil {
 			return fmt.Errorf("read search migration: %w", err)
+		}
+		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
+			return err
+		}
+	}
+	if !tenantAPIKeysExists {
+		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000007_tenant_auth.up.sql"))
+		if err != nil {
+			return fmt.Errorf("read tenant auth migration: %w", err)
 		}
 		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
 			return err
@@ -367,4 +377,93 @@ func TestTenantIsActiveReturnsTrueForActiveTenant(t *testing.T) {
 	active, err := repo.TenantIsActive(context.Background(), tenantID)
 	require.NoError(t, err)
 	require.True(t, active)
+}
+
+func TestCreateTenantAndDuplicateSlugConflict(t *testing.T) {
+	repo := newPostgresRepository(t)
+	slug := "acme-" + uuid.NewString()
+
+	tenant, err := repo.CreateTenant(context.Background(), "Acme Corp", slug)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM tenants WHERE id = $1`, tenant.ID)
+	})
+	require.NotEqual(t, uuid.Nil, tenant.ID)
+	require.Equal(t, "Acme Corp", tenant.Name)
+	require.Equal(t, slug, tenant.Slug)
+	require.True(t, tenant.IsActive)
+	require.False(t, tenant.CreatedAt.IsZero())
+
+	_, err = repo.CreateTenant(context.Background(), "Acme Duplicate", slug)
+	require.ErrorIs(t, err, ErrTenantConflict)
+}
+
+func TestSetTenantActiveUpdatesStatusAndChecksExistence(t *testing.T) {
+	repo := newPostgresRepository(t)
+	tenantID := insertActiveTenant(t)
+
+	updated, err := repo.SetTenantActive(context.Background(), tenantID, false)
+	require.NoError(t, err)
+	require.Equal(t, tenantID, updated.ID)
+	require.False(t, updated.IsActive)
+
+	reactivated, err := repo.SetTenantActive(context.Background(), tenantID, true)
+	require.NoError(t, err)
+	require.Equal(t, tenantID, reactivated.ID)
+	require.True(t, reactivated.IsActive)
+
+	_, err = repo.SetTenantActive(context.Background(), uuid.New(), false)
+	require.ErrorIs(t, err, ErrTenantNotFound)
+}
+
+func TestCreateAuthenticateAndRevokeTenantAPIKey(t *testing.T) {
+	repo := newPostgresRepository(t)
+	tenantID := insertActiveTenant(t)
+	otherTenantID := insertActiveTenant(t)
+	keyHash := strings.Repeat("b", 64)
+	unknownHash := strings.Repeat("c", 64)
+
+	_, err := repo.CreateTenantAPIKey(context.Background(), uuid.New(), "default", "rag_bbbbbbbb", keyHash)
+	require.ErrorIs(t, err, ErrTenantNotFound)
+
+	apiKey, err := repo.CreateTenantAPIKey(context.Background(), tenantID, "default", "rag_bbbbbbbb", keyHash)
+	require.NoError(t, err)
+	require.NotEqual(t, uuid.Nil, apiKey.ID)
+	require.Equal(t, tenantID, apiKey.TenantID)
+	require.Equal(t, "default", apiKey.Name)
+	require.Equal(t, "rag_bbbbbbbb", apiKey.KeyPrefix)
+	require.Equal(t, keyHash, apiKey.KeyHash)
+	require.False(t, apiKey.CreatedAt.IsZero())
+	require.Nil(t, apiKey.RevokedAt)
+
+	authenticated, err := repo.AuthenticateTenantKey(context.Background(), keyHash)
+	require.NoError(t, err)
+	require.Equal(t, tenantID, authenticated.ID)
+	require.True(t, authenticated.IsActive)
+
+	_, err = repo.AuthenticateTenantKey(context.Background(), unknownHash)
+	require.ErrorIs(t, err, ErrInvalidAPIKey)
+
+	_, err = repo.SetTenantActive(context.Background(), tenantID, false)
+	require.NoError(t, err)
+	_, err = repo.AuthenticateTenantKey(context.Background(), keyHash)
+	require.ErrorIs(t, err, ErrInactiveTenant)
+
+	_, err = repo.SetTenantActive(context.Background(), tenantID, true)
+	require.NoError(t, err)
+
+	err = repo.RevokeTenantAPIKey(context.Background(), otherTenantID, apiKey.ID)
+	require.ErrorIs(t, err, ErrAPIKeyNotFound)
+
+	authenticated, err = repo.AuthenticateTenantKey(context.Background(), keyHash)
+	require.NoError(t, err)
+	require.Equal(t, tenantID, authenticated.ID)
+
+	require.NoError(t, repo.RevokeTenantAPIKey(context.Background(), tenantID, apiKey.ID))
+	require.NoError(t, repo.RevokeTenantAPIKey(context.Background(), tenantID, apiKey.ID))
+
+	_, err = repo.SetTenantActive(context.Background(), tenantID, false)
+	require.NoError(t, err)
+	_, err = repo.AuthenticateTenantKey(context.Background(), keyHash)
+	require.ErrorIs(t, err, ErrInvalidAPIKey)
 }
