@@ -18,6 +18,7 @@ RAG Orchestrator accepts a PDF synchronously, persists its metadata and processi
 | `internal/http/` | HTTP router composition. |
 | `internal/storage/` | Local PDF storage, signature validation, and 25 MB default size validation. |
 | `internal/store/` | PostgreSQL models and transactional repository operations. |
+| `internal/documents/` | Public document status, listing, and terminal deletion HTTP handlers. |
 | `db/migrations/` | Versioned schema for tenants, documents, tasks, pages, chunks, and outbox events. |
 | `workers/parser/` | Extracts PDF content, persists pages, and creates chunking work. |
 | `workers/chunker/` | Reads persisted pages and writes `document_chunks`. |
@@ -84,6 +85,22 @@ The public `POST /search` handler validates `X-Tenant-ID` and the JSON body, the
 The public `POST /answer` handler validates `X-Tenant-ID` and the JSON body, then calls the private Python service. That service reuses the search flow to retrieve up to `min(limit, ANSWER_CONTEXT_CHUNKS)` tenant-scoped chunks. If nothing is retrieved, it returns `{"answer":null,"citations":[]}` without calling a model. Otherwise it numbers the chunks, sends them to the deployment's configured OpenAI-compatible chat-completion provider, and accepts the answer only when every `[n]` reference maps to a supplied chunk. Citations are rebuilt from the retrieved `SearchResult` values, so the model cannot introduce document metadata.
 
 The provider is selected for the whole deployment, either a local OpenAI-compatible server or an external API. There is no per-request or per-tenant provider selection and no automatic fallback. External mode sends the query and retrieved chunks to that provider. The LLM is not part of `/readyz`, so a provider outage does not disable `/search`; `POST /answer` returns `503 service_unavailable` until the provider is available again.
+
+## Document Status and Deletion Flow
+
+`GET /documents` and `GET /documents/{document_id}` return a `pipeline_status` computed from the row in `documents` and the three per-document tasks in `tasks`:
+
+- `document.parse` — created at upload time, transitions from `queued` to `completed` (or `failed`).
+- `document.chunk` — created by the parser when it completes, transitions from `queued` to `completed` (or `failed`).
+- `document.embed` — created by the chunker when it completes, transitions from `queued` to `completed` (or `failed`).
+
+The aggregate status follows this priority:
+
+1. **Failed**: if `documents.status = failed` or any of the three tasks is `failed`. The response `error_message` comes from the document error when present, otherwise from the first failed stage in parse/chunk/embed order.
+2. **Ready**: if `documents.status = completed` and all three tasks are `completed`.
+3. **Processing**: every other state, including a pending upload, a completed document waiting for chunking, or a completed chunk waiting for embedding.
+
+`DELETE /documents/{document_id}` first verifies that the document belongs to the caller and that its `pipeline_status` is terminal. If the document is still `processing`, the API returns `409 {"error":"document_processing"}` and leaves the document and its tasks intact. If the document is `ready` or `failed`, the repository deletes the row from `documents`; the schema cascades the deletion to `tasks`, `outbox_events`, `document_pages`, `document_chunks`, and `document_embeddings`. The handler then attempts to delete the stored PDF file using a short detached timeout; a missing file or filesystem error is logged but does not change the `204 No Content` response.
 
 ## State Semantics
 

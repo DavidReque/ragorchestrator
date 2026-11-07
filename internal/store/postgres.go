@@ -24,6 +24,7 @@ var _ Repository = (*PostgresRepository)(nil)
 var _ OutboxRepository = (*PostgresRepository)(nil)
 var _ TenantAuthenticator = (*PostgresRepository)(nil)
 var _ TenantAdminRepository = (*PostgresRepository)(nil)
+var _ DocumentRepository = (*PostgresRepository)(nil)
 
 // NewPostgresRepository creates a new PostgresRepository with a connection pool to the PostgreSQL database.
 func NewPostgresRepository(ctx context.Context, databaseURL string) (*PostgresRepository, error) {
@@ -302,6 +303,262 @@ func (r *PostgresRepository) RescheduleOutboxEvent(ctx context.Context, eventID 
 		return fmt.Errorf("outbox event %s is not processing", eventID)
 	}
 	return nil
+}
+
+// GetDocument retrieves a document's details, including its stages and pipeline status, from the database based on the provided tenant ID and document ID. It returns a DocumentDetail struct containing the document's information or an error if the document is not found or if there was an issue with the query.
+func (r *PostgresRepository) GetDocument(ctx context.Context, tenantID, documentID uuid.UUID) (DocumentDetail, error) {
+	var detail DocumentDetail
+	var docError *string
+	err := r.pool.QueryRow(ctx, `
+		SELECT d.id, d.tenant_id, d.original_filename, d.content_type, d.size_bytes,
+		       d.checksum_sha256, d.storage_path, d.status, d.error_message,
+		       d.parser_version, d.processed_at,
+		       d.created_at, d.updated_at,
+		       (SELECT COUNT(*) FROM document_pages WHERE document_id = d.id) AS page_count,
+		       (SELECT COUNT(*) FROM document_chunks WHERE document_id = d.id) AS chunk_count,
+		       (SELECT COUNT(*) FROM document_embeddings WHERE document_id = d.id) AS embedding_count
+		FROM documents d
+		WHERE d.id = $1 AND d.tenant_id = $2`,
+		documentID, tenantID,
+	).Scan(
+		&detail.ID, &detail.TenantID, &detail.OriginalFilename, &detail.ContentType,
+		&detail.SizeBytes, &detail.ChecksumSHA256, &detail.StoragePath, &detail.Status,
+		&docError, &detail.ParserVersion, &detail.ProcessedAt,
+		&detail.CreatedAt, &detail.UpdatedAt,
+		&detail.PageCount, &detail.ChunkCount, &detail.EmbeddingCount,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return DocumentDetail{}, ErrDocumentNotFound
+	}
+	if err != nil {
+		return DocumentDetail{}, fmt.Errorf("query document: %w", err)
+	}
+
+	stages := DefaultDocumentStages()
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, task_type, status, attempts, error_message, updated_at
+		FROM tasks
+		WHERE document_id = $1 AND tenant_id = $2`,
+		documentID, tenantID,
+	)
+	if err != nil {
+		return DocumentDetail{}, fmt.Errorf("query document tasks: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var taskID uuid.UUID
+		var taskType, status string
+		var attempts int
+		var errorMessage *string
+		var updatedAt *time.Time
+		if err := rows.Scan(&taskID, &taskType, &status, &attempts, &errorMessage, &updatedAt); err != nil {
+			return DocumentDetail{}, fmt.Errorf("scan document task: %w", err)
+		}
+		stage := TaskStage{
+			TaskID:       &taskID,
+			Status:       status,
+			Attempts:     attempts,
+			ErrorMessage: errorMessage,
+			UpdatedAt:    updatedAt,
+		}
+		switch taskType {
+		case "document.parse":
+			stages.Parse = stage
+		case "document.chunk":
+			stages.Chunk = stage
+		case "document.embed":
+			stages.Embed = stage
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return DocumentDetail{}, fmt.Errorf("read document tasks: %w", err)
+	}
+
+	detail.Stages = stages
+	detail.PipelineStatus, detail.ErrorMessage = DeriveDocumentPipeline(detail.Status, docError, stages)
+	return detail, nil
+}
+
+func (r *PostgresRepository) ListDocuments(ctx context.Context, tenantID uuid.UUID, limit int) ([]DocumentSummary, error) {
+	if limit <= 0 {
+		return []DocumentSummary{}, nil
+	}
+
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, tenant_id, original_filename, content_type, status, error_message, created_at, updated_at
+		FROM documents
+		WHERE tenant_id = $1
+		ORDER BY created_at DESC, id DESC
+		LIMIT $2`,
+		tenantID, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query documents: %w", err)
+	}
+	defer rows.Close()
+
+	summaries := []DocumentSummary{}
+	docIDs := []uuid.UUID{}
+	docErrors := make(map[uuid.UUID]*string)
+	for rows.Next() {
+		var s DocumentSummary
+		var docError *string
+		if err := rows.Scan(&s.ID, &s.TenantID, &s.OriginalFilename, &s.ContentType, &s.Status, &docError, &s.CreatedAt, &s.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan document: %w", err)
+		}
+		summaries = append(summaries, s)
+		docIDs = append(docIDs, s.ID)
+		docErrors[s.ID] = docError
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read documents: %w", err)
+	}
+	rows.Close()
+
+	if len(summaries) == 0 {
+		return []DocumentSummary{}, nil
+	}
+
+	taskRows, err := r.pool.Query(ctx, `
+		SELECT document_id, id, task_type, status, attempts, error_message, updated_at
+		FROM tasks
+		WHERE tenant_id = $1 AND document_id = ANY($2)`,
+		tenantID, docIDs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query document tasks: %w", err)
+	}
+	defer taskRows.Close()
+
+	stagesByDoc := make(map[uuid.UUID]DocumentStages)
+	for _, id := range docIDs {
+		stagesByDoc[id] = DefaultDocumentStages()
+	}
+
+	for taskRows.Next() {
+		var docID, taskID uuid.UUID
+		var taskType, status string
+		var attempts int
+		var errorMessage *string
+		var updatedAt *time.Time
+		if err := taskRows.Scan(&docID, &taskID, &taskType, &status, &attempts, &errorMessage, &updatedAt); err != nil {
+			return nil, fmt.Errorf("scan document task: %w", err)
+		}
+		stage := TaskStage{
+			TaskID:       &taskID,
+			Status:       status,
+			Attempts:     attempts,
+			ErrorMessage: errorMessage,
+			UpdatedAt:    updatedAt,
+		}
+		stages := stagesByDoc[docID]
+		switch taskType {
+		case "document.parse":
+			stages.Parse = stage
+		case "document.chunk":
+			stages.Chunk = stage
+		case "document.embed":
+			stages.Embed = stage
+		}
+		stagesByDoc[docID] = stages
+	}
+	if err := taskRows.Err(); err != nil {
+		return nil, fmt.Errorf("read document tasks: %w", err)
+	}
+
+	for i := range summaries {
+		stages := stagesByDoc[summaries[i].ID]
+		summaries[i].PipelineStatus, summaries[i].ErrorMessage = DeriveDocumentPipeline(summaries[i].Status, docErrors[summaries[i].ID], stages)
+	}
+
+	return summaries, nil
+}
+
+func (r *PostgresRepository) DeleteTerminalDocument(ctx context.Context, tenantID, documentID uuid.UUID) (string, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return "", fmt.Errorf("begin delete terminal document transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	var docStatus, storagePath string
+	var docError *string
+	err = tx.QueryRow(ctx, `
+		SELECT status, error_message, storage_path
+		FROM documents
+		WHERE id = $1 AND tenant_id = $2
+		FOR UPDATE`,
+		documentID, tenantID,
+	).Scan(&docStatus, &docError, &storagePath)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrDocumentNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("lock document: %w", err)
+	}
+
+	stages := DefaultDocumentStages()
+	rows, err := tx.Query(ctx, `
+		SELECT id, task_type, status, attempts, error_message, updated_at
+		FROM tasks
+		WHERE document_id = $1 AND tenant_id = $2
+		FOR UPDATE`,
+		documentID, tenantID,
+	)
+	if err != nil {
+		return "", fmt.Errorf("lock document tasks: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var taskID uuid.UUID
+		var taskType, status string
+		var attempts int
+		var errorMessage *string
+		var updatedAt *time.Time
+		if err := rows.Scan(&taskID, &taskType, &status, &attempts, &errorMessage, &updatedAt); err != nil {
+			return "", fmt.Errorf("scan document task: %w", err)
+		}
+		stage := TaskStage{
+			TaskID:       &taskID,
+			Status:       status,
+			Attempts:     attempts,
+			ErrorMessage: errorMessage,
+			UpdatedAt:    updatedAt,
+		}
+		switch taskType {
+		case "document.parse":
+			stages.Parse = stage
+		case "document.chunk":
+			stages.Chunk = stage
+		case "document.embed":
+			stages.Embed = stage
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("read document tasks: %w", err)
+	}
+	rows.Close()
+
+	pipelineStatus, _ := DeriveDocumentPipeline(docStatus, docError, stages)
+	if pipelineStatus == PipelineStatusProcessing {
+		return "", ErrDocumentProcessing
+	}
+
+	_, err = tx.Exec(ctx, `
+		DELETE FROM documents
+		WHERE id = $1 AND tenant_id = $2`,
+		documentID, tenantID,
+	)
+	if err != nil {
+		return "", fmt.Errorf("delete document: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return "", fmt.Errorf("commit delete terminal document transaction: %w", err)
+	}
+	return storagePath, nil
 }
 
 func boundErrorMessage(message string) string {

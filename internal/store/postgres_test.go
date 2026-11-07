@@ -467,3 +467,345 @@ func TestCreateAuthenticateAndRevokeTenantAPIKey(t *testing.T) {
 	_, err = repo.AuthenticateTenantKey(context.Background(), keyHash)
 	require.ErrorIs(t, err, ErrInvalidAPIKey)
 }
+
+func TestDeriveDocumentPipelineStates(t *testing.T) {
+	corruptPDF := "corrupt pdf"
+	modelError := "model error"
+
+	newlyUploaded := DefaultDocumentStages()
+	newlyUploaded.Parse.Status = TaskStatusQueued
+
+	parserCompleted := DefaultDocumentStages()
+	parserCompleted.Parse.Status = TaskStatusCompleted
+	parserCompleted.Chunk.Status = TaskStatusQueued
+
+	allCompleted := DefaultDocumentStages()
+	allCompleted.Parse.Status = TaskStatusCompleted
+	allCompleted.Chunk.Status = TaskStatusCompleted
+	allCompleted.Embed.Status = TaskStatusCompleted
+
+	parserFailed := DefaultDocumentStages()
+	parserFailed.Parse.Status = TaskStatusFailed
+
+	downstreamFailed := DefaultDocumentStages()
+	downstreamFailed.Parse.Status = TaskStatusCompleted
+	downstreamFailed.Chunk.Status = TaskStatusCompleted
+	downstreamFailed.Embed.Status = TaskStatusFailed
+	downstreamFailed.Embed.ErrorMessage = &modelError
+
+	cases := []struct {
+		name         string
+		docStatus    string
+		docError     *string
+		stages       DocumentStages
+		wantPipeline string
+		wantError    *string
+	}{
+		{
+			name:         "newly uploaded",
+			docStatus:    DocumentStatusPending,
+			stages:       newlyUploaded,
+			wantPipeline: PipelineStatusProcessing,
+			wantError:    nil,
+		},
+		{
+			name:         "parser completed waiting for chunk",
+			docStatus:    DocumentStatusCompleted,
+			stages:       parserCompleted,
+			wantPipeline: PipelineStatusProcessing,
+			wantError:    nil,
+		},
+		{
+			name:         "all stages completed",
+			docStatus:    DocumentStatusCompleted,
+			stages:       allCompleted,
+			wantPipeline: PipelineStatusReady,
+			wantError:    nil,
+		},
+		{
+			name:         "parser failed",
+			docStatus:    DocumentStatusFailed,
+			docError:     &corruptPDF,
+			stages:       parserFailed,
+			wantPipeline: PipelineStatusFailed,
+			wantError:    &corruptPDF,
+		},
+		{
+			name:         "downstream embed failed",
+			docStatus:    DocumentStatusCompleted,
+			stages:       downstreamFailed,
+			wantPipeline: PipelineStatusFailed,
+			wantError:    &modelError,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pipeline, errMsg := DeriveDocumentPipeline(tc.docStatus, tc.docError, tc.stages)
+			require.Equal(t, tc.wantPipeline, pipeline)
+			require.Equal(t, tc.wantError, errMsg)
+		})
+	}
+}
+
+func completeTask(t *testing.T, taskID uuid.UUID) {
+	t.Helper()
+	_, err := testPool.Exec(context.Background(),
+		`UPDATE tasks SET status = $2, updated_at = NOW() WHERE id = $1`,
+		taskID, TaskStatusCompleted)
+	require.NoError(t, err)
+}
+
+func failTask(t *testing.T, taskID uuid.UUID, message string) {
+	t.Helper()
+	_, err := testPool.Exec(context.Background(),
+		`UPDATE tasks SET status = $2, error_message = $3, updated_at = NOW() WHERE id = $1`,
+		taskID, TaskStatusFailed, message)
+	require.NoError(t, err)
+}
+
+func insertDocumentPage(t *testing.T, documentID uuid.UUID, pageNumber int, text string) {
+	t.Helper()
+	_, err := testPool.Exec(context.Background(),
+		`INSERT INTO document_pages (document_id, page_number, text_content) VALUES ($1, $2, $3)`,
+		documentID, pageNumber, text)
+	require.NoError(t, err)
+}
+
+func insertDocumentChunk(t *testing.T, documentID uuid.UUID, chunkIndex int, text string) {
+	t.Helper()
+	_, err := testPool.Exec(context.Background(),
+		`INSERT INTO document_chunks (document_id, chunk_index, text_content, page_start, page_end, char_start, char_end, content_hash, chunker_version)
+		VALUES ($1, $2, $3, 1, 1, 0, 1, $4, 'test')`,
+		documentID, chunkIndex, text, strings.Repeat("0", 64))
+	require.NoError(t, err)
+}
+
+func zeroVector384() string {
+	parts := make([]string, 384)
+	for i := range parts {
+		parts[i] = "0"
+	}
+	return "[" + strings.Join(parts, ",") + "]"
+}
+
+func insertDocumentEmbedding(t *testing.T, documentID uuid.UUID, chunkIndex int) {
+	t.Helper()
+	_, err := testPool.Exec(context.Background(),
+		`INSERT INTO document_embeddings (document_id, chunk_index, embedding, content_hash, model_name, embedder_version)
+		VALUES ($1, $2, $3::vector, $4, 'all-MiniLM-L6-v2', 'test')`,
+		documentID, chunkIndex, zeroVector384(), strings.Repeat("0", 64))
+	require.NoError(t, err)
+}
+
+func updateDocumentStatus(t *testing.T, documentID uuid.UUID, status string) {
+	t.Helper()
+	_, err := testPool.Exec(context.Background(),
+		`UPDATE documents SET status = $2, updated_at = NOW() WHERE id = $1`,
+		documentID, status)
+	require.NoError(t, err)
+}
+
+func TestGetAndListDocumentsAcrossPipelineStagesAndTenants(t *testing.T) {
+	repo := newPostgresRepository(t)
+	ctx := context.Background()
+	tenantID := insertActiveTenant(t)
+	otherTenantID := insertActiveTenant(t)
+
+	document := newPendingDocument(tenantID)
+	task := newQueuedTask(tenantID, document.ID)
+	event := newOutboxEvent(task.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, document, task, event))
+
+	_, err := repo.GetDocument(ctx, tenantID, uuid.New())
+	require.ErrorIs(t, err, ErrDocumentNotFound)
+
+	_, err = repo.GetDocument(ctx, otherTenantID, document.ID)
+	require.ErrorIs(t, err, ErrDocumentNotFound)
+
+	detail, err := repo.GetDocument(ctx, tenantID, document.ID)
+	require.NoError(t, err)
+	require.Equal(t, DocumentStatusPending, detail.Status)
+	require.Equal(t, PipelineStatusProcessing, detail.PipelineStatus)
+	require.Nil(t, detail.ErrorMessage)
+	require.Equal(t, TaskStatusQueued, detail.Stages.Parse.Status)
+	require.Nil(t, detail.Stages.Parse.TaskID)
+	require.Equal(t, TaskStatusPending, detail.Stages.Chunk.Status)
+	require.Nil(t, detail.Stages.Chunk.TaskID)
+	require.Equal(t, TaskStatusPending, detail.Stages.Embed.Status)
+	require.Nil(t, detail.Stages.Embed.TaskID)
+	require.Equal(t, 0, detail.PageCount)
+	require.Equal(t, 0, detail.ChunkCount)
+	require.Equal(t, 0, detail.EmbeddingCount)
+
+	completeTask(t, task.ID)
+	updateDocumentStatus(t, document.ID, DocumentStatusCompleted)
+
+	chunkTaskID := uuid.New()
+	_, err = testPool.Exec(ctx,
+		`INSERT INTO tasks (id, tenant_id, document_id, task_type, status, attempts) VALUES ($1, $2, $3, 'document.chunk', $4, 0)`,
+		chunkTaskID, tenantID, document.ID, TaskStatusCompleted)
+	require.NoError(t, err)
+
+	embedTaskID := uuid.New()
+	_, err = testPool.Exec(ctx,
+		`INSERT INTO tasks (id, tenant_id, document_id, task_type, status, attempts) VALUES ($1, $2, $3, 'document.embed', $4, 0)`,
+		embedTaskID, tenantID, document.ID, TaskStatusCompleted)
+	require.NoError(t, err)
+
+	insertDocumentPage(t, document.ID, 1, "page one")
+	insertDocumentChunk(t, document.ID, 0, "chunk zero")
+	insertDocumentChunk(t, document.ID, 1, "chunk one")
+	insertDocumentEmbedding(t, document.ID, 0)
+	insertDocumentEmbedding(t, document.ID, 1)
+
+	detail, err = repo.GetDocument(ctx, tenantID, document.ID)
+	require.NoError(t, err)
+	require.Equal(t, PipelineStatusReady, detail.PipelineStatus)
+	require.Equal(t, 1, detail.PageCount)
+	require.Equal(t, 2, detail.ChunkCount)
+	require.Equal(t, 2, detail.EmbeddingCount)
+	require.NotNil(t, detail.Stages.Parse.TaskID)
+	require.Equal(t, task.ID, *detail.Stages.Parse.TaskID)
+	require.NotNil(t, detail.Stages.Parse.UpdatedAt)
+	require.NotNil(t, detail.Stages.Chunk.TaskID)
+	require.Equal(t, chunkTaskID, *detail.Stages.Chunk.TaskID)
+	require.NotNil(t, detail.Stages.Chunk.UpdatedAt)
+	require.NotNil(t, detail.Stages.Embed.TaskID)
+	require.Equal(t, embedTaskID, *detail.Stages.Embed.TaskID)
+	require.NotNil(t, detail.Stages.Embed.UpdatedAt)
+
+	otherDocument := newPendingDocument(otherTenantID)
+	otherTask := newQueuedTask(otherTenantID, otherDocument.ID)
+	otherEvent := newOutboxEvent(otherTask.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, otherDocument, otherTask, otherEvent))
+
+	summaries, err := repo.ListDocuments(ctx, tenantID, 10)
+	require.NoError(t, err)
+	require.Len(t, summaries, 1)
+	require.Equal(t, document.ID, summaries[0].ID)
+	require.Equal(t, PipelineStatusReady, summaries[0].PipelineStatus)
+	require.Nil(t, summaries[0].ErrorMessage)
+
+	summaries, err = repo.ListDocuments(ctx, otherTenantID, 10)
+	require.NoError(t, err)
+	require.Len(t, summaries, 1)
+	require.Equal(t, otherTenantID, summaries[0].TenantID)
+	require.Equal(t, PipelineStatusProcessing, summaries[0].PipelineStatus)
+
+	summaries, err = repo.ListDocuments(ctx, tenantID, 0)
+	require.NoError(t, err)
+	require.Empty(t, summaries)
+
+	emptySummaries, err := repo.ListDocuments(ctx, uuid.New(), 10)
+	require.NoError(t, err)
+	require.Empty(t, emptySummaries)
+}
+
+func TestDeleteTerminalDocumentBlocksProcessingAndCascadesWhenReadyOrFailed(t *testing.T) {
+	repo := newPostgresRepository(t)
+	ctx := context.Background()
+	tenantID := insertActiveTenant(t)
+	otherTenantID := insertActiveTenant(t)
+
+	document := newPendingDocument(tenantID)
+	task := newQueuedTask(tenantID, document.ID)
+	event := newOutboxEvent(task.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, document, task, event))
+
+	_, err := repo.DeleteTerminalDocument(ctx, tenantID, uuid.New())
+	require.ErrorIs(t, err, ErrDocumentNotFound)
+
+	otherDocument := newPendingDocument(otherTenantID)
+	otherTask := newQueuedTask(otherTenantID, otherDocument.ID)
+	otherEvent := newOutboxEvent(otherTask.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, otherDocument, otherTask, otherEvent))
+
+	_, err = repo.DeleteTerminalDocument(ctx, tenantID, otherDocument.ID)
+	require.ErrorIs(t, err, ErrDocumentNotFound)
+	require.True(t, repositoryHasDocument(t, otherDocument.ID))
+
+	_, err = repo.DeleteTerminalDocument(ctx, tenantID, document.ID)
+	require.ErrorIs(t, err, ErrDocumentProcessing)
+	require.True(t, repositoryHasDocument(t, document.ID))
+	require.True(t, repositoryHasTask(t, task.ID))
+
+	completeTask(t, task.ID)
+	updateDocumentStatus(t, document.ID, DocumentStatusCompleted)
+
+	chunkTaskID := uuid.New()
+	_, err = testPool.Exec(ctx,
+		`INSERT INTO tasks (id, tenant_id, document_id, task_type, status, attempts) VALUES ($1, $2, $3, 'document.chunk', $4, 0)`,
+		chunkTaskID, tenantID, document.ID, TaskStatusQueued)
+	require.NoError(t, err)
+
+	_, err = repo.DeleteTerminalDocument(ctx, tenantID, document.ID)
+	require.ErrorIs(t, err, ErrDocumentProcessing)
+	require.True(t, repositoryHasDocument(t, document.ID))
+
+	failTask(t, chunkTaskID, "chunker error")
+
+	path, err := repo.DeleteTerminalDocument(ctx, tenantID, document.ID)
+	require.NoError(t, err)
+	require.Equal(t, document.StoragePath, path)
+	require.False(t, repositoryHasDocument(t, document.ID))
+	require.False(t, repositoryHasTask(t, task.ID))
+	require.False(t, repositoryHasTask(t, chunkTaskID))
+
+	readyDoc := newPendingDocument(tenantID)
+	readyTask := newQueuedTask(tenantID, readyDoc.ID)
+	readyEvent := newOutboxEvent(readyTask.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, readyDoc, readyTask, readyEvent))
+	completeTask(t, readyTask.ID)
+	updateDocumentStatus(t, readyDoc.ID, DocumentStatusCompleted)
+
+	readyChunkTaskID := uuid.New()
+	_, err = testPool.Exec(ctx,
+		`INSERT INTO tasks (id, tenant_id, document_id, task_type, status, attempts) VALUES ($1, $2, $3, 'document.chunk', $4, 0)`,
+		readyChunkTaskID, tenantID, readyDoc.ID, TaskStatusCompleted)
+	require.NoError(t, err)
+
+	readyEmbedTaskID := uuid.New()
+	_, err = testPool.Exec(ctx,
+		`INSERT INTO tasks (id, tenant_id, document_id, task_type, status, attempts) VALUES ($1, $2, $3, 'document.embed', $4, 0)`,
+		readyEmbedTaskID, tenantID, readyDoc.ID, TaskStatusCompleted)
+	require.NoError(t, err)
+
+	insertDocumentPage(t, readyDoc.ID, 1, "page")
+	insertDocumentChunk(t, readyDoc.ID, 0, "chunk")
+	insertDocumentEmbedding(t, readyDoc.ID, 0)
+
+	outboxID := uuid.New()
+	_, err = testPool.Exec(ctx,
+		`INSERT INTO outbox_events (id, task_id, event_type, payload, status, attempts) VALUES ($1, $2, 'document.chunk', '{}', 'pending', 0)`,
+		outboxID, readyChunkTaskID)
+	require.NoError(t, err)
+
+	path, err = repo.DeleteTerminalDocument(ctx, tenantID, readyDoc.ID)
+	require.NoError(t, err)
+	require.Equal(t, readyDoc.StoragePath, path)
+	require.False(t, repositoryHasDocument(t, readyDoc.ID))
+	require.False(t, repositoryHasTask(t, readyTask.ID))
+	require.False(t, repositoryHasTask(t, readyChunkTaskID))
+	require.False(t, repositoryHasTask(t, readyEmbedTaskID))
+
+	var outboxExists bool
+	require.NoError(t, testPool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM outbox_events WHERE id = $1)`, outboxID).Scan(&outboxExists))
+	require.False(t, outboxExists)
+
+	var pageExists bool
+	require.NoError(t, testPool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM document_pages WHERE document_id = $1)`, readyDoc.ID).Scan(&pageExists))
+	require.False(t, pageExists)
+
+	var chunkExists bool
+	require.NoError(t, testPool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM document_chunks WHERE document_id = $1)`, readyDoc.ID).Scan(&chunkExists))
+	require.False(t, chunkExists)
+
+	var embeddingExists bool
+	require.NoError(t, testPool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM document_embeddings WHERE document_id = $1)`, readyDoc.ID).Scan(&embeddingExists))
+	require.False(t, embeddingExists)
+}

@@ -42,15 +42,17 @@ The Compose environment is not inherited by host commands.
    docker compose -f deployments/docker/docker-compose.yml stop chunker
    ```
 
-4. Upload the PDF:
+4. Upload the PDF and capture the document ID:
 
    ```text
-   curl -i -X POST http://localhost:8080/upload -H "Authorization: Bearer $tenant_api_key" -F "file=@sample.pdf;type=application/pdf"
+   upload_response=$(curl -s -X POST http://localhost:8080/upload -H "Authorization: Bearer $tenant_api_key" -F "file=@sample.pdf;type=application/pdf")
+   document_id=$(echo "$upload_response" | python -c "import sys, json; print(json.load(sys.stdin)['document_id'])")
+   echo "$upload_response"
    ```
 
    The response must be `201` with document and process-task IDs and an initial `queued` status.
 
-5. Poll until the document and parser task are completed and the chunk task is queued:
+5. Poll until the document and parser task are completed and the chunk task is queued. While the chunker is stopped, query the document status:
 
    ```text
    docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT id, status, page_count, parser_version FROM documents ORDER BY created_at DESC LIMIT 1;"
@@ -59,6 +61,20 @@ The Compose environment is not inherited by host commands.
    ```
 
    The expected transient state is `documents.status = completed`, the parser task is `completed`, the `document.chunk` task is `queued`, and no chunk rows exist yet. The chunk outbox event may be `pending`, `processing`, or `published` while the worker is stopped.
+
+   Verify the same state through the API. `GET /documents/$document_id` should show `status = completed`, `pipeline_status = processing`, `stages.parse.status = completed`, `stages.chunk.status = queued`, and `stages.embed.status = pending`:
+
+   ```text
+   curl -s http://localhost:8080/documents/$document_id -H "Authorization: Bearer $tenant_api_key"
+   ```
+
+   Attempting to delete a processing document must return `409`:
+
+   ```text
+   curl -i -X DELETE http://localhost:8080/documents/$document_id -H "Authorization: Bearer $tenant_api_key"
+   ```
+
+   Expected: `409 Conflict` with body `{"error":"document_processing"}`.
 
 6. Start the chunker and wait for completion:
 
@@ -83,6 +99,18 @@ The Compose environment is not inherited by host commands.
    ```
 
    Expected: one `document.process` task `completed`, one `document.chunk` task `completed`, and one `document.embed` task `completed`.
+
+   Verify the final state through the API. `GET /documents/$document_id` should show `pipeline_status = ready` with matching `chunk_count` and `embedding_count`:
+
+   ```text
+   curl -s http://localhost:8080/documents/$document_id -H "Authorization: Bearer $tenant_api_key"
+   ```
+
+   List tenant documents:
+
+   ```text
+   curl -s "http://localhost:8080/documents?limit=10" -H "Authorization: Bearer $tenant_api_key"
+   ```
 
    Verify chunk and embedding alignment:
 
@@ -122,7 +150,16 @@ The Compose environment is not inherited by host commands.
 
    Expected: `200` with a non-null `answer` containing `[n]` markers and a `citations` array whose `id`, `document_id`, `filename`, `chunk_index`, and `content` match chunks of this tenant. `limit` defaults to `5`; values outside `1..10` return `400`. If no provider is configured, expect `503` with `{"error":"service_unavailable"}`; if the tenant has no completed embeddings, expect `200` with `{"answer":null,"citations":[]}`. Configure a compatible endpoint through the variables in [Configuration](configuration.md) before expecting a generated answer, and never commit a real key.
 
-10. (Optional) Verify key revocation: capture the key ID from the key creation response and revoke it; subsequent `/upload`, `/search`, or `/answer` calls must return `401 {"error":"unauthorized"}`:
+10. (Optional) Delete the terminal document and verify it is gone:
+
+    ```text
+    curl -i -X DELETE http://localhost:8080/documents/$document_id -H "Authorization: Bearer $tenant_api_key"
+    curl -s http://localhost:8080/documents/$document_id -H "Authorization: Bearer $tenant_api_key"
+    ```
+
+    Expected: `DELETE` returns `204 No Content`; the following `GET` returns `404 Not Found` with body `{"error":"document_not_found"}`.
+
+11. (Optional) Verify key revocation: capture the key ID from the key creation response and revoke it; subsequent `/upload`, `/search`, or `/answer` calls must return `401 {"error":"unauthorized"}`:
 
    ```text
    key_id=$(echo "$key_json" | python -c "import sys, json; print(json.load(sys.stdin)['id'])")
@@ -134,7 +171,7 @@ The Compose environment is not inherited by host commands.
      -d '{"query":"frase conocida del PDF","limit":5}'
    ```
 
-11. Inspect logs and run the post-completion idempotency smoke check:
+12. Inspect logs and run the post-completion idempotency smoke check:
 
    ```text
    docker compose -f deployments/docker/docker-compose.yml logs api parser chunker embedder search
@@ -146,7 +183,7 @@ The Compose environment is not inherited by host commands.
 
    The terminal chunk task, chunk rows, embed task, and embedding rows must remain unchanged after restart.
 
-12. Run the tests:
+13. Run the tests:
 
    ```text
    go test ./...
@@ -174,16 +211,26 @@ $keyJson = (curl.exe -s -X POST "http://localhost:8080/admin/tenants/$tenantId/k
   -d '{"name":"acceptance"}' | ConvertFrom-Json)
 $tenantApiKey = $keyJson.api_key
 docker compose -f deployments/docker/docker-compose.yml stop chunker
-curl.exe -i -X POST http://localhost:8080/upload -H "Authorization: Bearer $tenantApiKey" -F "file=@sample.pdf;type=application/pdf"
+$uploadResponse = (curl.exe -s -X POST http://localhost:8080/upload -H "Authorization: Bearer $tenantApiKey" -F "file=@sample.pdf;type=application/pdf" | ConvertFrom-Json)
+$documentId = $uploadResponse.document_id
+$documentId
 docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT id, task_type, status FROM tasks WHERE document_id = (SELECT id FROM documents ORDER BY created_at DESC LIMIT 1) ORDER BY created_at;"
+# While chunker is stopped, pipeline_status is processing and DELETE is rejected
+curl.exe -s http://localhost:8080/documents/$documentId -H "Authorization: Bearer $tenantApiKey"
+curl.exe -i -X DELETE http://localhost:8080/documents/$documentId -H "Authorization: Bearer $tenantApiKey"
 docker compose -f deployments/docker/docker-compose.yml start chunker
 docker compose -f deployments/docker/docker-compose.yml logs api parser chunker embedder search
 docker compose -f deployments/docker/docker-compose.yml restart embedder
+# After chunker and embedder finish, pipeline_status is ready
+curl.exe -s http://localhost:8080/documents/$documentId -H "Authorization: Bearer $tenantApiKey"
+curl.exe -s "http://localhost:8080/documents?limit=10" -H "Authorization: Bearer $tenantApiKey"
 $searchBody = '{"query":"known phrase from the PDF","limit":5}'
 curl.exe -i -X POST http://localhost:8080/search -H "Authorization: Bearer $tenantApiKey" -H "Content-Type: application/json" -d $searchBody
 $answerBody = '{"query":"known phrase from the PDF","limit":5}'
 curl.exe -i -X POST http://localhost:8080/answer -H "Authorization: Bearer $tenantApiKey" -H "Content-Type: application/json" -d $answerBody
-# Optional: revoke the key and verify 401
+# Optional: delete the document and verify 404, then revoke the key and verify 401
+# curl.exe -i -X DELETE "http://localhost:8080/documents/$documentId" -H "Authorization: Bearer $tenantApiKey"
+# curl.exe -s "http://localhost:8080/documents/$documentId" -H "Authorization: Bearer $tenantApiKey"
 # curl.exe -i -X DELETE "http://localhost:8080/admin/tenants/$tenantId/keys/$($keyJson.id)" -H "Authorization: Bearer $adminKey"
 go test ./...
 python -m pytest workers/parser/tests -q

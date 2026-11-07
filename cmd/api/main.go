@@ -15,6 +15,7 @@ import (
 	"ragorchestrator/internal/answer"
 	"ragorchestrator/internal/auth"
 	"ragorchestrator/internal/config"
+	"ragorchestrator/internal/documents"
 	httpapi "ragorchestrator/internal/http"
 	"ragorchestrator/internal/processing"
 	"ragorchestrator/internal/search"
@@ -100,11 +101,12 @@ func run() (runErr error) {
 	fileStorage := storage.NewLocalStorage(cfg.UploadDir)
 	service := upload.NewService(repo, fileStorage)
 	uploadHandler := auth.RequireTenant(repo, upload.NewHandler(service))
+	documentsHandler := auth.RequireTenant(repo, documents.NewHandler(repo, fileStorage))
 	searchHandler := auth.RequireTenant(repo, search.NewHandler(searchClient))
 	answerHandler := auth.RequireTenant(repo, answer.NewHandler(answerClient))
 	adminHandler := admin.NewHandler(repo, cfg.AdminAPIKey)
 	statusHandler := status.NewHandler(repo, publisher, searchClient)
-	handler := httpapi.NewRouter(uploadHandler, searchHandler, answerHandler, adminHandler, statusHandler)
+	handler := httpapi.NewRouter(uploadHandler, documentsHandler, searchHandler, answerHandler, adminHandler, statusHandler)
 
 	dispatcher, err := processing.NewDispatcher(repo, publisher, processing.Config{
 		PollInterval: cfg.OutboxPollInterval,

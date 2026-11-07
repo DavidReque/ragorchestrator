@@ -237,6 +237,7 @@ def test_test_script_includes_auth_and_admin_packages():
     test_script = (REPOSITORY_ROOT / "scripts/test.sh").read_text()
     assert "./internal/auth" in test_script
     assert "./internal/admin" in test_script
+    assert "./internal/documents" in test_script
 
 
 def test_search_manifests_do_not_embed_credentials():

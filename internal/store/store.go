@@ -9,11 +9,13 @@ import (
 )
 
 var (
-	ErrInvalidAPIKey  = errors.New("invalid api key")
-	ErrInactiveTenant = errors.New("inactive tenant")
-	ErrTenantConflict = errors.New("tenant slug conflict")
-	ErrTenantNotFound = errors.New("tenant not found")
-	ErrAPIKeyNotFound = errors.New("api key not found")
+	ErrInvalidAPIKey      = errors.New("invalid api key")
+	ErrInactiveTenant     = errors.New("inactive tenant")
+	ErrTenantConflict     = errors.New("tenant slug conflict")
+	ErrTenantNotFound     = errors.New("tenant not found")
+	ErrAPIKeyNotFound     = errors.New("api key not found")
+	ErrDocumentNotFound   = errors.New("document not found")
+	ErrDocumentProcessing = errors.New("document is still processing")
 )
 
 const (
@@ -27,6 +29,10 @@ const (
 	TaskStatusProcessing = "processing"
 	TaskStatusCompleted  = "completed"
 	TaskStatusFailed     = "failed"
+
+	PipelineStatusProcessing = "processing"
+	PipelineStatusReady      = "ready"
+	PipelineStatusFailed     = "failed"
 )
 
 type Tenant struct {
@@ -77,6 +83,94 @@ type OutboxMessage struct {
 	Attempts  int
 }
 
+// TaskStage captures the current state of a single document processing stage.
+type TaskStage struct {
+	TaskID       *uuid.UUID
+	Status       string
+	Attempts     int
+	ErrorMessage *string
+	UpdatedAt    *time.Time
+}
+
+// DocumentStages groups the three pipeline stages for a document.
+type DocumentStages struct {
+	Parse TaskStage
+	Chunk TaskStage
+	Embed TaskStage
+}
+
+// DefaultDocumentStages returns a DocumentStages value with every stage set to pending.
+func DefaultDocumentStages() DocumentStages {
+	pending := TaskStage{Status: TaskStatusPending}
+	return DocumentStages{Parse: pending, Chunk: pending, Embed: pending}
+}
+
+// DeriveDocumentPipeline computes the aggregate pipeline status and failure message
+// from the document status, optional document-level error, and the three stages.
+// Priority:
+//  1. Failed: document failed or any stage failed (document error wins, then parse, chunk, embed).
+//  2. Ready:  document completed and all three stages completed.
+//  3. Processing: everything else.
+func DeriveDocumentPipeline(docStatus string, docError *string, stages DocumentStages) (string, *string) {
+	if docStatus == DocumentStatusFailed {
+		return PipelineStatusFailed, docError
+	}
+
+	if stages.Parse.Status == TaskStatusFailed {
+		return PipelineStatusFailed, stages.Parse.ErrorMessage
+	}
+	if stages.Chunk.Status == TaskStatusFailed {
+		return PipelineStatusFailed, stages.Chunk.ErrorMessage
+	}
+	if stages.Embed.Status == TaskStatusFailed {
+		return PipelineStatusFailed, stages.Embed.ErrorMessage
+	}
+
+	if docStatus == DocumentStatusCompleted &&
+		stages.Parse.Status == TaskStatusCompleted &&
+		stages.Chunk.Status == TaskStatusCompleted &&
+		stages.Embed.Status == TaskStatusCompleted {
+		return PipelineStatusReady, nil
+	}
+
+	return PipelineStatusProcessing, nil
+}
+
+// DocumentSummary is a lightweight projection used by ListDocuments.
+type DocumentSummary struct {
+	ID               uuid.UUID
+	TenantID         uuid.UUID
+	OriginalFilename string
+	ContentType      string
+	Status           string
+	PipelineStatus   string
+	ErrorMessage     *string
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+}
+
+// DocumentDetail is the full document projection returned by GetDocument.
+type DocumentDetail struct {
+	ID               uuid.UUID
+	TenantID         uuid.UUID
+	OriginalFilename string
+	ContentType      string
+	SizeBytes        int64
+	ChecksumSHA256   string
+	StoragePath      string
+	Status           string
+	PipelineStatus   string
+	ErrorMessage     *string
+	ParserVersion    *string
+	PageCount        int
+	ChunkCount       int
+	EmbeddingCount   int
+	ProcessedAt      *time.Time
+	Stages           DocumentStages
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+}
+
 type TenantAuthenticator interface {
 	AuthenticateTenantKey(ctx context.Context, keyHash string) (Tenant, error)
 }
@@ -99,4 +193,11 @@ type OutboxRepository interface {
 	ClaimOutboxEvents(ctx context.Context, now time.Time, lease time.Duration, limit int) ([]OutboxMessage, error)
 	MarkOutboxPublished(ctx context.Context, eventID uuid.UUID, publishedAt time.Time) error
 	RescheduleOutboxEvent(ctx context.Context, eventID uuid.UUID, availableAt time.Time, lastError string) error
+}
+
+// DocumentRepository provides read and terminal-lifecycle operations for documents.
+type DocumentRepository interface {
+	GetDocument(ctx context.Context, tenantID, documentID uuid.UUID) (DocumentDetail, error)
+	ListDocuments(ctx context.Context, tenantID uuid.UUID, limit int) ([]DocumentSummary, error)
+	DeleteTerminalDocument(ctx context.Context, tenantID, documentID uuid.UUID) (string, error)
 }

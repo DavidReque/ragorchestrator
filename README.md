@@ -49,13 +49,14 @@ The system separates responsibilities into a Go API, a PDF parser worker, an ind
 - **Grounded answers**: `POST /answer` retrieves tenant chunks and asks the deployment's configured local or external LLM for an answer with verifiable source citations.
 - **At-least-once delivery**: the outbox dispatcher leases, publishes, retries, and reschedules events with exponential backoff.
 - **Idempotent retries**: duplicate process and chunk events do not create duplicate terminal work.
+- **Document status and lifecycle management**: `GET /documents` and `GET /documents/{document_id}` expose per-tenant pipeline status (`processing`, `ready`, `failed`) derived from the document and its `document.parse`, `document.chunk`, and `document.embed` tasks. `DELETE /documents/{document_id}` removes terminal documents and their stored file; active documents return `409 document_processing`.
 - **Local and Kubernetes deployment**: Docker Compose supports local development; Kubernetes manifests deploy the API and workers independently.
 
 ## Architecture
 
 ```mermaid
 flowchart TB
-    Client["Client<br/>POST /upload<br/>POST /search<br/>POST /answer"] --> API["Go API"]
+    Client["Client<br/>POST /upload<br/>GET /documents<br/>GET /documents/{id}<br/>DELETE /documents/{id}<br/>POST /search<br/>POST /answer"] --> API["Go API"]
     API --> Storage[("Shared PDF storage")]
     API --> DB[("PostgreSQL")]
     API --> Search["Search service"]
@@ -84,6 +85,27 @@ flowchart TB
 8. The client calls `POST /answer` with `Authorization: Bearer <tenant_api_key>`; the API delegates to the same private service, which retrieves tenant chunks and asks the deployment's configured local or external LLM for an answer with source citations.
 
 The upload responds with `201` after the database commit. It does not wait for RabbitMQ, parsing, chunking, or embedding. See [Architecture](docs/architecture.md) for state semantics and failure behavior.
+
+### Document Status and Deletion
+
+After uploading, query the document state and list tenant documents:
+
+```bash
+curl -s http://localhost:8080/documents/$document_id \
+  -H "Authorization: Bearer $tenant_api_key"
+
+curl -s "http://localhost:8080/documents?limit=20" \
+  -H "Authorization: Bearer $tenant_api_key"
+```
+
+`pipeline_status` is `processing` while any stage is active, `ready` when parsing, chunking, and embedding are all completed, and `failed` if the document or any stage fails. Terminal documents can be deleted:
+
+```bash
+curl -i -X DELETE http://localhost:8080/documents/$document_id \
+  -H "Authorization: Bearer $tenant_api_key"
+```
+
+`DELETE` returns `204 No Content` for ready or failed documents, and `409 {"error":"document_processing"}` while the pipeline is still active.
 
 ### Tenant Provisioning and Authentication
 
