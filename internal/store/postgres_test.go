@@ -598,6 +598,82 @@ func insertDocumentEmbedding(t *testing.T, documentID uuid.UUID, chunkIndex int)
 	require.NoError(t, err)
 }
 
+func failTaskWithAttempts(t *testing.T, taskID uuid.UUID, message string, attempts int) {
+	t.Helper()
+	_, err := testPool.Exec(context.Background(),
+		`UPDATE tasks SET status = $2, error_message = $3, attempts = $4, updated_at = NOW() WHERE id = $1`,
+		taskID, TaskStatusFailed, message, attempts)
+	require.NoError(t, err)
+}
+
+func updateDocumentStatusAndError(t *testing.T, documentID uuid.UUID, status, message string) {
+	t.Helper()
+	_, err := testPool.Exec(context.Background(),
+		`UPDATE documents SET status = $2, error_message = $3, updated_at = NOW() WHERE id = $1`,
+		documentID, status, message)
+	require.NoError(t, err)
+}
+
+func publishOutboxEvent(t *testing.T, eventID uuid.UUID) {
+	t.Helper()
+	_, err := testPool.Exec(context.Background(),
+		`UPDATE outbox_events SET status = 'published', published_at = NOW() WHERE id = $1`, eventID)
+	require.NoError(t, err)
+}
+
+func createTask(t *testing.T, tenantID, documentID uuid.UUID, taskType, status string, attempts int, payload string) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	_, err := testPool.Exec(context.Background(),
+		`INSERT INTO tasks (id, tenant_id, document_id, task_type, status, attempts, payload, queued_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, CASE WHEN $5 = 'queued' THEN NOW() ELSE NULL END)`,
+		id, tenantID, documentID, taskType, status, attempts, payload)
+	require.NoError(t, err)
+	return id
+}
+
+func createOutboxEvent(t *testing.T, taskID uuid.UUID, eventType, status string) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	publishedAt := "NULL"
+	if status == "published" {
+		publishedAt = "NOW()"
+	}
+	_, err := testPool.Exec(context.Background(),
+		fmt.Sprintf(`INSERT INTO outbox_events (id, task_id, event_type, payload, status, attempts, available_at, published_at)
+		 VALUES ($1, $2, $3, '{}', $4, 0, NOW(), %s)`, publishedAt),
+		id, taskID, eventType, status)
+	require.NoError(t, err)
+	return id
+}
+
+func assertOutboxForTask(t *testing.T, taskID uuid.UUID, eventType, expectedStatus string, expectedAttempts int, leaseExpected bool) {
+	t.Helper()
+	var status string
+	var attempts int
+	var publishedAt *time.Time
+	var lastError *string
+	var lockedUntil *time.Time
+	err := testPool.QueryRow(context.Background(),
+		`SELECT status, attempts, published_at, last_error, locked_until FROM outbox_events WHERE task_id = $1 AND event_type = $2`,
+		taskID, eventType).Scan(&status, &attempts, &publishedAt, &lastError, &lockedUntil)
+	require.NoError(t, err)
+	require.Equal(t, expectedStatus, status)
+	require.Equal(t, expectedAttempts, attempts)
+	require.Nil(t, publishedAt)
+	require.Nil(t, lastError)
+	require.Equal(t, leaseExpected, lockedUntil != nil)
+}
+
+func requireTaskPayload(t *testing.T, taskID uuid.UUID, expected string) {
+	t.Helper()
+	var payload string
+	err := testPool.QueryRow(context.Background(),
+		`SELECT payload::text FROM tasks WHERE id = $1`, taskID).Scan(&payload)
+	require.NoError(t, err)
+	require.JSONEq(t, expected, payload)
+}
+
 func updateDocumentStatus(t *testing.T, documentID uuid.UUID, status string) {
 	t.Helper()
 	_, err := testPool.Exec(context.Background(),
@@ -808,4 +884,146 @@ func TestDeleteTerminalDocumentBlocksProcessingAndCascadesWhenReadyOrFailed(t *t
 	require.NoError(t, testPool.QueryRow(ctx,
 		`SELECT EXISTS (SELECT 1 FROM document_embeddings WHERE document_id = $1)`, readyDoc.ID).Scan(&embeddingExists))
 	require.False(t, embeddingExists)
+}
+
+func TestRetryFailedDocumentAcrossStagesAndRejections(t *testing.T) {
+	repo := newPostgresRepository(t)
+	ctx := context.Background()
+	tenantID := insertActiveTenant(t)
+	otherTenantID := insertActiveTenant(t)
+
+	document := newPendingDocument(tenantID)
+	task := newQueuedTask(tenantID, document.ID)
+	event := newOutboxEvent(task.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, document, task, event))
+
+	_, err := repo.RetryFailedDocument(ctx, tenantID, uuid.New())
+	require.ErrorIs(t, err, ErrDocumentNotFound)
+
+	otherDocument := newPendingDocument(otherTenantID)
+	otherTask := newQueuedTask(otherTenantID, otherDocument.ID)
+	otherEvent := newOutboxEvent(otherTask.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, otherDocument, otherTask, otherEvent))
+	_, err = repo.RetryFailedDocument(ctx, tenantID, otherDocument.ID)
+	require.ErrorIs(t, err, ErrDocumentNotFound)
+
+	// Retry parse stage.
+	failTaskWithAttempts(t, task.ID, "corrupt", 3)
+	updateDocumentStatusAndError(t, document.ID, DocumentStatusFailed, "corrupt")
+	publishOutboxEvent(t, event.ID)
+
+	detail, err := repo.RetryFailedDocument(ctx, tenantID, document.ID)
+	require.NoError(t, err)
+	require.Equal(t, DocumentStatusPending, detail.Status)
+	require.Equal(t, PipelineStatusProcessing, detail.PipelineStatus)
+	require.Nil(t, detail.ErrorMessage)
+	require.Equal(t, TaskStatusQueued, detail.Stages.Parse.Status)
+	require.Equal(t, 0, detail.Stages.Parse.Attempts)
+	require.Nil(t, detail.Stages.Parse.ErrorMessage)
+	assertOutboxForTask(t, task.ID, "document.process", "pending", 0, false)
+
+	// Retry chunk stage.
+	completeTask(t, task.ID)
+	updateDocumentStatus(t, document.ID, DocumentStatusCompleted)
+	insertDocumentPage(t, document.ID, 1, "page one")
+
+	chunkTaskID := createTask(t, tenantID, document.ID, "document.chunk", TaskStatusFailed, 3, `{"chunk_size_chars":4000}`)
+	createOutboxEvent(t, chunkTaskID, "document.chunk", "published")
+
+	detail, err = repo.RetryFailedDocument(ctx, tenantID, document.ID)
+	require.NoError(t, err)
+	require.Equal(t, DocumentStatusCompleted, detail.Status)
+	require.Equal(t, PipelineStatusProcessing, detail.PipelineStatus)
+	require.Equal(t, 1, detail.PageCount)
+	require.Equal(t, TaskStatusCompleted, detail.Stages.Parse.Status)
+	require.Equal(t, TaskStatusQueued, detail.Stages.Chunk.Status)
+	require.Equal(t, 0, detail.Stages.Chunk.Attempts)
+	requireTaskPayload(t, chunkTaskID, `{"chunk_size_chars":4000}`)
+	assertOutboxForTask(t, chunkTaskID, "document.chunk", "pending", 0, false)
+
+	// Retry embed stage.
+	completeTask(t, chunkTaskID)
+	insertDocumentChunk(t, document.ID, 0, "chunk zero")
+
+	embedTaskID := createTask(t, tenantID, document.ID, "document.embed", TaskStatusFailed, 3, `{"model_name":"all-MiniLM-L6-v2"}`)
+	createOutboxEvent(t, embedTaskID, "document.embed", "published")
+
+	detail, err = repo.RetryFailedDocument(ctx, tenantID, document.ID)
+	require.NoError(t, err)
+	require.Equal(t, 1, detail.ChunkCount)
+	require.Equal(t, TaskStatusQueued, detail.Stages.Embed.Status)
+	require.Equal(t, 0, detail.Stages.Embed.Attempts)
+	requireTaskPayload(t, embedTaskID, `{"model_name":"all-MiniLM-L6-v2"}`)
+	assertOutboxForTask(t, embedTaskID, "document.embed", "pending", 0, false)
+
+	// Document is ready.
+	completeTask(t, embedTaskID)
+	insertDocumentEmbedding(t, document.ID, 0)
+
+	_, err = repo.RetryFailedDocument(ctx, tenantID, document.ID)
+	require.ErrorIs(t, err, ErrDocumentAlreadyReady)
+}
+
+func TestFailStaleProcessingTasksMarksTimedOutTasksAndParseDocuments(t *testing.T) {
+	repo := newPostgresRepository(t)
+	ctx := context.Background()
+	tenantID := insertActiveTenant(t)
+	now := time.Now().UTC()
+
+	doc1 := newPendingDocument(tenantID)
+	task1 := newQueuedTask(tenantID, doc1.ID)
+	event1 := newOutboxEvent(task1.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, doc1, task1, event1))
+	_, err := testPool.Exec(ctx,
+		`UPDATE tasks SET status = 'processing', updated_at = $2 WHERE id = $1`,
+		task1.ID, now.Add(-10*time.Minute))
+	require.NoError(t, err)
+	_, err = testPool.Exec(ctx,
+		`UPDATE documents SET status = 'processing' WHERE id = $1`, doc1.ID)
+	require.NoError(t, err)
+
+	doc2 := newPendingDocument(tenantID)
+	task2 := newQueuedTask(tenantID, doc2.ID)
+	event2 := newOutboxEvent(task2.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, doc2, task2, event2))
+	completeTask(t, task2.ID)
+	updateDocumentStatus(t, doc2.ID, DocumentStatusCompleted)
+	chunkTaskID := createTask(t, tenantID, doc2.ID, "document.chunk", TaskStatusProcessing, 0, `{}`)
+	_, err = testPool.Exec(ctx,
+		`UPDATE tasks SET updated_at = $2 WHERE id = $1`,
+		chunkTaskID, now.Add(-10*time.Minute))
+	require.NoError(t, err)
+
+	doc3 := newPendingDocument(tenantID)
+	task3 := newQueuedTask(tenantID, doc3.ID)
+	event3 := newOutboxEvent(task3.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, doc3, task3, event3))
+	_, err = testPool.Exec(ctx,
+		`UPDATE tasks SET status = 'processing', updated_at = $2 WHERE id = $1`,
+		task3.ID, now.Add(-1*time.Minute))
+	require.NoError(t, err)
+
+	count, err := repo.FailStaleProcessingTasks(ctx, now.Add(-5*time.Minute), now, 10)
+	require.NoError(t, err)
+	require.Equal(t, 2, count)
+
+	detail1, err := repo.GetDocument(ctx, tenantID, doc1.ID)
+	require.NoError(t, err)
+	require.Equal(t, DocumentStatusFailed, detail1.Status)
+	require.Equal(t, PipelineStatusFailed, detail1.PipelineStatus)
+	require.NotNil(t, detail1.ErrorMessage)
+	require.Equal(t, StaleTaskErrorMessage, *detail1.ErrorMessage)
+	require.Equal(t, TaskStatusFailed, detail1.Stages.Parse.Status)
+
+	detail2, err := repo.GetDocument(ctx, tenantID, doc2.ID)
+	require.NoError(t, err)
+	require.Equal(t, DocumentStatusCompleted, detail2.Status)
+	require.Equal(t, PipelineStatusFailed, detail2.PipelineStatus)
+	require.NotNil(t, detail2.ErrorMessage)
+	require.Equal(t, StaleTaskErrorMessage, *detail2.ErrorMessage)
+	require.Equal(t, TaskStatusFailed, detail2.Stages.Chunk.Status)
+
+	detail3, err := repo.GetDocument(ctx, tenantID, doc3.ID)
+	require.NoError(t, err)
+	require.Equal(t, PipelineStatusProcessing, detail3.PipelineStatus)
 }

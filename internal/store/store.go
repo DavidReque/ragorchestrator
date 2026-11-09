@@ -9,13 +9,14 @@ import (
 )
 
 var (
-	ErrInvalidAPIKey      = errors.New("invalid api key")
-	ErrInactiveTenant     = errors.New("inactive tenant")
-	ErrTenantConflict     = errors.New("tenant slug conflict")
-	ErrTenantNotFound     = errors.New("tenant not found")
-	ErrAPIKeyNotFound     = errors.New("api key not found")
-	ErrDocumentNotFound   = errors.New("document not found")
-	ErrDocumentProcessing = errors.New("document is still processing")
+	ErrInvalidAPIKey        = errors.New("invalid api key")
+	ErrInactiveTenant       = errors.New("inactive tenant")
+	ErrTenantConflict       = errors.New("tenant slug conflict")
+	ErrTenantNotFound       = errors.New("tenant not found")
+	ErrAPIKeyNotFound       = errors.New("api key not found")
+	ErrDocumentNotFound     = errors.New("document not found")
+	ErrDocumentProcessing   = errors.New("document is still processing")
+	ErrDocumentAlreadyReady = errors.New("document is already ready")
 )
 
 const (
@@ -33,6 +34,8 @@ const (
 	PipelineStatusProcessing = "processing"
 	PipelineStatusReady      = "ready"
 	PipelineStatusFailed     = "failed"
+
+	StaleTaskErrorMessage = "task processing timed out"
 )
 
 type Tenant struct {
@@ -193,6 +196,7 @@ type OutboxRepository interface {
 	ClaimOutboxEvents(ctx context.Context, now time.Time, lease time.Duration, limit int) ([]OutboxMessage, error)
 	MarkOutboxPublished(ctx context.Context, eventID uuid.UUID, publishedAt time.Time) error
 	RescheduleOutboxEvent(ctx context.Context, eventID uuid.UUID, availableAt time.Time, lastError string) error
+	FailStaleProcessingTasks(ctx context.Context, staleBefore time.Time, now time.Time, limit int) (int, error)
 }
 
 // DocumentRepository provides read and terminal-lifecycle operations for documents.
@@ -200,4 +204,5 @@ type DocumentRepository interface {
 	GetDocument(ctx context.Context, tenantID, documentID uuid.UUID) (DocumentDetail, error)
 	ListDocuments(ctx context.Context, tenantID uuid.UUID, limit int) ([]DocumentSummary, error)
 	DeleteTerminalDocument(ctx context.Context, tenantID, documentID uuid.UUID) (string, error)
+	RetryFailedDocument(ctx context.Context, tenantID, documentID uuid.UUID) (DocumentDetail, error)
 }

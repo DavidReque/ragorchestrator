@@ -46,6 +46,7 @@ func TestNewRouterDelegatesFeatureRoutes(t *testing.T) {
 		{name: "list documents", method: stdhttp.MethodGet, path: "/documents", wantStatus: stdhttp.StatusOK},
 		{name: "get document", method: stdhttp.MethodGet, path: "/documents/c2c29569-3678-47c6-80dc-b84bc8bdf094", wantStatus: stdhttp.StatusOK},
 		{name: "delete document", method: stdhttp.MethodDelete, path: "/documents/c2c29569-3678-47c6-80dc-b84bc8bdf094", wantStatus: stdhttp.StatusOK},
+		{name: "retry document", method: stdhttp.MethodPost, path: "/documents/c2c29569-3678-47c6-80dc-b84bc8bdf094/retry", wantStatus: stdhttp.StatusOK},
 		{name: "search", method: stdhttp.MethodPost, path: "/search", wantStatus: stdhttp.StatusOK},
 		{name: "answer", method: stdhttp.MethodPost, path: "/answer", wantStatus: stdhttp.StatusOK},
 		{name: "admin tenants", method: stdhttp.MethodPost, path: "/admin/tenants", wantStatus: stdhttp.StatusCreated},
@@ -63,7 +64,7 @@ func TestNewRouterDelegatesFeatureRoutes(t *testing.T) {
 		})
 	}
 	require.Equal(t, 1, uploadCalls)
-	require.Equal(t, 3, documentsCalls)
+	require.Equal(t, 4, documentsCalls)
 	require.Equal(t, 1, searchCalls)
 	require.Equal(t, 1, answerCalls)
 	require.Equal(t, 1, adminCalls)

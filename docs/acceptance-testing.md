@@ -126,7 +126,20 @@ The Compose environment is not inherited by host commands.
 
    Expected: equal chunk and embedding counts, `dim_384_count` equals both counts.
 
-8. Verify semantic search after the embedding task is completed:
+8. Verify retry behavior:
+
+    A ready document cannot be retried:
+
+    ```text
+    curl -i -X POST http://localhost:8080/documents/$document_id/retry \
+      -H "Authorization: Bearer $tenant_api_key"
+    ```
+
+    Expected: `409 Conflict` with body `{"error":"document_already_ready"}`.
+
+    If a document is failed, `POST /documents/$document_id/retry` re-queues the failed stage. Query the document after retrying to confirm `pipeline_status` returns to `processing` and the failed stage shows `status = queued` with `attempts = 0`.
+
+9. Verify semantic search after the embedding task is completed:
 
    ```text
    curl -i -X POST http://localhost:8080/search \
@@ -139,7 +152,7 @@ The Compose environment is not inherited by host commands.
 
    Before embeddings complete, a valid request returns `200` with `{"results":[]}`. An invalid `X-Tenant-ID` or body returns `400` with `{"error":"bad_request"}`. HNSW ranking is approximate, so do not assert an exact global ordering for a large corpus.
 
-9. Verify grounded answers after configuring a compatible local or external provider:
+10. Verify grounded answers after configuring a compatible local or external provider:
 
    ```text
    curl -i -X POST http://localhost:8080/answer \
@@ -150,7 +163,7 @@ The Compose environment is not inherited by host commands.
 
    Expected: `200` with a non-null `answer` containing `[n]` markers and a `citations` array whose `id`, `document_id`, `filename`, `chunk_index`, and `content` match chunks of this tenant. `limit` defaults to `5`; values outside `1..10` return `400`. If no provider is configured, expect `503` with `{"error":"service_unavailable"}`; if the tenant has no completed embeddings, expect `200` with `{"answer":null,"citations":[]}`. Configure a compatible endpoint through the variables in [Configuration](configuration.md) before expecting a generated answer, and never commit a real key.
 
-10. (Optional) Delete the terminal document and verify it is gone:
+11. (Optional) Delete the terminal document and verify it is gone:
 
     ```text
     curl -i -X DELETE http://localhost:8080/documents/$document_id -H "Authorization: Bearer $tenant_api_key"
@@ -159,7 +172,7 @@ The Compose environment is not inherited by host commands.
 
     Expected: `DELETE` returns `204 No Content`; the following `GET` returns `404 Not Found` with body `{"error":"document_not_found"}`.
 
-11. (Optional) Verify key revocation: capture the key ID from the key creation response and revoke it; subsequent `/upload`, `/search`, or `/answer` calls must return `401 {"error":"unauthorized"}`:
+12. (Optional) Verify key revocation: capture the key ID from the key creation response and revoke it; subsequent `/upload`, `/search`, or `/answer` calls must return `401 {"error":"unauthorized"}`:
 
    ```text
    key_id=$(echo "$key_json" | python -c "import sys, json; print(json.load(sys.stdin)['id'])")
@@ -171,7 +184,7 @@ The Compose environment is not inherited by host commands.
      -d '{"query":"frase conocida del PDF","limit":5}'
    ```
 
-12. Inspect logs and run the post-completion idempotency smoke check:
+13. Inspect logs and run the post-completion idempotency smoke check:
 
    ```text
    docker compose -f deployments/docker/docker-compose.yml logs api parser chunker embedder search
@@ -183,7 +196,7 @@ The Compose environment is not inherited by host commands.
 
    The terminal chunk task, chunk rows, embed task, and embedding rows must remain unchanged after restart.
 
-13. Run the tests:
+14. Run the tests:
 
    ```text
    go test ./...

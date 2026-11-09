@@ -28,6 +28,7 @@ var environmentVariables = []string{
 	"OUTBOX_BATCH_SIZE",
 	"OUTBOX_LEASE",
 	"ADMIN_API_KEY",
+	"TASK_PROCESSING_TIMEOUT",
 }
 
 func clearConfigEnvironment(t *testing.T) {
@@ -66,6 +67,7 @@ func TestLoadUsesDefaults(t *testing.T) {
 	require.Equal(t, "http://search:8090", cfg.SearchServiceURL)
 	require.Equal(t, 15*time.Second, cfg.SearchServiceTimeout)
 	require.Equal(t, 60*time.Second, cfg.AnswerServiceTimeout)
+	require.Equal(t, 5*time.Minute, cfg.TaskProcessingTimeout)
 	require.Equal(t, time.Second, cfg.OutboxPollInterval)
 	require.Equal(t, 10, cfg.OutboxBatchSize)
 	require.Equal(t, 30*time.Second, cfg.OutboxLease)
@@ -184,6 +186,19 @@ func TestLoadRejectsInvalidAnswerServiceTimeout(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsInvalidTaskProcessingTimeout(t *testing.T) {
+	for _, value := range []string{"not-a-duration", "0", "-1s"} {
+		t.Run(value, func(t *testing.T) {
+			clearConfigEnvironment(t)
+			t.Setenv("TASK_PROCESSING_TIMEOUT", value)
+
+			_, err := Load()
+			require.Error(t, err)
+			require.ErrorContains(t, err, "TASK_PROCESSING_TIMEOUT")
+		})
+	}
+}
+
 func TestLoadUsesOverridesOutboxSettings(t *testing.T) {
 	clearConfigEnvironment(t)
 	t.Setenv("OUTBOX_POLL_INTERVAL", "250ms")
@@ -211,6 +226,7 @@ func TestLoadUsesEnvironmentOverrides(t *testing.T) {
 		"SEARCH_SERVICE_URL":         "http://search:9000",
 		"SEARCH_SERVICE_TIMEOUT":     "3s",
 		"ANSWER_SERVICE_TIMEOUT":     "20s",
+		"TASK_PROCESSING_TIMEOUT":    "2m",
 		"UPLOAD_DIR":                 "/tmp/uploads",
 		"MAX_UPLOAD_BYTES":           "1024",
 		"OUTBOX_POLL_INTERVAL":       "250ms",
@@ -224,24 +240,25 @@ func TestLoadUsesEnvironmentOverrides(t *testing.T) {
 	cfg, err := Load()
 	require.NoError(t, err)
 	require.Equal(t, Config{
-		HTTPAddr:             "127.0.0.1:9000",
-		DatabaseURL:          "postgres://db",
-		RabbitMQURL:          "amqp://broker",
-		RabbitMQExchange:     "documents",
-		RabbitMQQueue:        "processing",
-		RabbitMQKey:          "document.created",
-		RabbitMQChunkQueue:   "document-chunking",
-		RabbitMQChunkKey:     "document.chunk",
-		RabbitMQEmbedQueue:   "embedding-test",
-		RabbitMQEmbedKey:     "document.embed.test",
-		SearchServiceURL:     "http://search:9000",
-		SearchServiceTimeout: 3 * time.Second,
-		AnswerServiceTimeout: 20 * time.Second,
-		UploadDir:            "/tmp/uploads",
-		MaxUploadBytes:       1024,
-		OutboxPollInterval:   250 * time.Millisecond,
-		OutboxBatchSize:      25,
-		OutboxLease:          45 * time.Second,
-		AdminAPIKey:          "admin-key-override",
+		HTTPAddr:              "127.0.0.1:9000",
+		DatabaseURL:           "postgres://db",
+		RabbitMQURL:           "amqp://broker",
+		RabbitMQExchange:      "documents",
+		RabbitMQQueue:         "processing",
+		RabbitMQKey:           "document.created",
+		RabbitMQChunkQueue:    "document-chunking",
+		RabbitMQChunkKey:      "document.chunk",
+		RabbitMQEmbedQueue:    "embedding-test",
+		RabbitMQEmbedKey:      "document.embed.test",
+		SearchServiceURL:      "http://search:9000",
+		SearchServiceTimeout:  3 * time.Second,
+		AnswerServiceTimeout:  20 * time.Second,
+		TaskProcessingTimeout: 2 * time.Minute,
+		UploadDir:             "/tmp/uploads",
+		MaxUploadBytes:        1024,
+		OutboxPollInterval:    250 * time.Millisecond,
+		OutboxBatchSize:       25,
+		OutboxLease:           45 * time.Second,
+		AdminAPIKey:           "admin-key-override",
 	}, cfg)
 }

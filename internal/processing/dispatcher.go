@@ -12,17 +12,19 @@ import (
 )
 
 const (
-	maxErrorMessageRunes = 1024 // Maximum number of runes to store in the error message field of the outbox event. This limit is set to prevent excessively long error messages from being stored, which could lead to performance issues or storage constraints. By bounding the error message length, we ensure that only relevant and concise information is retained for debugging and analysis purposes.
+	maxErrorMessageRunes         = 1024 // Maximum number of runes to store in the error message field of the outbox event. This limit is set to prevent excessively long error messages from being stored, which could lead to performance issues or storage constraints. By bounding the error message length, we ensure that only relevant and concise information is retained for debugging and analysis purposes.
+	defaultTaskProcessingTimeout = 5 * time.Minute
 )
 
 type Config struct {
-	PollInterval time.Duration
-	BatchSize    int
-	Lease        time.Duration
-	RetryBase    time.Duration
-	RetryMax     time.Duration
-	Clock        func() time.Time
-	Logger       *log.Logger
+	PollInterval          time.Duration
+	BatchSize             int
+	Lease                 time.Duration
+	RetryBase             time.Duration
+	RetryMax              time.Duration
+	TaskProcessingTimeout time.Duration
+	Clock                 func() time.Time
+	Logger                *log.Logger
 }
 
 type Dispatcher struct {
@@ -52,6 +54,12 @@ func NewDispatcher(repo store.OutboxRepository, publisher Publisher, cfg Config)
 	}
 	if cfg.RetryMax < cfg.RetryBase {
 		return nil, errors.New("outbox retry max must be at least retry base")
+	}
+	if cfg.TaskProcessingTimeout < 0 {
+		return nil, errors.New("outbox task processing timeout must be greater than zero")
+	}
+	if cfg.TaskProcessingTimeout == 0 {
+		cfg.TaskProcessingTimeout = defaultTaskProcessingTimeout
 	}
 	if cfg.Clock == nil {
 		return nil, errors.New("outbox clock is required")
@@ -91,12 +99,14 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 }
 
 func (d *Dispatcher) dispatchBatch(ctx context.Context, now time.Time) error {
+	_, staleErr := d.repo.FailStaleProcessingTasks(ctx, now.Add(-d.cfg.TaskProcessingTimeout), now, d.cfg.BatchSize)
+
 	messages, err := d.repo.ClaimOutboxEvents(ctx, now, d.cfg.Lease, d.cfg.BatchSize)
 	if err != nil {
-		return err
+		return firstError(staleErr, err)
 	}
 
-	var firstErr error
+	firstErr := staleErr
 	for _, message := range messages {
 		var publishErr error
 		switch message.EventType {

@@ -49,14 +49,15 @@ The system separates responsibilities into a Go API, a PDF parser worker, an ind
 - **Grounded answers**: `POST /answer` retrieves tenant chunks and asks the deployment's configured local or external LLM for an answer with verifiable source citations.
 - **At-least-once delivery**: the outbox dispatcher leases, publishes, retries, and reschedules events with exponential backoff.
 - **Idempotent retries**: duplicate process and chunk events do not create duplicate terminal work.
-- **Document status and lifecycle management**: `GET /documents` and `GET /documents/{document_id}` expose per-tenant pipeline status (`processing`, `ready`, `failed`) derived from the document and its `document.parse`, `document.chunk`, and `document.embed` tasks. `DELETE /documents/{document_id}` removes terminal documents and their stored file; active documents return `409 document_processing`.
+- **Document status, retry, and lifecycle management**: `GET /documents` and `GET /documents/{document_id}` expose per-tenant pipeline status (`processing`, `ready`, `failed`) derived from the document and its `document.parse`, `document.chunk`, and `document.embed` tasks. `POST /documents/{document_id}/retry` re-queues the failed stage (parse, chunk, or embed) for a failed document. `DELETE /documents/{document_id}` removes terminal documents and their stored file; active documents return `409 document_processing`.
+- **Stale task timeout recovery**: the outbox dispatcher marks tasks stuck in `processing` longer than `TASK_PROCESSING_TIMEOUT` as failed, so they can be retried through the API.
 - **Local and Kubernetes deployment**: Docker Compose supports local development; Kubernetes manifests deploy the API and workers independently.
 
 ## Architecture
 
 ```mermaid
 flowchart TB
-    Client["Client<br/>POST /upload<br/>GET /documents<br/>GET /documents/{id}<br/>DELETE /documents/{id}<br/>POST /search<br/>POST /answer"] --> API["Go API"]
+    Client["Client<br/>POST /upload<br/>GET /documents<br/>GET /documents/{id}<br/>POST /documents/{id}/retry<br/>DELETE /documents/{id}<br/>POST /search<br/>POST /answer"] --> API["Go API"]
     API --> Storage[("Shared PDF storage")]
     API --> DB[("PostgreSQL")]
     API --> Search["Search service"]
@@ -86,7 +87,7 @@ flowchart TB
 
 The upload responds with `201` after the database commit. It does not wait for RabbitMQ, parsing, chunking, or embedding. See [Architecture](docs/architecture.md) for state semantics and failure behavior.
 
-### Document Status and Deletion
+### Document Status, Retry, and Deletion
 
 After uploading, query the document state and list tenant documents:
 
@@ -98,7 +99,18 @@ curl -s "http://localhost:8080/documents?limit=20" \
   -H "Authorization: Bearer $tenant_api_key"
 ```
 
-`pipeline_status` is `processing` while any stage is active, `ready` when parsing, chunking, and embedding are all completed, and `failed` if the document or any stage fails. Terminal documents can be deleted:
+`pipeline_status` is `processing` while any stage is active, `ready` when parsing, chunking, and embedding are all completed, and `failed` if the document or any stage fails.
+
+A failed document can be retried:
+
+```bash
+curl -i -X POST http://localhost:8080/documents/$document_id/retry \
+  -H "Authorization: Bearer $tenant_api_key"
+```
+
+`POST /documents/{document_id}/retry` returns `200 OK` with the updated document detail and re-queues the failed stage. It returns `404 {"error":"document_not_found"}` if the document does not belong to the tenant, `409 {"error":"document_processing"}` while the pipeline is still active, and `409 {"error":"document_already_ready"}` if the document is already ready.
+
+Terminal documents can be deleted:
 
 ```bash
 curl -i -X DELETE http://localhost:8080/documents/$document_id \
@@ -123,7 +135,7 @@ curl -X POST http://localhost:8080/admin/tenants/$tenant_id/keys \
   -d '{"name":"default"}'
 ```
 
-All public endpoints (`/upload`, `/search`, `/answer`) require `Authorization: Bearer <tenant_api_key>`. The optional `X-Tenant-ID` header must match the tenant associated with the bearer key if it is provided.
+All public endpoints (`/upload`, `/documents/*`, `/search`, `/answer`) require `Authorization: Bearer <tenant_api_key>`. The optional `X-Tenant-ID` header must match the tenant associated with the bearer key if it is provided.
 
 ### Semantic Search
 

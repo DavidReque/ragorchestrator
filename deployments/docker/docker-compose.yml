@@ -77,6 +77,7 @@ services:
       OUTBOX_POLL_INTERVAL: 1s
       OUTBOX_BATCH_SIZE: "10"
       OUTBOX_LEASE: 30s
+      TASK_PROCESSING_TIMEOUT: 5m
     ports:
       - "8080:8080"
     volumes:

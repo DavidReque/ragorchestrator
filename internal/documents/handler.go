@@ -36,6 +36,7 @@ func NewHandler(repo store.DocumentRepository, fileStorage storage.Storage) http
 	mux.HandleFunc("GET /documents", h.handleListDocuments)
 	mux.HandleFunc("GET /documents/{document_id}", h.handleGetDocument)
 	mux.HandleFunc("DELETE /documents/{document_id}", h.handleDeleteDocument)
+	mux.HandleFunc("POST /documents/{document_id}/retry", h.handleRetryDocument)
 	return mux
 }
 
@@ -119,7 +120,11 @@ func (h *handler) handleGetDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, documentDetailResponse{
+	writeDocumentDetail(w, http.StatusOK, detail)
+}
+
+func writeDocumentDetail(w http.ResponseWriter, status int, detail store.DocumentDetail) {
+	writeJSON(w, status, documentDetailResponse{
 		ID:             detail.ID.String(),
 		Filename:       detail.OriginalFilename,
 		ContentType:    detail.ContentType,
@@ -197,6 +202,38 @@ func (h *handler) handleDeleteDocument(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleRetryDocument handles the retry of a failed document processing.
+func (h *handler) handleRetryDocument(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := auth.TenantIDFromContext(r.Context())
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	documentID, err := uuid.Parse(r.PathValue("document_id"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "bad_request")
+		return
+	}
+
+	detail, err := h.repo.RetryFailedDocument(r.Context(), tenantID, documentID)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrDocumentNotFound):
+			writeJSONError(w, http.StatusNotFound, "document_not_found")
+		case errors.Is(err, store.ErrDocumentProcessing):
+			writeJSONError(w, http.StatusConflict, "document_processing")
+		case errors.Is(err, store.ErrDocumentAlreadyReady):
+			writeJSONError(w, http.StatusConflict, "document_already_ready")
+		default:
+			writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable")
+		}
+		return
+	}
+
+	writeDocumentDetail(w, http.StatusOK, detail)
 }
 
 func writeJSONError(w http.ResponseWriter, status int, message string) {

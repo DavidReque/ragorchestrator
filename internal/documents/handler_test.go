@@ -26,10 +26,12 @@ type fakeDocumentRepository struct {
 	listDocumentsFunc      func(ctx context.Context, tenantID uuid.UUID, limit int) ([]store.DocumentSummary, error)
 	getDocumentFunc        func(ctx context.Context, tenantID, documentID uuid.UUID) (store.DocumentDetail, error)
 	deleteTerminalDocument func(ctx context.Context, tenantID, documentID uuid.UUID) (string, error)
+	retryFailedDocument    func(ctx context.Context, tenantID, documentID uuid.UUID) (store.DocumentDetail, error)
 
 	listCalls   []listCall
 	getCalls    []getCall
 	deleteCalls []deleteCall
+	retryCalls  []getCall
 }
 
 type listCall struct {
@@ -73,6 +75,14 @@ func (r *fakeDocumentRepository) DeleteTerminalDocument(ctx context.Context, ten
 	return "", nil
 }
 
+func (r *fakeDocumentRepository) RetryFailedDocument(ctx context.Context, tenantID, documentID uuid.UUID) (store.DocumentDetail, error) {
+	r.retryCalls = append(r.retryCalls, getCall{tenantID: tenantID, documentID: documentID})
+	if r.retryFailedDocument != nil {
+		return r.retryFailedDocument(ctx, tenantID, documentID)
+	}
+	return store.DocumentDetail{}, errors.New("not implemented")
+}
+
 type fakeStorage struct {
 	deleteErr    error
 	deletedPaths []string
@@ -114,6 +124,7 @@ func TestDocumentsHandlerRejectsUnauthenticatedRequests(t *testing.T) {
 		{name: "list documents", method: http.MethodGet, target: "/documents"},
 		{name: "get document", method: http.MethodGet, target: "/documents/" + uuid.NewString()},
 		{name: "delete document", method: http.MethodDelete, target: "/documents/" + uuid.NewString()},
+		{name: "retry document", method: http.MethodPost, target: "/documents/" + uuid.NewString() + "/retry"},
 	}
 
 	for _, tc := range tests {
@@ -487,4 +498,138 @@ func TestDeleteDocumentIgnoresStorageErrorAfterDBDeletion(t *testing.T) {
 
 	require.Equal(t, http.StatusNoContent, response.Code)
 	require.Empty(t, response.Body.String())
+}
+
+func TestRetryDocumentRejectsInvalidUUID(t *testing.T) {
+	repo := &fakeDocumentRepository{}
+	handler := NewHandler(repo, &fakeStorage{})
+	req := newDocumentsRequest(t, http.MethodPost, "/documents/not-a-uuid/retry", testTenantID)
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, req)
+
+	require.Equal(t, http.StatusBadRequest, response.Code)
+	requireJSONResponse(t, response)
+	require.JSONEq(t, `{"error":"bad_request"}`, response.Body.String())
+	require.Empty(t, repo.retryCalls)
+}
+
+func TestRetryDocumentReturnsNotFound(t *testing.T) {
+	repo := &fakeDocumentRepository{
+		retryFailedDocument: func(_ context.Context, _ uuid.UUID, _ uuid.UUID) (store.DocumentDetail, error) {
+			return store.DocumentDetail{}, store.ErrDocumentNotFound
+		},
+	}
+	handler := NewHandler(repo, &fakeStorage{})
+	req := newDocumentsRequest(t, http.MethodPost, "/documents/"+uuid.NewString()+"/retry", testTenantID)
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, req)
+
+	require.Equal(t, http.StatusNotFound, response.Code)
+	requireJSONResponse(t, response)
+	require.JSONEq(t, `{"error":"document_not_found"}`, response.Body.String())
+}
+
+func TestRetryDocumentReturnsProcessing(t *testing.T) {
+	repo := &fakeDocumentRepository{
+		retryFailedDocument: func(_ context.Context, _ uuid.UUID, _ uuid.UUID) (store.DocumentDetail, error) {
+			return store.DocumentDetail{}, store.ErrDocumentProcessing
+		},
+	}
+	handler := NewHandler(repo, &fakeStorage{})
+	req := newDocumentsRequest(t, http.MethodPost, "/documents/"+uuid.NewString()+"/retry", testTenantID)
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, req)
+
+	require.Equal(t, http.StatusConflict, response.Code)
+	requireJSONResponse(t, response)
+	require.JSONEq(t, `{"error":"document_processing"}`, response.Body.String())
+}
+
+func TestRetryDocumentReturnsAlreadyReady(t *testing.T) {
+	repo := &fakeDocumentRepository{
+		retryFailedDocument: func(_ context.Context, _ uuid.UUID, _ uuid.UUID) (store.DocumentDetail, error) {
+			return store.DocumentDetail{}, store.ErrDocumentAlreadyReady
+		},
+	}
+	handler := NewHandler(repo, &fakeStorage{})
+	req := newDocumentsRequest(t, http.MethodPost, "/documents/"+uuid.NewString()+"/retry", testTenantID)
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, req)
+
+	require.Equal(t, http.StatusConflict, response.Code)
+	requireJSONResponse(t, response)
+	require.JSONEq(t, `{"error":"document_already_ready"}`, response.Body.String())
+}
+
+func TestRetryDocumentReturnsServiceUnavailableOnRepositoryError(t *testing.T) {
+	repo := &fakeDocumentRepository{
+		retryFailedDocument: func(_ context.Context, _ uuid.UUID, _ uuid.UUID) (store.DocumentDetail, error) {
+			return store.DocumentDetail{}, errors.New("database down")
+		},
+	}
+	handler := NewHandler(repo, &fakeStorage{})
+	req := newDocumentsRequest(t, http.MethodPost, "/documents/"+uuid.NewString()+"/retry", testTenantID)
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, req)
+
+	require.Equal(t, http.StatusServiceUnavailable, response.Code)
+	requireJSONResponse(t, response)
+	require.JSONEq(t, `{"error":"service_unavailable"}`, response.Body.String())
+}
+
+func TestRetryDocumentReturnsUpdatedDetail(t *testing.T) {
+	docID := uuid.MustParse("88888888-8888-8888-8888-888888888888")
+	taskID := uuid.MustParse("99999999-9999-9999-9999-999999999999")
+	updatedAt := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+
+	repo := &fakeDocumentRepository{
+		retryFailedDocument: func(_ context.Context, tenantID, documentID uuid.UUID) (store.DocumentDetail, error) {
+			require.Equal(t, testTenantID, tenantID)
+			require.Equal(t, docID, documentID)
+			return store.DocumentDetail{
+				ID:               docID,
+				TenantID:         testTenantID,
+				OriginalFilename: "report.pdf",
+				ContentType:      "application/pdf",
+				Status:           store.DocumentStatusPending,
+				PipelineStatus:   store.PipelineStatusProcessing,
+				PageCount:        0,
+				ChunkCount:       0,
+				EmbeddingCount:   0,
+				Stages: store.DocumentStages{
+					Parse: store.TaskStage{
+						TaskID:    &taskID,
+						Status:    store.TaskStatusQueued,
+						Attempts:  0,
+						UpdatedAt: &updatedAt,
+					},
+					Chunk: store.TaskStage{Status: store.TaskStatusPending},
+					Embed: store.TaskStage{Status: store.TaskStatusPending},
+				},
+				CreatedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+				UpdatedAt: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC),
+			}, nil
+		},
+	}
+	handler := NewHandler(repo, &fakeStorage{})
+	req := newDocumentsRequest(t, http.MethodPost, "/documents/"+docID.String()+"/retry", testTenantID)
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, req)
+
+	require.Equal(t, http.StatusOK, response.Code)
+	requireJSONResponse(t, response)
+	body := response.Body.String()
+	require.Contains(t, body, `"id":"88888888-8888-8888-8888-888888888888"`)
+	require.Contains(t, body, `"pipeline_status":"processing"`)
+	require.Contains(t, body, `"parse":{`)
+	require.Contains(t, body, `"status":"queued"`)
+	require.Contains(t, body, `"attempts":0`)
+	require.Contains(t, body, `"task_id":"99999999-9999-9999-9999-999999999999"`)
+	require.NotContains(t, body, `"storage_path"`)
 }

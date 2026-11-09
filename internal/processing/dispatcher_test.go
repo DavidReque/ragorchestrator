@@ -11,9 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"ragorchestrator/internal/store"
+
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
-	"ragorchestrator/internal/store"
 )
 
 type fakeOutboxRepository struct {
@@ -33,6 +34,12 @@ type fakeOutboxRepository struct {
 	RescheduledError string
 	RescheduleErr    error
 	OnClaim          func()
+	TrackStaleCall   bool
+	FailStaleCalls   int
+	StaleBefore      time.Time
+	StaleNow         time.Time
+	StaleLimit       int
+	FailStaleErr     error
 }
 
 var _ store.OutboxRepository = (*fakeOutboxRepository)(nil)
@@ -76,6 +83,18 @@ func (f *fakeOutboxRepository) RescheduleOutboxEvent(_ context.Context, eventID 
 	f.RescheduledAt = availableAt
 	f.RescheduledError = lastError
 	return f.RescheduleErr
+}
+
+// FailStaleProcessingTasks is not implemented in the fakeOutboxRepository and will return an error if called.
+func (f *fakeOutboxRepository) FailStaleProcessingTasks(_ context.Context, staleBefore, now time.Time, limit int) (int, error) {
+	f.FailStaleCalls++
+	f.StaleBefore = staleBefore
+	f.StaleNow = now
+	f.StaleLimit = limit
+	if f.TrackStaleCall && f.Calls != nil {
+		*f.Calls = append(*f.Calls, "fail-stale")
+	}
+	return 0, f.FailStaleErr
 }
 
 type fakePublisher struct {
@@ -230,6 +249,40 @@ func TestDispatchBatchPublishesBeforeMarking(t *testing.T) {
 
 	require.NoError(t, dispatcher.dispatchBatch(context.Background(), time.Unix(100, 0)))
 	require.Equal(t, []string{"claim", "publish", "mark"}, calls)
+}
+
+func TestDispatchBatchFailsStaleProcessingTasksBeforeClaiming(t *testing.T) {
+	calls := []string{}
+	repo := &fakeOutboxRepository{
+		Messages:       []store.OutboxMessage{messageWithValidProcessEvent(t, 1)},
+		Calls:          &calls,
+		TrackStaleCall: true,
+	}
+	publisher := &fakePublisher{Calls: &calls}
+	dispatcher := newTestDispatcher(repo, publisher)
+
+	now := time.Unix(100, 0)
+	require.NoError(t, dispatcher.dispatchBatch(context.Background(), now))
+	require.Equal(t, []string{"fail-stale", "claim", "publish", "mark"}, calls)
+	require.Equal(t, 1, repo.FailStaleCalls)
+	require.Equal(t, now.Add(-5*time.Minute), repo.StaleBefore)
+	require.Equal(t, now, repo.StaleNow)
+	require.Equal(t, 10, repo.StaleLimit)
+}
+
+func TestDispatchBatchContinuesClaimingWhenFailStaleTasksErrors(t *testing.T) {
+	staleErr := errors.New("stale query failed")
+	repo := &fakeOutboxRepository{
+		Messages:     []store.OutboxMessage{messageWithValidProcessEvent(t, 1)},
+		FailStaleErr: staleErr,
+	}
+	publisher := &fakePublisher{}
+	dispatcher := newTestDispatcher(repo, publisher)
+
+	err := dispatcher.dispatchBatch(context.Background(), time.Unix(100, 0))
+	require.ErrorIs(t, err, staleErr)
+	require.Len(t, publisher.Events, 1)
+	require.Equal(t, repo.Messages[0].ID, repo.PublishedID)
 }
 
 func TestDispatchBatchPublishesChunkEventAndMarksEvent(t *testing.T) {
@@ -515,6 +568,7 @@ func TestNewDispatcherValidatesConfig(t *testing.T) {
 		{name: "lease", edit: func(cfg *Config) { cfg.Lease = 0 }},
 		{name: "retry base", edit: func(cfg *Config) { cfg.RetryBase = 0 }},
 		{name: "retry max", edit: func(cfg *Config) { cfg.RetryMax = time.Millisecond }},
+		{name: "negative task processing timeout", edit: func(cfg *Config) { cfg.TaskProcessingTimeout = -time.Second }},
 		{name: "clock", edit: func(cfg *Config) { cfg.Clock = nil }},
 	}
 

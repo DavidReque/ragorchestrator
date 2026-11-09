@@ -109,12 +109,13 @@ func run() (runErr error) {
 	handler := httpapi.NewRouter(uploadHandler, documentsHandler, searchHandler, answerHandler, adminHandler, statusHandler)
 
 	dispatcher, err := processing.NewDispatcher(repo, publisher, processing.Config{
-		PollInterval: cfg.OutboxPollInterval,
-		BatchSize:    cfg.OutboxBatchSize,
-		Lease:        cfg.OutboxLease,
-		RetryBase:    time.Second,
-		RetryMax:     time.Minute,
-		Clock:        time.Now,
+		PollInterval:          cfg.OutboxPollInterval,
+		BatchSize:             cfg.OutboxBatchSize,
+		Lease:                 cfg.OutboxLease,
+		RetryBase:             time.Second,
+		RetryMax:              time.Minute,
+		TaskProcessingTimeout: cfg.TaskProcessingTimeout,
+		Clock:                 time.Now,
 	})
 	if err != nil {
 		return fmt.Errorf("create outbox dispatcher: %w", err)

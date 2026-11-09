@@ -10,25 +10,26 @@ import (
 )
 
 type Config struct {
-	HTTPAddr             string
-	DatabaseURL          string
-	RabbitMQURL          string
-	RabbitMQExchange     string
-	RabbitMQQueue        string
-	RabbitMQKey          string
-	RabbitMQChunkQueue   string
-	RabbitMQChunkKey     string
-	RabbitMQEmbedQueue   string
-	RabbitMQEmbedKey     string
-	UploadDir            string
-	MaxUploadBytes       int64
-	OutboxPollInterval   time.Duration
-	OutboxBatchSize      int
-	OutboxLease          time.Duration
-	SearchServiceURL     string
-	SearchServiceTimeout time.Duration
-	AnswerServiceTimeout time.Duration
-	AdminAPIKey          string
+	HTTPAddr              string
+	DatabaseURL           string
+	RabbitMQURL           string
+	RabbitMQExchange      string
+	RabbitMQQueue         string
+	RabbitMQKey           string
+	RabbitMQChunkQueue    string
+	RabbitMQChunkKey      string
+	RabbitMQEmbedQueue    string
+	RabbitMQEmbedKey      string
+	UploadDir             string
+	MaxUploadBytes        int64
+	OutboxPollInterval    time.Duration
+	OutboxBatchSize       int
+	OutboxLease           time.Duration
+	SearchServiceURL      string
+	SearchServiceTimeout  time.Duration
+	AnswerServiceTimeout  time.Duration
+	TaskProcessingTimeout time.Duration
+	AdminAPIKey           string
 }
 
 func Load() (Config, error) {
@@ -112,26 +113,32 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	taskProcessingTimeout, err := loadPositiveDuration("TASK_PROCESSING_TIMEOUT", 5*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
-		HTTPAddr:             httpAddr,
-		DatabaseURL:          os.Getenv("DATABASE_URL"),
-		RabbitMQURL:          os.Getenv("RABBITMQ_URL"),
-		RabbitMQExchange:     os.Getenv("RABBITMQ_EXCHANGE"),
-		RabbitMQQueue:        os.Getenv("RABBITMQ_QUEUE"),
-		RabbitMQKey:          rabbitMQKey,
-		RabbitMQChunkQueue:   rabbitMQChunkQueue,
-		RabbitMQChunkKey:     rabbitMQChunkKey,
-		RabbitMQEmbedQueue:   rabbitMQEmbedQueue,
-		RabbitMQEmbedKey:     rabbitMQEmbedKey,
-		UploadDir:            os.Getenv("UPLOAD_DIR"),
-		MaxUploadBytes:       maxUploadBytes,
-		OutboxPollInterval:   outboxPollInterval,
-		OutboxBatchSize:      outboxBatchSize,
-		OutboxLease:          outboxLease,
-		SearchServiceURL:     searchServiceURL,
-		SearchServiceTimeout: searchServiceTimeout,
-		AnswerServiceTimeout: answerServiceTimeout,
-		AdminAPIKey:          strings.TrimSpace(os.Getenv("ADMIN_API_KEY")),
+		HTTPAddr:              httpAddr,
+		DatabaseURL:           os.Getenv("DATABASE_URL"),
+		RabbitMQURL:           os.Getenv("RABBITMQ_URL"),
+		RabbitMQExchange:      os.Getenv("RABBITMQ_EXCHANGE"),
+		RabbitMQQueue:         os.Getenv("RABBITMQ_QUEUE"),
+		RabbitMQKey:           rabbitMQKey,
+		RabbitMQChunkQueue:    rabbitMQChunkQueue,
+		RabbitMQChunkKey:      rabbitMQChunkKey,
+		RabbitMQEmbedQueue:    rabbitMQEmbedQueue,
+		RabbitMQEmbedKey:      rabbitMQEmbedKey,
+		UploadDir:             os.Getenv("UPLOAD_DIR"),
+		MaxUploadBytes:        maxUploadBytes,
+		OutboxPollInterval:    outboxPollInterval,
+		OutboxBatchSize:       outboxBatchSize,
+		OutboxLease:           outboxLease,
+		SearchServiceURL:      searchServiceURL,
+		SearchServiceTimeout:  searchServiceTimeout,
+		AnswerServiceTimeout:  answerServiceTimeout,
+		TaskProcessingTimeout: taskProcessingTimeout,
+		AdminAPIKey:           strings.TrimSpace(os.Getenv("ADMIN_API_KEY")),
 	}, nil
 }
 

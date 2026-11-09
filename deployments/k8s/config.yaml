@@ -33,6 +33,7 @@ data:
   LLM_TIMEOUT: 50s
   ANSWER_CONTEXT_CHUNKS: "5"
   ANSWER_SERVICE_TIMEOUT: 60s
+  TASK_PROCESSING_TIMEOUT: 5m
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim

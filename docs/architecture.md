@@ -18,7 +18,7 @@ RAG Orchestrator accepts a PDF synchronously, persists its metadata and processi
 | `internal/http/` | HTTP router composition. |
 | `internal/storage/` | Local PDF storage, signature validation, and 25 MB default size validation. |
 | `internal/store/` | PostgreSQL models and transactional repository operations. |
-| `internal/documents/` | Public document status, listing, and terminal deletion HTTP handlers. |
+| `internal/documents/` | Public document status, listing, retry, and terminal deletion HTTP handlers. |
 | `db/migrations/` | Versioned schema for tenants, documents, tasks, pages, chunks, and outbox events. |
 | `workers/parser/` | Extracts PDF content, persists pages, and creates chunking work. |
 | `workers/chunker/` | Reads persisted pages and writes `document_chunks`. |
@@ -86,7 +86,7 @@ The public `POST /answer` handler validates `X-Tenant-ID` and the JSON body, the
 
 The provider is selected for the whole deployment, either a local OpenAI-compatible server or an external API. There is no per-request or per-tenant provider selection and no automatic fallback. External mode sends the query and retrieved chunks to that provider. The LLM is not part of `/readyz`, so a provider outage does not disable `/search`; `POST /answer` returns `503 service_unavailable` until the provider is available again.
 
-## Document Status and Deletion Flow
+## Document Status, Retry, and Deletion Flow
 
 `GET /documents` and `GET /documents/{document_id}` return a `pipeline_status` computed from the row in `documents` and the three per-document tasks in `tasks`:
 
@@ -99,6 +99,10 @@ The aggregate status follows this priority:
 1. **Failed**: if `documents.status = failed` or any of the three tasks is `failed`. The response `error_message` comes from the document error when present, otherwise from the first failed stage in parse/chunk/embed order.
 2. **Ready**: if `documents.status = completed` and all three tasks are `completed`.
 3. **Processing**: every other state, including a pending upload, a completed document waiting for chunking, or a completed chunk waiting for embedding.
+
+`POST /documents/{document_id}/retry` lets a tenant re-queue the first failed stage of a failed document. The repository determines whether parse, chunk, or embed failed, resets that task to `queued` (clearing `attempts` and `error_message`), removes any downstream tasks that would be re-created by normal processing, and upserts the corresponding outbox event to `pending`. The endpoint returns `404 {"error":"document_not_found"}` for missing or foreign documents, `409 {"error":"document_processing"}` while the pipeline is active, and `409 {"error":"document_already_ready"}` when the document is already ready. Retrying a ready document is an error because the pipeline has already produced the embeddings required for search.
+
+The outbox dispatcher sweeps stale `processing` tasks before each claim. Any task whose `updated_at` is older than `TASK_PROCESSING_TIMEOUT` is marked `failed` with the error message `"task processing timed out"`; for `document.parse` tasks the parent document is also marked `failed`. This makes stuck work visible and retryable through `POST /documents/{document_id}/retry`.
 
 `DELETE /documents/{document_id}` first verifies that the document belongs to the caller and that its `pipeline_status` is terminal. If the document is still `processing`, the API returns `409 {"error":"document_processing"}` and leaves the document and its tasks intact. If the document is `ready` or `failed`, the repository deletes the row from `documents`; the schema cascades the deletion to `tasks`, `outbox_events`, `document_pages`, `document_chunks`, and `document_embeddings`. The handler then attempts to delete the stored PDF file using a short detached timeout; a missing file or filesystem error is logged but does not change the `204 No Content` response.
 
@@ -113,4 +117,4 @@ The aggregate status follows this priority:
 - A duplicate chunker event is safe for a terminal chunk task and does not insert a second chunk set. Chunker completion creates the embedding task and outbox event atomically in the same transaction.
 - A duplicate embedder event is safe for a terminal embed task and does not insert a second embedding set.
 - Delivery is at least once. A terminal duplicate event is acknowledged without duplicating rows.
-- Recovery of a worker interruption that leaves a task in `processing` is outside the local acceptance flow.
+- Recovery of a worker interruption that leaves a task in `processing` is handled by the dispatcher's stale-task sweep. Tasks older than `TASK_PROCESSING_TIMEOUT` are marked `failed`, and `document.parse` tasks also fail their parent document. The client can then retry through `POST /documents/{document_id}/retry`.

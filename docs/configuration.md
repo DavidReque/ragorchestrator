@@ -23,12 +23,13 @@ The API reads configuration from environment variables. Docker Compose supplies 
 | `SEARCH_SERVICE_TIMEOUT` | `15s` | Timeout for each internal search call. |
 | `ANSWER_SERVICE_TIMEOUT` | `60s` | Timeout for each internal answer call; must exceed `LLM_TIMEOUT`. |
 | `ADMIN_API_KEY` | empty | Bearer token for `/admin/*` endpoints. Required to create tenants and issue API keys. |
+| `TASK_PROCESSING_TIMEOUT` | `5m` | Maximum age of a `processing` task before the dispatcher marks it failed. |
 
 Durations must use Go duration syntax such as `1s` or `500ms`. Numeric limits and durations must be greater than zero.
 
 ### Authentication and tenant API keys
 
-All public API calls (`/upload`, `/search`, `/answer`) require `Authorization: Bearer <tenant_api_key>`. The API key is generated once via `POST /admin/tenants/{tenant_id}/keys` and is stored only as its `SHA-256` hash in PostgreSQL. The `X-Tenant-ID` header is optional and, when present, must match the tenant ID associated with the bearer key.
+All public API calls (`/upload`, `/documents`, `/documents/{document_id}`, `/documents/{document_id}/retry`, `/search`, `/answer`) require `Authorization: Bearer <tenant_api_key>`. The API key is generated once via `POST /admin/tenants/{tenant_id}/keys` and is stored only as its `SHA-256` hash in PostgreSQL. The `X-Tenant-ID` header is optional and, when present, must match the tenant ID associated with the bearer key.
 
 The operator creates tenants and keys through `/admin/*`, which requires `Authorization: Bearer <ADMIN_API_KEY>`. The local Compose stack sets `ADMIN_API_KEY` to a development-only value (`dev-admin-key`); production deployments must set it through an environment variable or Kubernetes Secret.
 

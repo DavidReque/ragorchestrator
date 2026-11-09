@@ -12,6 +12,7 @@ func NewRouter(uploadHandler stdhttp.Handler, documentsHandler stdhttp.Handler, 
 	mux.Handle("GET /documents", documentsHandler)
 	mux.Handle("GET /documents/", documentsHandler)
 	mux.Handle("DELETE /documents/", documentsHandler)
+	mux.Handle("POST /documents/", documentsHandler)
 	mux.Handle("POST /search", searchHandler)
 	mux.Handle("POST /answer", answerHandler)
 	mux.Handle("/admin/", adminHandler)
