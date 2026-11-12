@@ -22,7 +22,7 @@ type Result struct {
 }
 
 type Searcher interface {
-	Search(context.Context, uuid.UUID, string, int) ([]Result, error)
+	Search(context.Context, uuid.UUID, string, int, []uuid.UUID) ([]Result, error)
 }
 
 type SearchClient interface {

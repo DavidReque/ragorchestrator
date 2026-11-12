@@ -7,14 +7,20 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/google/uuid"
+
 	"ragorchestrator/internal/auth"
 )
 
-const maxRequestBodyBytes = 16 * 1024
+const (
+	maxRequestBodyBytes = 16 * 1024
+	maxDocumentIDs      = 50
+)
 
 type handlerRequest struct {
-	Query string `json:"query"`
-	Limit *int   `json:"limit"`
+	Query       string    `json:"query"`
+	Limit       *int      `json:"limit"`
+	DocumentIDs *[]string `json:"document_ids"`
 }
 
 func NewHandler(answerer Answerer) http.Handler {
@@ -58,8 +64,13 @@ func handleAnswer(w http.ResponseWriter, r *http.Request, answerer Answerer) {
 			return
 		}
 	}
+	documentIDs, ok := parseDocumentIDs(request.DocumentIDs)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "bad_request")
+		return
+	}
 
-	result, err := answerer.Answer(r.Context(), tenantID, query, limit)
+	result, err := answerer.Answer(r.Context(), tenantID, query, limit, documentIDs)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrInvalidQuery):
@@ -75,6 +86,29 @@ func handleAnswer(w http.ResponseWriter, r *http.Request, answerer Answerer) {
 		result.Citations = []Citation{}
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+func parseDocumentIDs(raw *[]string) ([]uuid.UUID, bool) {
+	if raw == nil || *raw == nil {
+		return nil, true
+	}
+	list := *raw
+	if len(list) < 1 || len(list) > maxDocumentIDs {
+		return nil, false
+	}
+	seen := make(map[uuid.UUID]struct{}, len(list))
+	deduped := make([]uuid.UUID, 0, len(list))
+	for _, item := range list {
+		parsed, err := uuid.Parse(strings.TrimSpace(item))
+		if err != nil {
+			return nil, false
+		}
+		if _, exists := seen[parsed]; !exists {
+			seen[parsed] = struct{}{}
+			deduped = append(deduped, parsed)
+		}
+	}
+	return deduped, true
 }
 
 func writeError(w http.ResponseWriter, status int, message string) {

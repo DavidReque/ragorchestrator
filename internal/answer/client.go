@@ -24,9 +24,10 @@ type Client struct {
 var _ Answerer = (*Client)(nil)
 
 type answerRequest struct {
-	TenantID uuid.UUID `json:"tenant_id"`
-	Query    string    `json:"query"`
-	Limit    int       `json:"limit"`
+	TenantID    uuid.UUID   `json:"tenant_id"`
+	Query       string      `json:"query"`
+	Limit       int         `json:"limit"`
+	DocumentIDs []uuid.UUID `json:"document_ids,omitempty"`
 }
 
 func NewClient(baseURL string, timeout time.Duration) (*Client, error) {
@@ -46,11 +47,12 @@ func NewClient(baseURL string, timeout time.Duration) (*Client, error) {
 	}, nil
 }
 
-func (c *Client) Answer(ctx context.Context, tenantID uuid.UUID, query string, limit int) (Response, error) {
+func (c *Client) Answer(ctx context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID) (Response, error) {
 	body, err := json.Marshal(answerRequest{
-		TenantID: tenantID,
-		Query:    query,
-		Limit:    limit,
+		TenantID:    tenantID,
+		Query:       query,
+		Limit:       limit,
+		DocumentIDs: documentIDs,
 	})
 	if err != nil {
 		return Response{}, fmt.Errorf("marshal answer request: %w", err)

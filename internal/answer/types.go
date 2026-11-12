@@ -28,5 +28,5 @@ type Response struct {
 }
 
 type Answerer interface {
-	Answer(context.Context, uuid.UUID, string, int) (Response, error)
+	Answer(context.Context, uuid.UUID, string, int, []uuid.UUID) (Response, error)
 }

@@ -49,6 +49,39 @@ ORDER BY e.embedding <=> %(query_vector)s
 LIMIT %(limit)s
 """
 
+SEARCH_BY_DOCUMENTS_SQL = """
+SELECT
+    d.id,
+    d.original_filename,
+    c.chunk_index,
+    c.text_content,
+    1 - (e.embedding <=> %(query_vector)s) AS score
+FROM document_embeddings AS e
+JOIN document_chunks AS c
+  ON c.document_id = e.document_id
+ AND c.chunk_index = e.chunk_index
+JOIN documents AS d
+  ON d.id = c.document_id
+JOIN tenants AS tn
+  ON tn.id = d.tenant_id
+WHERE d.tenant_id = %(tenant_id)s
+  AND d.id = ANY(%(document_ids)s)
+  AND tn.is_active
+  AND d.status = 'completed'
+  AND e.model_name = %(model_name)s
+  AND e.embedder_version = %(embedder_version)s
+  AND EXISTS (
+      SELECT 1
+      FROM tasks AS t
+      WHERE t.document_id = d.id
+        AND t.tenant_id = d.tenant_id
+        AND t.task_type = 'document.embed'
+        AND t.status = 'completed'
+  )
+ORDER BY e.embedding <=> %(query_vector)s
+LIMIT %(limit)s
+"""
+
 
 # Repository class for searching documents in the database
 class SearchRepository:
@@ -86,6 +119,7 @@ class SearchRepository:
         limit: int,
         model_name: str,
         embedder_version: str,
+        document_ids: tuple[UUID, ...] | None = None,
     ) -> tuple[SearchResult, ...]:
         parameters = {
             "query_vector": Vector(list(vector)),
@@ -94,10 +128,14 @@ class SearchRepository:
             "embedder_version": embedder_version,
             "limit": limit,
         }
+        sql = SEARCH_SQL
+        if document_ids is not None:
+            parameters["document_ids"] = list(document_ids)
+            sql = SEARCH_BY_DOCUMENTS_SQL
         connection = self._open()
         try:
             with connection.cursor() as cursor:
-                cursor.execute(SEARCH_SQL, parameters)
+                cursor.execute(sql, parameters)
                 rows = cursor.fetchall()
         finally:
             connection.close()

@@ -50,9 +50,24 @@ class FakeRepository:
     def tenant_is_active(self, tenant_id):
         return self.active
 
-    def search(self, tenant_id, vector, limit, model_name, embedder_version):
+    def search(
+        self,
+        tenant_id,
+        vector,
+        limit,
+        model_name,
+        embedder_version,
+        document_ids=None,
+    ):
         self.search_calls.append(
-            (tenant_id, vector, limit, model_name, embedder_version)
+            (
+                tenant_id,
+                vector,
+                limit,
+                model_name,
+                embedder_version,
+                document_ids,
+            )
         )
         if self.search_error is not None:
             raise self.search_error
@@ -395,3 +410,80 @@ def test_readyz_succeeds_when_llm_provider_errors():
 
     assert response.status_code == 200
     assert response.json() == {"status": "ready"}
+
+
+def test_search_accepts_and_deduplicates_document_ids():
+    first_id = uuid4()
+    second_id = uuid4()
+    repository = FakeRepository()
+    client = client_for(repository=repository)
+
+    response = client.post(
+        "/internal/search",
+        json={
+            "tenant_id": str(TENANT_ID),
+            "query": "consulta",
+            "limit": 5,
+            "document_ids": [str(first_id), str(second_id), str(first_id)],
+        },
+    )
+
+    assert response.status_code == 200
+    assert repository.search_calls[0][5] == (first_id, second_id)
+
+
+def test_answer_accepts_and_deduplicates_document_ids():
+    first_id = uuid4()
+    second_id = uuid4()
+    repository = FakeRepository()
+    client = client_for(
+        repository=repository,
+        chat_provider=FakeChatProvider(response="respuesta [1]"),
+        settings=ANSWER_SETTINGS,
+    )
+
+    response = client.post(
+        "/internal/answer",
+        json=answer_body(
+            document_ids=[str(first_id), str(second_id), str(first_id)]
+        ),
+    )
+
+    assert response.status_code == 200
+    assert repository.search_calls[0][5] == (first_id, second_id)
+
+
+@pytest.mark.parametrize(
+    "invalid_document_ids",
+    [
+        [],
+        ["not-a-uuid"],
+        [""],
+        [123],
+        "not-a-list",
+        [str(uuid4()) for _ in range(51)],
+        [str(UUID("c2c29569-3678-47c6-80dc-b84bc8bdf094"))] * 51,
+    ],
+)
+def test_search_and_answer_reject_invalid_document_ids(invalid_document_ids):
+    client = client_for(
+        chat_provider=FakeChatProvider(), settings=ANSWER_SETTINGS
+    )
+
+    search_resp = client.post(
+        "/internal/search",
+        json={
+            "tenant_id": str(TENANT_ID),
+            "query": "consulta",
+            "document_ids": invalid_document_ids,
+        },
+    )
+    answer_resp = client.post(
+        "/internal/answer",
+        json=answer_body(document_ids=invalid_document_ids),
+    )
+
+    assert search_resp.status_code == 400
+    assert search_resp.json() == {"error": "bad_request"}
+    assert answer_resp.status_code == 400
+    assert answer_resp.json() == {"error": "bad_request"}

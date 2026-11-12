@@ -15,11 +15,15 @@ from .repository import SearchRepository
 from .service import SearchService, TenantInactiveError
 
 
+MAX_DOCUMENT_IDS = 50
+
+
 class _TenantQueryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     tenant_id: UUID
     query: str
+    document_ids: tuple[UUID, ...] | None = None
 
     @field_validator("tenant_id", mode="before")
     @classmethod
@@ -34,6 +38,29 @@ class _TenantQueryRequest(BaseModel):
         if not value.strip():
             raise ValueError("query must not be blank")
         return value
+
+    @field_validator("document_ids", mode="before")
+    @classmethod
+    def parse_document_ids(cls, value: Any) -> tuple[UUID, ...] | None:
+        if value is None:
+            return None
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("document_ids must be a list")
+        if len(value) < 1 or len(value) > MAX_DOCUMENT_IDS:
+            raise ValueError("document_ids must contain between 1 and 50 items")
+        seen: set[UUID] = set()
+        ordered: list[UUID] = []
+        for item in value:
+            if isinstance(item, UUID):
+                parsed = item
+            elif isinstance(item, str):
+                parsed = UUID(item.strip())
+            else:
+                raise ValueError("document_id must be a UUID string")
+            if parsed not in seen:
+                seen.add(parsed)
+                ordered.append(parsed)
+        return tuple(ordered)
 
 
 class SearchRequest(_TenantQueryRequest):
@@ -97,7 +124,10 @@ def create_app(
             )
         try:
             results = search_service.search(
-                request.tenant_id, request.query, request.limit
+                request.tenant_id,
+                request.query,
+                request.limit,
+                request.document_ids,
             )
         except TenantInactiveError:
             return JSONResponse(
@@ -125,7 +155,10 @@ def create_app(
             )
         try:
             result = answer_service.answer(
-                request.tenant_id, request.query, request.limit
+                request.tenant_id,
+                request.query,
+                request.limit,
+                request.document_ids,
             )
         except TenantInactiveError:
             return JSONResponse(

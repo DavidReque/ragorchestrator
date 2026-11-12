@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -26,12 +27,15 @@ func TestNewClientRejectsInvalidURLAndTimeout(t *testing.T) {
 
 func TestClientSearchSendsTenantQueryAndLimit(t *testing.T) {
 	tenantID := uuid.New()
-	var gotMethod, gotPath string
+	var gotMethod, gotPath, gotRawBody string
 	var gotBody searchRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotMethod = r.Method
 		gotPath = r.URL.Path
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&gotBody))
+		raw, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		gotRawBody = string(raw)
+		require.NoError(t, json.Unmarshal(raw, &gotBody))
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"results":[{"document_id":"` + tenantID.String() + `","filename":"manual.pdf","chunk_index":2,"content":"texto","score":0.82}]}`))
 	}))
@@ -40,11 +44,12 @@ func TestClientSearchSendsTenantQueryAndLimit(t *testing.T) {
 	client, err := NewClient(server.URL, time.Second)
 	require.NoError(t, err)
 
-	results, err := client.Search(context.Background(), tenantID, "consulta", 5)
+	results, err := client.Search(context.Background(), tenantID, "consulta", 5, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, http.MethodPost, gotMethod)
 	require.Equal(t, "/internal/search", gotPath)
+	require.NotContains(t, gotRawBody, `"document_ids"`)
 	require.Equal(t, searchRequest{TenantID: tenantID, Query: "consulta", Limit: 5}, gotBody)
 	require.Equal(t, []Result{{
 		DocumentID: tenantID,
@@ -53,6 +58,32 @@ func TestClientSearchSendsTenantQueryAndLimit(t *testing.T) {
 		Content:    "texto",
 		Score:      0.82,
 	}}, results)
+}
+
+func TestClientSearchSendsDocumentIDsWhenProvided(t *testing.T) {
+	tenantID := uuid.New()
+	docID1 := uuid.New()
+	docID2 := uuid.New()
+	var gotRawBody string
+	var gotBody searchRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		gotRawBody = string(raw)
+		require.NoError(t, json.Unmarshal(raw, &gotBody))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[]}`))
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, time.Second)
+	require.NoError(t, err)
+
+	_, err = client.Search(context.Background(), tenantID, "consulta", 5, []uuid.UUID{docID1, docID2})
+
+	require.NoError(t, err)
+	require.Contains(t, gotRawBody, `"document_ids"`)
+	require.Equal(t, []uuid.UUID{docID1, docID2}, gotBody.DocumentIDs)
 }
 
 func TestClientSearchMapsUpstreamErrors(t *testing.T) {
@@ -75,7 +106,7 @@ func TestClientSearchMapsUpstreamErrors(t *testing.T) {
 			client, err := NewClient(server.URL, time.Second)
 			require.NoError(t, err)
 
-			_, err = client.Search(context.Background(), uuid.New(), "consulta", 10)
+			_, err = client.Search(context.Background(), uuid.New(), "consulta", 10, nil)
 
 			require.ErrorIs(t, err, test.wantErr)
 		})
@@ -90,7 +121,7 @@ func TestClientSearchRejectsMalformedResponse(t *testing.T) {
 	client, err := NewClient(server.URL, time.Second)
 	require.NoError(t, err)
 
-	_, err = client.Search(context.Background(), uuid.New(), "consulta", 10)
+	_, err = client.Search(context.Background(), uuid.New(), "consulta", 10, nil)
 
 	require.ErrorIs(t, err, ErrUnavailable)
 }
@@ -101,7 +132,7 @@ func TestClientSearchReportsNetworkFailureAndTimeout(t *testing.T) {
 	offline.Close()
 	client, err := NewClient(offlineURL, time.Second)
 	require.NoError(t, err)
-	_, err = client.Search(context.Background(), uuid.New(), "consulta", 10)
+	_, err = client.Search(context.Background(), uuid.New(), "consulta", 10, nil)
 	require.ErrorIs(t, err, ErrUnavailable)
 
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -111,7 +142,7 @@ func TestClientSearchReportsNetworkFailureAndTimeout(t *testing.T) {
 	defer slow.Close()
 	client, err = NewClient(slow.URL, 10*time.Millisecond)
 	require.NoError(t, err)
-	_, err = client.Search(context.Background(), uuid.New(), "consulta", 10)
+	_, err = client.Search(context.Background(), uuid.New(), "consulta", 10, nil)
 	require.ErrorIs(t, err, ErrUnavailable)
 }
 

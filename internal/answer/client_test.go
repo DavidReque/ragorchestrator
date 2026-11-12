@@ -3,6 +3,7 @@ package answer
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -28,12 +29,15 @@ func TestNewClientRejectsInvalidURLAndTimeout(t *testing.T) {
 func TestClientAnswerSendsTenantQueryAndLimit(t *testing.T) {
 	tenantID := uuid.New()
 	documentID := uuid.New()
-	var gotMethod, gotPath string
+	var gotMethod, gotPath, gotRawBody string
 	var gotBody answerRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotMethod = r.Method
 		gotPath = r.URL.Path
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&gotBody))
+		raw, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		gotRawBody = string(raw)
+		require.NoError(t, json.Unmarshal(raw, &gotBody))
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"answer":"respuesta [1]","citations":[{"id":1,"document_id":"` + documentID.String() + `","filename":"manual.pdf","chunk_index":2,"content":"texto","score":0.82}]}`))
 	}))
@@ -42,11 +46,12 @@ func TestClientAnswerSendsTenantQueryAndLimit(t *testing.T) {
 	client, err := NewClient(server.URL, time.Second)
 	require.NoError(t, err)
 
-	response, err := client.Answer(context.Background(), tenantID, "consulta", 5)
+	response, err := client.Answer(context.Background(), tenantID, "consulta", 5, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, http.MethodPost, gotMethod)
 	require.Equal(t, "/internal/answer", gotPath)
+	require.NotContains(t, gotRawBody, `"document_ids"`)
 	require.Equal(t, answerRequest{TenantID: tenantID, Query: "consulta", Limit: 5}, gotBody)
 	require.NotNil(t, response.Answer)
 	require.Equal(t, "respuesta [1]", *response.Answer)
@@ -58,6 +63,32 @@ func TestClientAnswerSendsTenantQueryAndLimit(t *testing.T) {
 		Content:    "texto",
 		Score:      0.82,
 	}}, response.Citations)
+}
+
+func TestClientAnswerSendsDocumentIDsWhenProvided(t *testing.T) {
+	tenantID := uuid.New()
+	docID1 := uuid.New()
+	docID2 := uuid.New()
+	var gotRawBody string
+	var gotBody answerRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		gotRawBody = string(raw)
+		require.NoError(t, json.Unmarshal(raw, &gotBody))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answer":null,"citations":[]}`))
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, time.Second)
+	require.NoError(t, err)
+
+	_, err = client.Answer(context.Background(), tenantID, "consulta", 5, []uuid.UUID{docID1, docID2})
+
+	require.NoError(t, err)
+	require.Contains(t, gotRawBody, `"document_ids"`)
+	require.Equal(t, []uuid.UUID{docID1, docID2}, gotBody.DocumentIDs)
 }
 
 func TestClientAnswerMapsUpstreamErrors(t *testing.T) {
@@ -80,7 +111,7 @@ func TestClientAnswerMapsUpstreamErrors(t *testing.T) {
 			client, err := NewClient(server.URL, time.Second)
 			require.NoError(t, err)
 
-			_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5)
+			_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5, nil)
 
 			require.ErrorIs(t, err, test.wantErr)
 		})
@@ -95,7 +126,7 @@ func TestClientAnswerRejectsMalformedResponse(t *testing.T) {
 	client, err := NewClient(server.URL, time.Second)
 	require.NoError(t, err)
 
-	_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5)
+	_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5, nil)
 
 	require.ErrorIs(t, err, ErrUnavailable)
 }
@@ -109,7 +140,7 @@ func TestClientAnswerRejectsOversizedResponse(t *testing.T) {
 	client, err := NewClient(server.URL, time.Second)
 	require.NoError(t, err)
 
-	_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5)
+	_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5, nil)
 
 	require.ErrorIs(t, err, ErrUnavailable)
 }
@@ -120,7 +151,7 @@ func TestClientAnswerReportsNetworkFailureAndTimeout(t *testing.T) {
 	offline.Close()
 	client, err := NewClient(offlineURL, time.Second)
 	require.NoError(t, err)
-	_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5)
+	_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5, nil)
 	require.ErrorIs(t, err, ErrUnavailable)
 
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -130,7 +161,7 @@ func TestClientAnswerReportsNetworkFailureAndTimeout(t *testing.T) {
 	defer slow.Close()
 	client, err = NewClient(slow.URL, 10*time.Millisecond)
 	require.NoError(t, err)
-	_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5)
+	_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5, nil)
 	require.ErrorIs(t, err, ErrUnavailable)
 }
 
@@ -142,7 +173,7 @@ func TestClientAnswerNormalizesNullCitations(t *testing.T) {
 	client, err := NewClient(server.URL, time.Second)
 	require.NoError(t, err)
 
-	response, err := client.Answer(context.Background(), uuid.New(), "consulta", 5)
+	response, err := client.Answer(context.Background(), uuid.New(), "consulta", 5, nil)
 
 	require.NoError(t, err)
 	require.Nil(t, response.Answer)

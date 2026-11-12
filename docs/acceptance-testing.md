@@ -146,9 +146,14 @@ The Compose environment is not inherited by host commands.
      -H "Authorization: Bearer $tenant_api_key" \
      -H "Content-Type: application/json" \
      -d '{"query":"frase conocida del PDF","limit":5}'
+
+   curl -i -X POST http://localhost:8080/search \
+     -H "Authorization: Bearer $tenant_api_key" \
+     -H "Content-Type: application/json" \
+     -d "{\"query\":\"frase conocida del PDF\",\"limit\":5,\"document_ids\":[\"$document_id\"]}"
    ```
 
-   Expected: `200` with a `results` array. Each item contains `document_id`, `filename`, `chunk_index`, `content`, and `score` (`1 - cosine distance`, higher is closer). The best match should contain text from the uploaded PDF. `limit` defaults to `10`; values outside `1..50` return `400`.
+   Expected: `200` with a `results` array. Each item contains `document_id`, `filename`, `chunk_index`, `content`, and `score` (`1 - cosine distance`, higher is closer). The best match should contain text from the uploaded PDF. `limit` defaults to `10`; values outside `1..50` return `400`. The optional `document_ids` array (`1..50` UUIDs) restricts retrieval to those tenant documents.
 
    Before embeddings complete, a valid request returns `200` with `{"results":[]}`. An invalid `X-Tenant-ID` or body returns `400` with `{"error":"bad_request"}`. HNSW ranking is approximate, so do not assert an exact global ordering for a large corpus.
 
@@ -159,6 +164,11 @@ The Compose environment is not inherited by host commands.
      -H "Authorization: Bearer $tenant_api_key" \
      -H "Content-Type: application/json" \
      -d '{"query":"frase conocida del PDF","limit":5}'
+
+   curl -i -X POST http://localhost:8080/answer \
+     -H "Authorization: Bearer $tenant_api_key" \
+     -H "Content-Type: application/json" \
+     -d "{\"query\":\"frase conocida del PDF\",\"limit\":5,\"document_ids\":[\"$document_id\"]}"
    ```
 
    Expected: `200` with a non-null `answer` containing `[n]` markers and a `citations` array whose `id`, `document_id`, `filename`, `chunk_index`, and `content` match chunks of this tenant. `limit` defaults to `5`; values outside `1..10` return `400`. If no provider is configured, expect `503` with `{"error":"service_unavailable"}`; if the tenant has no completed embeddings, expect `200` with `{"answer":null,"citations":[]}`. Configure a compatible endpoint through the variables in [Configuration](configuration.md) before expecting a generated answer, and never commit a real key.

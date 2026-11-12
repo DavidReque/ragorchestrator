@@ -113,3 +113,59 @@ def test_search_returns_empty_tuple_without_eligible_documents(
         )
         == ()
     )
+
+
+def test_search_filters_by_document_ids_and_ignores_other_tenant_documents(
+    repository, search_fixture
+):
+    results = repository.search(
+        search_fixture.tenant_active,
+        query_vector(),
+        10,
+        MODEL,
+        VERSION,
+        (search_fixture.document_orthogonal, search_fixture.document_other_tenant),
+    )
+
+    assert [(result.document_id, result.chunk_index) for result in results] == [
+        (search_fixture.document_orthogonal, 0),
+    ]
+
+
+def test_search_passes_document_ids_sql_when_filter_is_present():
+    from app.repository import SEARCH_BY_DOCUMENTS_SQL, SEARCH_SQL
+
+    executed = []
+
+    class FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def execute(self, sql, params=None):
+            executed.append((sql, params))
+
+        def fetchall(self):
+            return []
+
+    class FakeConnection:
+        def cursor(self):
+            return FakeCursor()
+
+        def close(self):
+            pass
+
+    repo = SearchRepository(lambda: FakeConnection())
+    repo._open = lambda: FakeConnection()
+    tenant_id = uuid4()
+    doc_id = uuid4()
+
+    repo.search(tenant_id, query_vector(), 5, MODEL, VERSION)
+    repo.search(tenant_id, query_vector(), 5, MODEL, VERSION, (doc_id,))
+
+    assert executed[0][0] == SEARCH_SQL
+    assert "document_ids" not in executed[0][1]
+    assert executed[1][0] == SEARCH_BY_DOCUMENTS_SQL
+    assert executed[1][1]["document_ids"] == [doc_id]

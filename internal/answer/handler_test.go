@@ -16,19 +16,21 @@ import (
 )
 
 type fakeAnswerer struct {
-	response Response
-	err      error
-	calls    int
-	tenantID uuid.UUID
-	query    string
-	limit    int
+	response    Response
+	err         error
+	calls       int
+	tenantID    uuid.UUID
+	query       string
+	limit       int
+	documentIDs []uuid.UUID
 }
 
-func (f *fakeAnswerer) Answer(_ context.Context, tenantID uuid.UUID, query string, limit int) (Response, error) {
+func (f *fakeAnswerer) Answer(_ context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID) (Response, error) {
 	f.calls++
 	f.tenantID = tenantID
 	f.query = query
 	f.limit = limit
+	f.documentIDs = documentIDs
 	return f.response, f.err
 }
 
@@ -72,6 +74,27 @@ func TestAnswerReturnsGroundedResponseAndPassesArguments(t *testing.T) {
 	require.Equal(t, testTenantID, answerer.tenantID)
 	require.Equal(t, "consulta", answerer.query)
 	require.Equal(t, 5, answerer.limit)
+	require.Nil(t, answerer.documentIDs)
+}
+
+func TestAnswerAcceptsAndDeduplicatesDocumentIDs(t *testing.T) {
+	id1 := uuid.MustParse("22222222-2222-2222-2222-222222222222")
+	id2 := uuid.MustParse("33333333-3333-3333-3333-333333333333")
+	answerer := &fakeAnswerer{}
+
+	response := serveAnswer(answerer, newAnswerRequest(
+		testTenantID,
+		`{"query":"consulta","document_ids":["`+id1.String()+`","`+id2.String()+`","`+id1.String()+`"]}`,
+	))
+
+	require.Equal(t, http.StatusOK, response.Code)
+	require.Equal(t, []uuid.UUID{id1, id2}, answerer.documentIDs)
+
+	answererNull := &fakeAnswerer{}
+	responseNull := serveAnswer(answererNull, newAnswerRequest(testTenantID, `{"query":"consulta","document_ids":null}`))
+
+	require.Equal(t, http.StatusOK, responseNull.Code)
+	require.Nil(t, answererNull.documentIDs)
 }
 
 func TestAnswerRejectsUnauthenticatedContext(t *testing.T) {
@@ -96,6 +119,10 @@ func TestAnswerAcceptsLimitRange(t *testing.T) {
 }
 
 func TestAnswerRejectsInvalidRequests(t *testing.T) {
+	over50Identical := make([]string, 51)
+	for i := range over50Identical {
+		over50Identical[i] = `"` + testTenantID.String() + `"`
+	}
 	tests := []struct {
 		name string
 		body string
@@ -107,6 +134,10 @@ func TestAnswerRejectsInvalidRequests(t *testing.T) {
 		{name: "zero limit", body: `{"query":"consulta","limit":0}`},
 		{name: "negative limit", body: `{"query":"consulta","limit":-1}`},
 		{name: "limit over maximum", body: `{"query":"consulta","limit":11}`},
+		{name: "empty document_ids", body: `{"query":"consulta","document_ids":[]}`},
+		{name: "invalid document_id uuid", body: `{"query":"consulta","document_ids":["not-a-uuid"]}`},
+		{name: "blank document_id", body: `{"query":"consulta","document_ids":["   "]}`},
+		{name: "over 50 document_ids", body: `{"query":"consulta","document_ids":[` + strings.Join(over50Identical, ",") + `]}`},
 		{name: "body over 16 KiB", body: `{"query":"` + strings.Repeat("a", 17*1024) + `"}`},
 	}
 

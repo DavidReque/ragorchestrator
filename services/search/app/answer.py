@@ -48,9 +48,18 @@ class AnswerService:
         self._llm = llm
         self._answer_context_chunks = answer_context_chunks
 
-    def answer(self, tenant_id: UUID, query: str, limit: int) -> AnswerResult:
+    def answer(
+        self,
+        tenant_id: UUID,
+        query: str,
+        limit: int,
+        document_ids: tuple[UUID, ...] | None = None,
+    ) -> AnswerResult:
         results = self._search.search(
-            tenant_id, query, min(limit, self._answer_context_chunks)
+            tenant_id,
+            query,
+            min(limit, self._answer_context_chunks),
+            document_ids,
         )
         if not results:
             return AnswerResult(answer=None, citations=())

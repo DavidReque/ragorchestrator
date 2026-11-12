@@ -16,19 +16,21 @@ import (
 )
 
 type fakeSearcher struct {
-	results  []Result
-	err      error
-	calls    int
-	tenantID uuid.UUID
-	query    string
-	limit    int
+	results     []Result
+	err         error
+	calls       int
+	tenantID    uuid.UUID
+	query       string
+	limit       int
+	documentIDs []uuid.UUID
 }
 
-func (f *fakeSearcher) Search(_ context.Context, tenantID uuid.UUID, query string, limit int) ([]Result, error) {
+func (f *fakeSearcher) Search(_ context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID) ([]Result, error) {
 	f.calls++
 	f.tenantID = tenantID
 	f.query = query
 	f.limit = limit
+	f.documentIDs = documentIDs
 	return f.results, f.err
 }
 
@@ -67,6 +69,27 @@ func TestSearchReturnsResultsAndPassesArguments(t *testing.T) {
 	require.Equal(t, testTenantID, searcher.tenantID)
 	require.Equal(t, "consulta", searcher.query)
 	require.Equal(t, 10, searcher.limit)
+	require.Nil(t, searcher.documentIDs)
+}
+
+func TestSearchAcceptsAndDeduplicatesDocumentIDs(t *testing.T) {
+	id1 := uuid.MustParse("22222222-2222-2222-2222-222222222222")
+	id2 := uuid.MustParse("33333333-3333-3333-3333-333333333333")
+	searcher := &fakeSearcher{}
+
+	response := serveSearch(searcher, newSearchRequest(
+		testTenantID,
+		`{"query":"consulta","document_ids":["`+id1.String()+`","`+id2.String()+`","`+id1.String()+`"]}`,
+	))
+
+	require.Equal(t, http.StatusOK, response.Code)
+	require.Equal(t, []uuid.UUID{id1, id2}, searcher.documentIDs)
+
+	searcherNull := &fakeSearcher{}
+	responseNull := serveSearch(searcherNull, newSearchRequest(testTenantID, `{"query":"consulta","document_ids":null}`))
+
+	require.Equal(t, http.StatusOK, responseNull.Code)
+	require.Nil(t, searcherNull.documentIDs)
 }
 
 func TestSearchRejectsUnauthenticatedContext(t *testing.T) {
@@ -91,6 +114,12 @@ func TestSearchAcceptsLimitRange(t *testing.T) {
 }
 
 func TestSearchRejectsInvalidRequests(t *testing.T) {
+	over50Distinct := make([]string, 51)
+	over50Identical := make([]string, 51)
+	for i := range over50Distinct {
+		over50Distinct[i] = `"` + uuid.New().String() + `"`
+		over50Identical[i] = `"` + testTenantID.String() + `"`
+	}
 	tests := []struct {
 		name string
 		body string
@@ -102,6 +131,11 @@ func TestSearchRejectsInvalidRequests(t *testing.T) {
 		{name: "zero limit", body: `{"query":"consulta","limit":0}`},
 		{name: "negative limit", body: `{"query":"consulta","limit":-1}`},
 		{name: "limit over maximum", body: `{"query":"consulta","limit":51}`},
+		{name: "empty document_ids", body: `{"query":"consulta","document_ids":[]}`},
+		{name: "invalid document_id uuid", body: `{"query":"consulta","document_ids":["not-a-uuid"]}`},
+		{name: "blank document_id", body: `{"query":"consulta","document_ids":[" "]}`},
+		{name: "over 50 distinct document_ids", body: `{"query":"consulta","document_ids":[` + strings.Join(over50Distinct, ",") + `]}`},
+		{name: "over 50 identical document_ids", body: `{"query":"consulta","document_ids":[` + strings.Join(over50Identical, ",") + `]}`},
 		{name: "body over 16 KiB", body: `{"query":"` + strings.Repeat("a", 17*1024) + `"}`},
 	}
 

@@ -28,8 +28,8 @@ class FakeSearch:
         self.error = error
         self.calls = []
 
-    def search(self, tenant_id, query, limit):
-        self.calls.append((tenant_id, query, limit))
+    def search(self, tenant_id, query, limit, document_ids=None):
+        self.calls.append((tenant_id, query, limit, document_ids))
         if self.error is not None:
             raise self.error
         return self.results
@@ -60,7 +60,17 @@ def test_answer_passes_tenant_query_and_min_of_limit_and_cap(requested, cap, exp
 
     service.answer(TENANT_ID, "consulta", requested)
 
-    assert search.calls == [(TENANT_ID, "consulta", expected)]
+    assert search.calls == [(TENANT_ID, "consulta", expected, None)]
+
+
+def test_answer_forwards_document_ids_to_search():
+    doc_ids = (uuid4(),)
+    search = FakeSearch(results=(sample_result(),))
+    service = AnswerService(search, FakeLLM(), 5)
+
+    service.answer(TENANT_ID, "consulta", 4, doc_ids)
+
+    assert search.calls == [(TENANT_ID, "consulta", 4, doc_ids)]
 
 
 def test_answer_returns_grounded_text_with_mapped_citations():

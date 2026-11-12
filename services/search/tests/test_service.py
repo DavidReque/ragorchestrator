@@ -27,10 +27,25 @@ class FakeRepository:
         self.events.append("tenant_is_active")
         return self.active
 
-    def search(self, tenant_id, vector, limit, model_name, embedder_version):
+    def search(
+        self,
+        tenant_id,
+        vector,
+        limit,
+        model_name,
+        embedder_version,
+        document_ids=None,
+    ):
         self.events.append("search")
         self.search_calls.append(
-            (tenant_id, vector, limit, model_name, embedder_version)
+            (
+                tenant_id,
+                vector,
+                limit,
+                model_name,
+                embedder_version,
+                document_ids,
+            )
         )
         if self.error is not None:
             raise self.error
@@ -106,9 +121,32 @@ def test_valid_query_is_embedded_before_searching_with_configured_model():
             5,
             "sentence-transformers/all-MiniLM-L6-v2",
             "sentence-transformers-v1",
+            None,
         )
     ]
     assert results == repository.results
+
+
+def test_search_forwards_document_ids_to_repository():
+    tenant_id = uuid4()
+    doc_ids = (uuid4(), uuid4())
+    vector = (0.25,) * 384
+    repository = FakeRepository(results=(sample_result(),))
+    provider = FakeProvider(vector=vector)
+    service = SearchService(repository, provider, CONFIG)
+
+    service.search(tenant_id, "como se procesa", 5, doc_ids)
+
+    assert repository.search_calls == [
+        (
+            tenant_id,
+            vector,
+            5,
+            "sentence-transformers/all-MiniLM-L6-v2",
+            "sentence-transformers-v1",
+            doc_ids,
+        )
+    ]
 
 
 def test_empty_result_is_returned_as_empty_tuple():

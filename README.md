@@ -45,8 +45,8 @@ The system separates responsibilities into a Go API, a PDF parser worker, an ind
 - **PDF page extraction**: the parser persists page content and metadata using PyMuPDF.
 - **Independent chunking**: the chunker reads persisted pages from PostgreSQL and writes `document_chunks` without mounting the upload volume.
 - **Local embedding**: the embedder reads chunks from PostgreSQL, generates vectors with a local `sentence-transformers/all-MiniLM-L6-v2` model, and writes `document_embeddings` without mounting the upload volume.
-- **Semantic search**: `POST /search` returns the closest chunks for a tenant using cosine similarity over completed embeddings; the query embedding runs in a private Python service.
-- **Grounded answers**: `POST /answer` retrieves tenant chunks and asks the deployment's configured local or external LLM for an answer with verifiable source citations.
+- **Semantic search**: `POST /search` returns the closest chunks for a tenant using cosine similarity over completed embeddings, with an optional `document_ids` filter (`1..50` UUIDs); the query embedding runs in a private Python service.
+- **Grounded answers**: `POST /answer` retrieves tenant chunks (optionally scoped to `document_ids`) and asks the deployment's configured local or external LLM for an answer with verifiable source citations.
 - **At-least-once delivery**: the outbox dispatcher leases, publishes, retries, and reschedules events with exponential backoff.
 - **Idempotent retries**: duplicate process and chunk events do not create duplicate terminal work.
 - **Document status, retry, and lifecycle management**: `GET /documents` and `GET /documents/{document_id}` expose per-tenant pipeline status (`processing`, `ready`, `failed`) derived from the document and its `document.parse`, `document.chunk`, and `document.embed` tasks. `POST /documents/{document_id}/retry` re-queues the failed stage (parse, chunk, or embed) for a failed document. `DELETE /documents/{document_id}` removes terminal documents and their stored file; active documents return `409 document_processing`.
@@ -145,10 +145,10 @@ Once a document's `document.embed` task is `completed`, query its chunks through
 curl -X POST http://localhost:8080/search \
   -H "Authorization: Bearer $tenant_api_key" \
   -H "Content-Type: application/json" \
-  -d '{"query":"how is the document processed?","limit":5}'
+  -d '{"query":"how is the document processed?","limit":5,"document_ids":["'$document_id'"]}'
 ```
 
-`results` contains `document_id`, `filename`, `chunk_index`, `content`, and `score` (`1 - cosine distance`). `limit` defaults to `10` and must be between `1` and `50`. Results only include completed embeddings for the requested tenant with the configured model and version. Ranking uses an HNSW cosine index, so it is approximate rather than an exhaustive exact search.
+`results` contains `document_id`, `filename`, `chunk_index`, `content`, and `score` (`1 - cosine distance`). `limit` defaults to `10` and must be between `1` and `50`. The optional `document_ids` array (`1..50` UUIDs, deduplicated in first-seen order) restricts retrieval to those tenant documents; omitting `document_ids` or passing `null` searches across all ready documents of the tenant, while an empty array `[]` or invalid UUID returns `400 {"error":"bad_request"}`. Results only include completed embeddings for the requested tenant with the configured model and version. Ranking uses an HNSW cosine index, so it is approximate rather than an exhaustive exact search.
 
 The Python search service is internal: only the Go API exposes `/search`, and the Python service publishes no host port.
 
@@ -160,10 +160,10 @@ Once a document's `document.embed` task is `completed`, ask for a synthesized an
 curl -X POST http://localhost:8080/answer \
   -H "Authorization: Bearer $tenant_api_key" \
   -H "Content-Type: application/json" \
-  -d '{"query":"what does the manual say about maintenance?","limit":5}'
+  -d '{"query":"what does the manual say about maintenance?","limit":5,"document_ids":["'$document_id'"]}'
 ```
 
-The response contains an `answer` string with `[n]` citation markers and a `citations` array whose entries include `id`, `document_id`, `filename`, `chunk_index`, `content`, and `score`. `limit` defaults to `5` and must be between `1` and `10`; the deployment can reduce the context further with `ANSWER_CONTEXT_CHUNKS`. If no completed embeddings are retrieved, or the model returns no valid citations, the response is `200` with `{"answer":null,"citations":[]}`.
+The response contains an `answer` string with `[n]` citation markers and a `citations` array whose entries include `id`, `document_id`, `filename`, `chunk_index`, `content`, and `score`. `limit` defaults to `5` and must be between `1` and `10`; the deployment can reduce the context further with `ANSWER_CONTEXT_CHUNKS`. You can also pass an optional `document_ids` array (`1..50` UUIDs) to restrict retrieval and answer synthesis to specific tenant documents. If no completed embeddings are retrieved, or the model returns no valid citations, the response is `200` with `{"answer":null,"citations":[]}`.
 
 ```json
 {

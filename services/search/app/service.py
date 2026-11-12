@@ -21,7 +21,11 @@ class SearchService:
         self._embedding = embedding
 
     def search(
-        self, tenant_id: UUID, query: str, limit: int
+        self,
+        tenant_id: UUID,
+        query: str,
+        limit: int,
+        document_ids: tuple[UUID, ...] | None = None,
     ) -> tuple[SearchResult, ...]:
         if not self._repository.tenant_is_active(tenant_id):
             raise TenantInactiveError("tenant is inactive or missing")
@@ -32,4 +36,5 @@ class SearchService:
             limit,
             self._embedding.model_name,
             self._embedding.version,
+            document_ids,
         )

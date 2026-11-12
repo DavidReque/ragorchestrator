@@ -24,9 +24,10 @@ type Client struct {
 var _ SearchClient = (*Client)(nil)
 
 type searchRequest struct {
-	TenantID uuid.UUID `json:"tenant_id"`
-	Query    string    `json:"query"`
-	Limit    int       `json:"limit"`
+	TenantID    uuid.UUID   `json:"tenant_id"`
+	Query       string      `json:"query"`
+	Limit       int         `json:"limit"`
+	DocumentIDs []uuid.UUID `json:"document_ids,omitempty"`
 }
 
 type searchResponse struct {
@@ -50,11 +51,12 @@ func NewClient(baseURL string, timeout time.Duration) (*Client, error) {
 	}, nil
 }
 
-func (c *Client) Search(ctx context.Context, tenantID uuid.UUID, query string, limit int) ([]Result, error) {
+func (c *Client) Search(ctx context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID) ([]Result, error) {
 	body, err := json.Marshal(searchRequest{
-		TenantID: tenantID,
-		Query:    query,
-		Limit:    limit,
+		TenantID:    tenantID,
+		Query:       query,
+		Limit:       limit,
+		DocumentIDs: documentIDs,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal search request: %w", err)
