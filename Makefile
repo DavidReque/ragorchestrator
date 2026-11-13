@@ -1,14 +1,23 @@
 SHELL := /bin/sh
 
-.PHONY: help test test-unit test-integration build compose-config compose-up compose-down compose-restart logs db-shell k8s-validate acceptance-up acceptance-down clean
+.PHONY: help lint test test-unit test-go test-python test-integration build compose-config compose-up compose-down compose-restart logs db-shell k8s-validate acceptance-up acceptance-down clean
 
 help: ## Show available targets
 	@awk 'BEGIN { FS = ":.*##" } /^[a-zA-Z0-9_-]+:.*##/ { printf "%-20s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
 
-test: test-unit ## Run unit tests
+lint: ## Run Go and Python linters
+	@./scripts/lint.sh
+
+test: test-unit ## Run all unit tests
 
 test-unit: ## Run Go and Python unit tests
 	@./scripts/test.sh unit
+
+test-go: ## Run Go unit tests
+	@./scripts/test.sh unit-go
+
+test-python: ## Run Python unit tests
+	@./scripts/test.sh unit-python
 
 test-integration: ## Run PostgreSQL-backed integration tests
 	@./scripts/test.sh integration

@@ -15,8 +15,11 @@ else
     exit 1
 fi
 
-run_unit() {
+run_unit_go() {
     go test ./cmd/api ./internal/admin ./internal/answer ./internal/auth ./internal/config ./internal/documents ./internal/http ./internal/processing ./internal/search ./internal/status ./internal/storage ./internal/upload -count=1
+}
+
+run_unit_python() {
     "${PYTHON_CMD[@]}" -m pytest \
         workers/parser/tests/test_event.py \
         workers/parser/tests/test_extractor.py \
@@ -45,6 +48,11 @@ run_unit() {
         services/search/tests/test_deployment_config.py -q
 }
 
+run_unit() {
+    run_unit_go
+    run_unit_python
+}
+
 run_integration() {
     DATABASE_URL_VALUE="${TEST_DATABASE_URL:-${DATABASE_URL:-}}"
     if [ -z "$DATABASE_URL_VALUE" ]; then
@@ -61,6 +69,12 @@ case "${1:-unit}" in
     unit)
         run_unit
         ;;
+    unit-go)
+        run_unit_go
+        ;;
+    unit-python)
+        run_unit_python
+        ;;
     integration)
         run_integration
         ;;
@@ -69,7 +83,7 @@ case "${1:-unit}" in
         run_integration
         ;;
     *)
-        printf 'Usage: %s {unit|integration|all}\n' "$0" >&2
+        printf 'Usage: %s {unit|unit-go|unit-python|integration|all}\n' "$0" >&2
         exit 2
         ;;
 esac

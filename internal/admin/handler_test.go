@@ -18,10 +18,10 @@ import (
 )
 
 type fakeAdminRepo struct {
-	createTenantFn   func(ctx context.Context, name, slug string) (store.Tenant, error)
-	setActiveFn      func(ctx context.Context, tenantID uuid.UUID, isActive bool) (store.Tenant, error)
-	createKeyFn      func(ctx context.Context, tenantID uuid.UUID, name, keyPrefix, keyHash string) (store.TenantAPIKey, error)
-	revokeKeyFn      func(ctx context.Context, tenantID, keyID uuid.UUID) error
+	createTenantFn func(ctx context.Context, name, slug string) (store.Tenant, error)
+	setActiveFn    func(ctx context.Context, tenantID uuid.UUID, isActive bool) (store.Tenant, error)
+	createKeyFn    func(ctx context.Context, tenantID uuid.UUID, name, keyPrefix, keyHash string) (store.TenantAPIKey, error)
+	revokeKeyFn    func(ctx context.Context, tenantID, keyID uuid.UUID) error
 }
 
 func (f *fakeAdminRepo) CreateTenant(ctx context.Context, name, slug string) (store.Tenant, error) {
