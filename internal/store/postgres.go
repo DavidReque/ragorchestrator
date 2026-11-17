@@ -62,6 +62,7 @@ type documentEmbedPayload struct {
 var _ Repository = (*PostgresRepository)(nil)
 var _ OutboxRepository = (*PostgresRepository)(nil)
 var _ TenantAuthenticator = (*PostgresRepository)(nil)
+var _ RateLimitCounter = (*PostgresRepository)(nil)
 var _ TenantAdminRepository = (*PostgresRepository)(nil)
 var _ DocumentRepository = (*PostgresRepository)(nil)
 
@@ -201,6 +202,27 @@ func (r *PostgresRepository) AuthenticateTenantKey(ctx context.Context, keyHash 
 		return Tenant{}, ErrInactiveTenant
 	}
 	return tenant, nil
+}
+
+// IncrementRateLimitWindow atomically counts one request for tenantID and bucket in the window starting at windowStart and returns the count for the current window. A newer windowStart resets the counter; an older one (replica clock skew) counts in the stored, newer window.
+func (r *PostgresRepository) IncrementRateLimitWindow(ctx context.Context, tenantID uuid.UUID, bucket string, windowStart time.Time) (int, error) {
+	var count int
+	err := r.pool.QueryRow(ctx, `
+		INSERT INTO tenant_rate_limits (tenant_id, bucket, window_start, request_count)
+		VALUES ($1, $2, $3, 1)
+		ON CONFLICT (tenant_id, bucket) DO UPDATE SET
+			request_count = CASE
+				WHEN EXCLUDED.window_start > tenant_rate_limits.window_start THEN 1
+				ELSE tenant_rate_limits.request_count + 1
+			END,
+			window_start = GREATEST(tenant_rate_limits.window_start, EXCLUDED.window_start)
+		RETURNING request_count`,
+		tenantID, bucket, windowStart,
+	).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("increment rate limit window: %w", err)
+	}
+	return count, nil
 }
 
 func (r *PostgresRepository) CreateDocumentTaskAndOutbox(ctx context.Context, document Document, task Task, event OutboxEvent) error {

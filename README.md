@@ -51,6 +51,7 @@ The system separates responsibilities into a Go API, a PDF parser worker, an ind
 - **Idempotent retries**: duplicate process and chunk events do not create duplicate terminal work.
 - **Document status, retry, and lifecycle management**: `GET /documents` and `GET /documents/{document_id}` expose per-tenant pipeline status (`processing`, `ready`, `failed`) derived from the document and its `document.parse`, `document.chunk`, and `document.embed` tasks. `POST /documents/{document_id}/retry` re-queues the failed stage (parse, chunk, or embed) for a failed document. `DELETE /documents/{document_id}` removes terminal documents and their stored file; active documents return `409 document_processing`.
 - **Stale task timeout recovery**: the outbox dispatcher marks tasks stuck in `processing` longer than `TASK_PROCESSING_TIMEOUT` as failed, so they can be retried through the API.
+- **Per-tenant rate limiting**: `POST /upload`, `POST /search`, and `POST /answer` are limited per tenant per UTC minute (configurable, shared across replicas through PostgreSQL). Excess requests return `429 {"error":"rate_limited"}` with a `Retry-After` header in seconds.
 - **Local and Kubernetes deployment**: Docker Compose supports local development; Kubernetes manifests deploy the API and workers independently.
 
 ## Architecture
@@ -136,6 +137,8 @@ curl -X POST http://localhost:8080/admin/tenants/$tenant_id/keys \
 ```
 
 All public endpoints (`/upload`, `/documents/*`, `/search`, `/answer`) require `Authorization: Bearer <tenant_api_key>`. The optional `X-Tenant-ID` header must match the tenant associated with the bearer key if it is provided.
+
+Per-tenant request limits for `POST /upload`, `POST /search`, and `POST /answer` are configured with `RATE_LIMIT_UPLOAD_PER_MINUTE`, `RATE_LIMIT_SEARCH_PER_MINUTE`, and `RATE_LIMIT_ANSWER_PER_MINUTE`; see [Configuration](docs/configuration.md).
 
 ### Semantic Search
 

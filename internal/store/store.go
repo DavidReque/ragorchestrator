@@ -178,6 +178,11 @@ type TenantAuthenticator interface {
 	AuthenticateTenantKey(ctx context.Context, keyHash string) (Tenant, error)
 }
 
+// RateLimitCounter increments the per-tenant fixed-window request counter for a bucket.
+type RateLimitCounter interface {
+	IncrementRateLimitWindow(ctx context.Context, tenantID uuid.UUID, bucket string, windowStart time.Time) (int, error)
+}
+
 type TenantAdminRepository interface {
 	CreateTenant(ctx context.Context, name, slug string) (Tenant, error)
 	SetTenantActive(ctx context.Context, tenantID uuid.UUID, isActive bool) (Tenant, error)

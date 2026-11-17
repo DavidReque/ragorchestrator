@@ -16,7 +16,7 @@ else
 fi
 
 run_unit_go() {
-    go test ./cmd/api ./internal/admin ./internal/answer ./internal/auth ./internal/config ./internal/documents ./internal/http ./internal/processing ./internal/search ./internal/status ./internal/storage ./internal/upload -count=1
+    go test ./cmd/api ./internal/admin ./internal/answer ./internal/auth ./internal/config ./internal/documents ./internal/http ./internal/processing ./internal/ratelimit ./internal/search ./internal/status ./internal/storage ./internal/upload -count=1
 }
 
 run_unit_python() {

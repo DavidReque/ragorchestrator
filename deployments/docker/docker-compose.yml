@@ -78,6 +78,9 @@ services:
       OUTBOX_BATCH_SIZE: "10"
       OUTBOX_LEASE: 30s
       TASK_PROCESSING_TIMEOUT: 5m
+      RATE_LIMIT_UPLOAD_PER_MINUTE: "30"
+      RATE_LIMIT_SEARCH_PER_MINUTE: "120"
+      RATE_LIMIT_ANSWER_PER_MINUTE: "20"
     ports:
       - "8080:8080"
     volumes:

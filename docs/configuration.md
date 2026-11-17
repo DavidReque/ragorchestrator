@@ -24,6 +24,9 @@ The API reads configuration from environment variables. Docker Compose supplies 
 | `ANSWER_SERVICE_TIMEOUT` | `60s` | Timeout for each internal answer call; must exceed `LLM_TIMEOUT`. |
 | `ADMIN_API_KEY` | empty | Bearer token for `/admin/*` endpoints. Required to create tenants and issue API keys. |
 | `TASK_PROCESSING_TIMEOUT` | `5m` | Maximum age of a `processing` task before the dispatcher marks it failed. |
+| `RATE_LIMIT_UPLOAD_PER_MINUTE` | `30` | Maximum `POST /upload` requests per tenant per UTC minute, shared across API replicas. `0` disables the limit. |
+| `RATE_LIMIT_SEARCH_PER_MINUTE` | `120` | Maximum `POST /search` requests per tenant per UTC minute, shared across API replicas. `0` disables the limit. |
+| `RATE_LIMIT_ANSWER_PER_MINUTE` | `20` | Maximum `POST /answer` requests per tenant per UTC minute, shared across API replicas. `0` disables the limit. |
 
 Durations must use Go duration syntax such as `1s` or `500ms`. Numeric limits and durations must be greater than zero.
 

@@ -18,6 +18,7 @@ import (
 	"ragorchestrator/internal/documents"
 	httpapi "ragorchestrator/internal/http"
 	"ragorchestrator/internal/processing"
+	"ragorchestrator/internal/ratelimit"
 	"ragorchestrator/internal/search"
 	"ragorchestrator/internal/status"
 	"ragorchestrator/internal/storage"
@@ -100,10 +101,10 @@ func run() (runErr error) {
 
 	fileStorage := storage.NewLocalStorage(cfg.UploadDir)
 	service := upload.NewService(repo, fileStorage)
-	uploadHandler := auth.RequireTenant(repo, upload.NewHandler(service))
+	uploadHandler := auth.RequireTenant(repo, ratelimit.Middleware(repo, ratelimit.BucketUpload, cfg.RateLimitUploadPerMinute, time.Now, upload.NewHandler(service)))
 	documentsHandler := auth.RequireTenant(repo, documents.NewHandler(repo, fileStorage))
-	searchHandler := auth.RequireTenant(repo, search.NewHandler(searchClient))
-	answerHandler := auth.RequireTenant(repo, answer.NewHandler(answerClient))
+	searchHandler := auth.RequireTenant(repo, ratelimit.Middleware(repo, ratelimit.BucketSearch, cfg.RateLimitSearchPerMinute, time.Now, search.NewHandler(searchClient)))
+	answerHandler := auth.RequireTenant(repo, ratelimit.Middleware(repo, ratelimit.BucketAnswer, cfg.RateLimitAnswerPerMinute, time.Now, answer.NewHandler(answerClient)))
 	adminHandler := admin.NewHandler(repo, cfg.AdminAPIKey)
 	statusHandler := status.NewHandler(repo, publisher, searchClient)
 	handler := httpapi.NewRouter(uploadHandler, documentsHandler, searchHandler, answerHandler, adminHandler, statusHandler)

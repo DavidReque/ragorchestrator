@@ -29,6 +29,9 @@ var environmentVariables = []string{
 	"OUTBOX_LEASE",
 	"ADMIN_API_KEY",
 	"TASK_PROCESSING_TIMEOUT",
+	"RATE_LIMIT_UPLOAD_PER_MINUTE",
+	"RATE_LIMIT_SEARCH_PER_MINUTE",
+	"RATE_LIMIT_ANSWER_PER_MINUTE",
 }
 
 func clearConfigEnvironment(t *testing.T) {
@@ -72,6 +75,9 @@ func TestLoadUsesDefaults(t *testing.T) {
 	require.Equal(t, 10, cfg.OutboxBatchSize)
 	require.Equal(t, 30*time.Second, cfg.OutboxLease)
 	require.Equal(t, "", cfg.AdminAPIKey)
+	require.Equal(t, 30, cfg.RateLimitUploadPerMinute)
+	require.Equal(t, 120, cfg.RateLimitSearchPerMinute)
+	require.Equal(t, 20, cfg.RateLimitAnswerPerMinute)
 }
 
 func TestLoadTrimsAdminAPIKeyAndTreatsWhitespaceAsEmpty(t *testing.T) {
@@ -240,25 +246,61 @@ func TestLoadUsesEnvironmentOverrides(t *testing.T) {
 	cfg, err := Load()
 	require.NoError(t, err)
 	require.Equal(t, Config{
-		HTTPAddr:              "127.0.0.1:9000",
-		DatabaseURL:           "postgres://db",
-		RabbitMQURL:           "amqp://broker",
-		RabbitMQExchange:      "documents",
-		RabbitMQQueue:         "processing",
-		RabbitMQKey:           "document.created",
-		RabbitMQChunkQueue:    "document-chunking",
-		RabbitMQChunkKey:      "document.chunk",
-		RabbitMQEmbedQueue:    "embedding-test",
-		RabbitMQEmbedKey:      "document.embed.test",
-		SearchServiceURL:      "http://search:9000",
-		SearchServiceTimeout:  3 * time.Second,
-		AnswerServiceTimeout:  20 * time.Second,
-		TaskProcessingTimeout: 2 * time.Minute,
-		UploadDir:             "/tmp/uploads",
-		MaxUploadBytes:        1024,
-		OutboxPollInterval:    250 * time.Millisecond,
-		OutboxBatchSize:       25,
-		OutboxLease:           45 * time.Second,
-		AdminAPIKey:           "admin-key-override",
+		HTTPAddr:                 "127.0.0.1:9000",
+		DatabaseURL:              "postgres://db",
+		RabbitMQURL:              "amqp://broker",
+		RabbitMQExchange:         "documents",
+		RabbitMQQueue:            "processing",
+		RabbitMQKey:              "document.created",
+		RabbitMQChunkQueue:       "document-chunking",
+		RabbitMQChunkKey:         "document.chunk",
+		RabbitMQEmbedQueue:       "embedding-test",
+		RabbitMQEmbedKey:         "document.embed.test",
+		SearchServiceURL:         "http://search:9000",
+		SearchServiceTimeout:     3 * time.Second,
+		AnswerServiceTimeout:     20 * time.Second,
+		TaskProcessingTimeout:    2 * time.Minute,
+		UploadDir:                "/tmp/uploads",
+		MaxUploadBytes:           1024,
+		OutboxPollInterval:       250 * time.Millisecond,
+		OutboxBatchSize:          25,
+		OutboxLease:              45 * time.Second,
+		AdminAPIKey:              "admin-key-override",
+		RateLimitUploadPerMinute: 30,
+		RateLimitSearchPerMinute: 120,
+		RateLimitAnswerPerMinute: 20,
 	}, cfg)
+}
+
+func TestLoadRateLimitOverridesAllowZero(t *testing.T) {
+	clearConfigEnvironment(t)
+	t.Setenv("RATE_LIMIT_UPLOAD_PER_MINUTE", "0")
+	t.Setenv("RATE_LIMIT_SEARCH_PER_MINUTE", " 5 ")
+	t.Setenv("RATE_LIMIT_ANSWER_PER_MINUTE", "1")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, 0, cfg.RateLimitUploadPerMinute)
+	require.Equal(t, 5, cfg.RateLimitSearchPerMinute)
+	require.Equal(t, 1, cfg.RateLimitAnswerPerMinute)
+}
+
+func TestLoadRejectsInvalidRateLimits(t *testing.T) {
+	names := []string{
+		"RATE_LIMIT_UPLOAD_PER_MINUTE",
+		"RATE_LIMIT_SEARCH_PER_MINUTE",
+		"RATE_LIMIT_ANSWER_PER_MINUTE",
+	}
+	for _, name := range names {
+		for _, value := range []string{"-1", "ten", "1.5", ""} {
+			t.Run(name+"="+value, func(t *testing.T) {
+				clearConfigEnvironment(t)
+				t.Setenv(name, value)
+
+				_, err := Load()
+				require.Error(t, err)
+				require.ErrorContains(t, err, name)
+			})
+		}
+	}
 }

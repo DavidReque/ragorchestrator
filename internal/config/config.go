@@ -10,26 +10,29 @@ import (
 )
 
 type Config struct {
-	HTTPAddr              string
-	DatabaseURL           string
-	RabbitMQURL           string
-	RabbitMQExchange      string
-	RabbitMQQueue         string
-	RabbitMQKey           string
-	RabbitMQChunkQueue    string
-	RabbitMQChunkKey      string
-	RabbitMQEmbedQueue    string
-	RabbitMQEmbedKey      string
-	UploadDir             string
-	MaxUploadBytes        int64
-	OutboxPollInterval    time.Duration
-	OutboxBatchSize       int
-	OutboxLease           time.Duration
-	SearchServiceURL      string
-	SearchServiceTimeout  time.Duration
-	AnswerServiceTimeout  time.Duration
-	TaskProcessingTimeout time.Duration
-	AdminAPIKey           string
+	HTTPAddr                 string
+	DatabaseURL              string
+	RabbitMQURL              string
+	RabbitMQExchange         string
+	RabbitMQQueue            string
+	RabbitMQKey              string
+	RabbitMQChunkQueue       string
+	RabbitMQChunkKey         string
+	RabbitMQEmbedQueue       string
+	RabbitMQEmbedKey         string
+	UploadDir                string
+	MaxUploadBytes           int64
+	OutboxPollInterval       time.Duration
+	OutboxBatchSize          int
+	OutboxLease              time.Duration
+	SearchServiceURL         string
+	SearchServiceTimeout     time.Duration
+	AnswerServiceTimeout     time.Duration
+	TaskProcessingTimeout    time.Duration
+	AdminAPIKey              string
+	RateLimitUploadPerMinute int
+	RateLimitSearchPerMinute int
+	RateLimitAnswerPerMinute int
 }
 
 func Load() (Config, error) {
@@ -118,27 +121,45 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	rateLimitUploadPerMinute, err := loadNonNegativeInt("RATE_LIMIT_UPLOAD_PER_MINUTE", 30)
+	if err != nil {
+		return Config{}, err
+	}
+
+	rateLimitSearchPerMinute, err := loadNonNegativeInt("RATE_LIMIT_SEARCH_PER_MINUTE", 120)
+	if err != nil {
+		return Config{}, err
+	}
+
+	rateLimitAnswerPerMinute, err := loadNonNegativeInt("RATE_LIMIT_ANSWER_PER_MINUTE", 20)
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
-		HTTPAddr:              httpAddr,
-		DatabaseURL:           os.Getenv("DATABASE_URL"),
-		RabbitMQURL:           os.Getenv("RABBITMQ_URL"),
-		RabbitMQExchange:      os.Getenv("RABBITMQ_EXCHANGE"),
-		RabbitMQQueue:         os.Getenv("RABBITMQ_QUEUE"),
-		RabbitMQKey:           rabbitMQKey,
-		RabbitMQChunkQueue:    rabbitMQChunkQueue,
-		RabbitMQChunkKey:      rabbitMQChunkKey,
-		RabbitMQEmbedQueue:    rabbitMQEmbedQueue,
-		RabbitMQEmbedKey:      rabbitMQEmbedKey,
-		UploadDir:             os.Getenv("UPLOAD_DIR"),
-		MaxUploadBytes:        maxUploadBytes,
-		OutboxPollInterval:    outboxPollInterval,
-		OutboxBatchSize:       outboxBatchSize,
-		OutboxLease:           outboxLease,
-		SearchServiceURL:      searchServiceURL,
-		SearchServiceTimeout:  searchServiceTimeout,
-		AnswerServiceTimeout:  answerServiceTimeout,
-		TaskProcessingTimeout: taskProcessingTimeout,
-		AdminAPIKey:           strings.TrimSpace(os.Getenv("ADMIN_API_KEY")),
+		HTTPAddr:                 httpAddr,
+		DatabaseURL:              os.Getenv("DATABASE_URL"),
+		RabbitMQURL:              os.Getenv("RABBITMQ_URL"),
+		RabbitMQExchange:         os.Getenv("RABBITMQ_EXCHANGE"),
+		RabbitMQQueue:            os.Getenv("RABBITMQ_QUEUE"),
+		RabbitMQKey:              rabbitMQKey,
+		RabbitMQChunkQueue:       rabbitMQChunkQueue,
+		RabbitMQChunkKey:         rabbitMQChunkKey,
+		RabbitMQEmbedQueue:       rabbitMQEmbedQueue,
+		RabbitMQEmbedKey:         rabbitMQEmbedKey,
+		UploadDir:                os.Getenv("UPLOAD_DIR"),
+		MaxUploadBytes:           maxUploadBytes,
+		OutboxPollInterval:       outboxPollInterval,
+		OutboxBatchSize:          outboxBatchSize,
+		OutboxLease:              outboxLease,
+		SearchServiceURL:         searchServiceURL,
+		SearchServiceTimeout:     searchServiceTimeout,
+		AnswerServiceTimeout:     answerServiceTimeout,
+		TaskProcessingTimeout:    taskProcessingTimeout,
+		AdminAPIKey:              strings.TrimSpace(os.Getenv("ADMIN_API_KEY")),
+		RateLimitUploadPerMinute: rateLimitUploadPerMinute,
+		RateLimitSearchPerMinute: rateLimitSearchPerMinute,
+		RateLimitAnswerPerMinute: rateLimitAnswerPerMinute,
 	}, nil
 }
 
@@ -168,6 +189,22 @@ func loadPositiveDuration(name string, fallback time.Duration) (time.Duration, e
 	}
 	if parsed <= 0 {
 		return 0, fmt.Errorf("%s must be greater than zero", name)
+	}
+	return parsed, nil
+}
+
+// loadNonNegativeInt loads an integer from the environment variable with the given name.
+func loadNonNegativeInt(name string, fallback int) (int, error) {
+	text, set := os.LookupEnv(name)
+	if !set {
+		return fallback, nil
+	}
+	parsed, err := strconv.Atoi(strings.TrimSpace(text))
+	if err != nil {
+		return 0, fmt.Errorf("parse %s: %w", name, err)
+	}
+	if parsed < 0 {
+		return 0, fmt.Errorf("%s must be zero or greater", name)
 	}
 	return parsed, nil
 }

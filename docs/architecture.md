@@ -9,6 +9,7 @@ RAG Orchestrator accepts a PDF synchronously, persists its metadata and processi
 | `cmd/api/` | Loads configuration, wires dependencies, starts the HTTP server, and handles shutdown. |
 | `internal/config/` | Environment configuration, defaults, and validation. |
 | `internal/auth/` | Tenant API key validation and authentication middleware. |
+| `internal/ratelimit/` | Per-tenant fixed-window rate limiting middleware for `upload`, `search`, and `answer`. |
 | `internal/admin/` | Operator-protected tenant and API key management endpoints. |
 | `internal/upload/` | Upload validation, persistence orchestration, and `POST /upload`. |
 | `internal/status/` | Liveness and readiness endpoints. |
@@ -71,6 +72,8 @@ All public endpoints (`POST /upload`, `POST /search`, `POST /answer`) require a 
 Tenant and key management happens through `/admin/*`, which is protected by a single deployment-wide `ADMIN_API_KEY` compared in constant time. When `ADMIN_API_KEY` is not configured, `/admin/*` returns `503 service_unavailable`; invalid or missing bearer tokens return `401 unauthorized`.
 
 The service does not store API keys in plain text. PostgreSQL holds only a short `key_prefix` (for identification) and the `key_hash`. The plaintext key is returned once, in the `201` response of `POST /admin/tenants/{tenant_id}/keys`.
+
+For `POST /upload`, `POST /search`, and `POST /answer`, requests pass through `auth.RequireTenant` → `ratelimit.Middleware` → feature handler. The rate limiter increments a per-tenant, per-bucket counter in the `tenant_rate_limits` table (one row per `(tenant_id, bucket)` with a fixed one-minute UTC window) before the feature handler reads or processes the request. When the count exceeds the configured per-minute limit, the middleware responds with `429 {"error":"rate_limited"}` and a `Retry-After` header in whole seconds; a database error while counting returns `503 {"error":"service_unavailable"}`. `GET/DELETE/POST /documents*`, `/admin/*`, `/healthz`, and `/readyz` are not rate limited.
 
 The dispatcher leases pending outbox rows, publishes them with publisher confirms, and marks them `published` only after confirmation. Failed publishes return to `pending` with exponential backoff. Delivery is at least once, so workers must handle duplicate events idempotently.
 

@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -53,7 +55,7 @@ func TestMain(m *testing.M) {
 }
 
 func ensureTestSchema(ctx context.Context) error {
-	var tenantsExists, outboxExists, pagesExists, chunksExists, embeddingsExists, embeddingsIndexExists, tenantAPIKeysExists bool
+	var tenantsExists, outboxExists, pagesExists, chunksExists, embeddingsExists, embeddingsIndexExists, tenantAPIKeysExists, tenantRateLimitsExists bool
 	if err := testPool.QueryRow(ctx, `
 		SELECT
 			to_regclass('public.tenants') IS NOT NULL,
@@ -62,8 +64,9 @@ func ensureTestSchema(ctx context.Context) error {
 			to_regclass('public.document_chunks') IS NOT NULL,
 			to_regclass('public.document_embeddings') IS NOT NULL,
 			to_regclass('public.document_embeddings_embedding_hnsw_idx') IS NOT NULL,
-			to_regclass('public.tenant_api_keys') IS NOT NULL`).
-		Scan(&tenantsExists, &outboxExists, &pagesExists, &chunksExists, &embeddingsExists, &embeddingsIndexExists, &tenantAPIKeysExists); err != nil {
+			to_regclass('public.tenant_api_keys') IS NOT NULL,
+			to_regclass('public.tenant_rate_limits') IS NOT NULL`).
+		Scan(&tenantsExists, &outboxExists, &pagesExists, &chunksExists, &embeddingsExists, &embeddingsIndexExists, &tenantAPIKeysExists, &tenantRateLimitsExists); err != nil {
 		return err
 	}
 
@@ -130,6 +133,15 @@ func ensureTestSchema(ctx context.Context) error {
 		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000007_tenant_auth.up.sql"))
 		if err != nil {
 			return fmt.Errorf("read tenant auth migration: %w", err)
+		}
+		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
+			return err
+		}
+	}
+	if !tenantRateLimitsExists {
+		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000008_tenant_rate_limits.up.sql"))
+		if err != nil {
+			return fmt.Errorf("read tenant rate limits migration: %w", err)
 		}
 		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
 			return err
@@ -1026,4 +1038,72 @@ func TestFailStaleProcessingTasksMarksTimedOutTasksAndParseDocuments(t *testing.
 	detail3, err := repo.GetDocument(ctx, tenantID, doc3.ID)
 	require.NoError(t, err)
 	require.Equal(t, PipelineStatusProcessing, detail3.PipelineStatus)
+}
+
+func TestIncrementRateLimitWindowCountsResetsAndIsolates(t *testing.T) {
+	repo := newPostgresRepository(t)
+	ctx := context.Background()
+	tenantA := insertActiveTenant(t)
+	tenantB := insertActiveTenant(t)
+	w0 := time.Date(2026, 11, 12, 12, 0, 0, 0, time.UTC)
+	w1 := w0.Add(time.Minute)
+
+	increment := func(tenantID uuid.UUID, bucket string, windowStart time.Time) int {
+		t.Helper()
+		count, err := repo.IncrementRateLimitWindow(ctx, tenantID, bucket, windowStart)
+		require.NoError(t, err)
+		return count
+	}
+
+	require.Equal(t, 1, increment(tenantA, "answer", w0))
+	require.Equal(t, 2, increment(tenantA, "answer", w0))
+	require.Equal(t, 1, increment(tenantA, "search", w0), "buckets are independent")
+	require.Equal(t, 1, increment(tenantB, "answer", w0), "tenants are independent")
+	require.Equal(t, 1, increment(tenantA, "answer", w1), "a newer window resets the counter")
+	require.Equal(t, 2, increment(tenantA, "answer", w0), "an older window (clock skew) counts in the current window")
+	require.Equal(t, 3, increment(tenantA, "answer", w1))
+
+	var storedWindow time.Time
+	require.NoError(t, testPool.QueryRow(ctx,
+		`SELECT window_start FROM tenant_rate_limits WHERE tenant_id = $1 AND bucket = 'answer'`,
+		tenantA).Scan(&storedWindow))
+	require.True(t, storedWindow.Equal(w1), "window_start never moves backwards")
+}
+
+func TestIncrementRateLimitWindowIsAtomicUnderConcurrency(t *testing.T) {
+	repo := newPostgresRepository(t)
+	ctx := context.Background()
+	tenantID := insertActiveTenant(t)
+	windowStart := time.Date(2026, 11, 12, 12, 0, 0, 0, time.UTC)
+
+	const workers = 20
+	results := make([]int, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i], errs[i] = repo.IncrementRateLimitWindow(ctx, tenantID, "upload", windowStart)
+		}(i)
+	}
+	wg.Wait()
+
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+	sort.Ints(results)
+	expected := make([]int, workers)
+	for i := range expected {
+		expected[i] = i + 1
+	}
+	require.Equal(t, expected, results)
+}
+
+func TestIncrementRateLimitWindowRejectsUnknownBucket(t *testing.T) {
+	repo := newPostgresRepository(t)
+	tenantID := insertActiveTenant(t)
+
+	_, err := repo.IncrementRateLimitWindow(context.Background(), tenantID, "documents", time.Now().UTC().Truncate(time.Minute))
+	require.Error(t, err)
 }
