@@ -27,6 +27,8 @@ class Citation:
     document_id: UUID
     filename: str
     chunk_index: int
+    page_start: int
+    page_end: int
     content: str
     score: float
 
@@ -54,12 +56,14 @@ class AnswerService:
         query: str,
         limit: int,
         document_ids: tuple[UUID, ...] | None = None,
+        min_score: float | None = None,
     ) -> AnswerResult:
         results = self._search.search(
             tenant_id,
             query,
             min(limit, self._answer_context_chunks),
             document_ids,
+            min_score,
         )
         if not results:
             return AnswerResult(answer=None, citations=())
@@ -93,6 +97,8 @@ def _citation(citation_id: int, result: SearchResult) -> Citation:
         document_id=result.document_id,
         filename=result.filename,
         chunk_index=result.chunk_index,
+        page_start=result.page_start,
+        page_end=result.page_end,
         content=result.content,
         score=result.score,
     )

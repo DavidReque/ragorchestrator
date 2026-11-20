@@ -25,6 +25,8 @@ RESULT = SearchResult(
     document_id=UUID("c2c29569-3678-47c6-80dc-b84bc8bdf094"),
     filename="manual.pdf",
     chunk_index=2,
+    page_start=3,
+    page_end=4,
     content="texto del chunk",
     score=0.82,
 )
@@ -58,6 +60,7 @@ class FakeRepository:
         model_name,
         embedder_version,
         document_ids=None,
+        min_score=None,
     ):
         self.search_calls.append(
             (
@@ -67,6 +70,7 @@ class FakeRepository:
                 model_name,
                 embedder_version,
                 document_ids,
+                min_score,
             )
         )
         if self.search_error is not None:
@@ -130,6 +134,8 @@ def test_search_returns_results_with_expected_fields():
                 "document_id": str(RESULT.document_id),
                 "filename": "manual.pdf",
                 "chunk_index": 2,
+                "page_start": 3,
+                "page_end": 4,
                 "content": "texto del chunk",
                 "score": 0.82,
             }
@@ -269,6 +275,8 @@ def test_answer_returns_grounded_response_with_citations():
                 "document_id": str(RESULT.document_id),
                 "filename": "manual.pdf",
                 "chunk_index": 2,
+                "page_start": 3,
+                "page_end": 4,
                 "content": "texto del chunk",
                 "score": 0.82,
             }
@@ -481,6 +489,63 @@ def test_search_and_answer_reject_invalid_document_ids(invalid_document_ids):
     answer_resp = client.post(
         "/internal/answer",
         json=answer_body(document_ids=invalid_document_ids),
+    )
+
+    assert search_resp.status_code == 400
+    assert search_resp.json() == {"error": "bad_request"}
+    assert answer_resp.status_code == 400
+    assert answer_resp.json() == {"error": "bad_request"}
+
+
+@pytest.mark.parametrize("min_score", [0.0, 0.65, 1.0, 0, 1, None])
+def test_search_and_answer_accept_valid_min_score(min_score):
+    repository = FakeRepository()
+    client = client_for(
+        repository=repository,
+        chat_provider=FakeChatProvider(response="respuesta [1]"),
+        settings=ANSWER_SETTINGS,
+    )
+
+    search_resp = client.post(
+        "/internal/search",
+        json={
+            "tenant_id": str(TENANT_ID),
+            "query": "consulta",
+            "min_score": min_score,
+        },
+    )
+    answer_resp = client.post(
+        "/internal/answer",
+        json=answer_body(min_score=min_score),
+    )
+
+    expected = float(min_score) if min_score is not None else None
+    assert search_resp.status_code == 200
+    assert answer_resp.status_code == 200
+    assert repository.search_calls[0][6] == expected
+    assert repository.search_calls[1][6] == expected
+
+
+@pytest.mark.parametrize(
+    "invalid_min_score",
+    [-0.01, -1, 1.01, 2, "0.5", True, False, [0.5], {}],
+)
+def test_search_and_answer_reject_invalid_min_score(invalid_min_score):
+    client = client_for(
+        chat_provider=FakeChatProvider(), settings=ANSWER_SETTINGS
+    )
+
+    search_resp = client.post(
+        "/internal/search",
+        json={
+            "tenant_id": str(TENANT_ID),
+            "query": "consulta",
+            "min_score": invalid_min_score,
+        },
+    )
+    answer_resp = client.post(
+        "/internal/answer",
+        json=answer_body(min_score=invalid_min_score),
     )
 
     assert search_resp.status_code == 400

@@ -26,6 +26,7 @@ class SearchService:
         query: str,
         limit: int,
         document_ids: tuple[UUID, ...] | None = None,
+        min_score: float | None = None,
     ) -> tuple[SearchResult, ...]:
         if not self._repository.tenant_is_active(tenant_id):
             raise TenantInactiveError("tenant is inactive or missing")
@@ -37,4 +38,5 @@ class SearchService:
             self._embedding.model_name,
             self._embedding.version,
             document_ids,
+            min_score,
         )

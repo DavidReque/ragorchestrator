@@ -18,6 +18,8 @@ type Citation struct {
 	DocumentID uuid.UUID `json:"document_id"`
 	Filename   string    `json:"filename"`
 	ChunkIndex int       `json:"chunk_index"`
+	PageStart  int       `json:"page_start"`
+	PageEnd    int       `json:"page_end"`
 	Content    string    `json:"content"`
 	Score      float64   `json:"score"`
 }
@@ -28,5 +30,5 @@ type Response struct {
 }
 
 type Answerer interface {
-	Answer(context.Context, uuid.UUID, string, int, []uuid.UUID) (Response, error)
+	Answer(context.Context, uuid.UUID, string, int, []uuid.UUID, *float64) (Response, error)
 }

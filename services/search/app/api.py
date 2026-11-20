@@ -24,6 +24,9 @@ class _TenantQueryRequest(BaseModel):
     tenant_id: UUID
     query: str
     document_ids: tuple[UUID, ...] | None = None
+    min_score: float | None = Field(
+        default=None, ge=0.0, le=1.0, allow_inf_nan=False
+    )
 
     @field_validator("tenant_id", mode="before")
     @classmethod
@@ -128,6 +131,7 @@ def create_app(
                 request.query,
                 request.limit,
                 request.document_ids,
+                request.min_score,
             )
         except TenantInactiveError:
             return JSONResponse(
@@ -159,6 +163,7 @@ def create_app(
                 request.query,
                 request.limit,
                 request.document_ids,
+                request.min_score,
             )
         except TenantInactiveError:
             return JSONResponse(

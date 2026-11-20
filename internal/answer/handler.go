@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 
@@ -21,6 +22,7 @@ type handlerRequest struct {
 	Query       string    `json:"query"`
 	Limit       *int      `json:"limit"`
 	DocumentIDs *[]string `json:"document_ids"`
+	MinScore    *float64  `json:"min_score"`
 }
 
 func NewHandler(answerer Answerer) http.Handler {
@@ -69,8 +71,13 @@ func handleAnswer(w http.ResponseWriter, r *http.Request, answerer Answerer) {
 		writeError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
+	minScore, ok := validateMinScore(request.MinScore)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "bad_request")
+		return
+	}
 
-	result, err := answerer.Answer(r.Context(), tenantID, query, limit, documentIDs)
+	result, err := answerer.Answer(r.Context(), tenantID, query, limit, documentIDs, minScore)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrInvalidQuery):
@@ -109,6 +116,16 @@ func parseDocumentIDs(raw *[]string) ([]uuid.UUID, bool) {
 		}
 	}
 	return deduped, true
+}
+
+func validateMinScore(raw *float64) (*float64, bool) {
+	if raw == nil {
+		return nil, true
+	}
+	if math.IsNaN(*raw) || math.IsInf(*raw, 0) || *raw < 0 || *raw > 1 {
+		return nil, false
+	}
+	return raw, true
 }
 
 func writeError(w http.ResponseWriter, status int, message string) {

@@ -12,6 +12,8 @@ class SearchResult:
     document_id: UUID
     filename: str # Original filename of the document
     chunk_index: int # Index of the chunk within the document
+    page_start: int # Starting page number of the chunk
+    page_end: int # Ending page number of the chunk
     content: str # Text content of the chunk
     score: float # Similarity score between the query vector and the chunk's embedding
 
@@ -22,6 +24,8 @@ SELECT
     d.id,
     d.original_filename,
     c.chunk_index,
+    c.page_start,
+    c.page_end,
     c.text_content,
     1 - (e.embedding <=> %(query_vector)s) AS score
 FROM document_embeddings AS e
@@ -54,6 +58,8 @@ SELECT
     d.id,
     d.original_filename,
     c.chunk_index,
+    c.page_start,
+    c.page_end,
     c.text_content,
     1 - (e.embedding <=> %(query_vector)s) AS score
 FROM document_embeddings AS e
@@ -120,6 +126,7 @@ class SearchRepository:
         model_name: str,
         embedder_version: str,
         document_ids: tuple[UUID, ...] | None = None,
+        min_score: float | None = None,
     ) -> tuple[SearchResult, ...]:
         parameters = {
             "query_vector": Vector(list(vector)),
@@ -139,16 +146,21 @@ class SearchRepository:
                 rows = cursor.fetchall()
         finally:
             connection.close()
-        return tuple(
+        results = tuple(
             SearchResult(
                 document_id=row[0],
                 filename=row[1],
                 chunk_index=row[2],
-                content=row[3],
-                score=float(row[4]),
+                page_start=row[3],
+                page_end=row[4],
+                content=row[5],
+                score=float(row[6]),
             )
             for row in rows
         )
+        if min_score is not None:
+            return tuple(result for result in results if result.score >= min_score)
+        return results
 
     def _open(self) -> psycopg.Connection:
         connection = self._connection_factory()

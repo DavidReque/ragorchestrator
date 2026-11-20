@@ -94,6 +94,8 @@ def test_search_returns_filename_chunk_index_and_content_only(
     second_chunk = results[1]
     assert second_chunk.filename == "manual.pdf"
     assert second_chunk.chunk_index == 1
+    assert second_chunk.page_start == 2
+    assert second_chunk.page_end == 3
     assert second_chunk.content == "segundo chunk"
     assert not hasattr(second_chunk, "storage_path")
 
@@ -169,3 +171,61 @@ def test_search_passes_document_ids_sql_when_filter_is_present():
     assert "document_ids" not in executed[0][1]
     assert executed[1][0] == SEARCH_BY_DOCUMENTS_SQL
     assert executed[1][1]["document_ids"] == [doc_id]
+
+
+def test_search_filters_by_min_score_inclusively_and_maps_pages():
+    doc_id = uuid4()
+    rows = [
+        (doc_id, "manual.pdf", 0, 1, 1, "chunk alto", 0.9),
+        (doc_id, "manual.pdf", 1, 2, 3, "chunk limite", 0.6),
+        (doc_id, "manual.pdf", 2, 4, 5, "chunk bajo", 0.2),
+    ]
+
+    class FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def execute(self, sql, params=None):
+            pass
+
+        def fetchall(self):
+            return rows
+
+    class FakeConnection:
+        def cursor(self):
+            return FakeCursor()
+
+        def close(self):
+            pass
+
+    repo = SearchRepository(lambda: FakeConnection())
+    repo._open = lambda: FakeConnection()
+
+    filtered = repo.search(
+        uuid4(), query_vector(), 5, MODEL, VERSION, None, 0.6
+    )
+
+    assert [(r.chunk_index, r.page_start, r.page_end, r.score) for r in filtered] == [
+        (0, 1, 1, 0.9),
+        (1, 2, 3, 0.6),
+    ]
+
+
+def test_search_filters_by_min_score_in_postgres(repository, search_fixture):
+    results = repository.search(
+        search_fixture.tenant_active,
+        query_vector(),
+        10,
+        MODEL,
+        VERSION,
+        None,
+        0.6,
+    )
+
+    assert [(r.document_id, r.chunk_index, r.page_start, r.page_end) for r in results] == [
+        (search_fixture.document_main, 0, 1, 1),
+        (search_fixture.document_main, 1, 2, 3),
+    ]

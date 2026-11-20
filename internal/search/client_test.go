@@ -37,24 +37,27 @@ func TestClientSearchSendsTenantQueryAndLimit(t *testing.T) {
 		gotRawBody = string(raw)
 		require.NoError(t, json.Unmarshal(raw, &gotBody))
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"results":[{"document_id":"` + tenantID.String() + `","filename":"manual.pdf","chunk_index":2,"content":"texto","score":0.82}]}`))
+		_, _ = w.Write([]byte(`{"results":[{"document_id":"` + tenantID.String() + `","filename":"manual.pdf","chunk_index":2,"page_start":3,"page_end":4,"content":"texto","score":0.82}]}`))
 	}))
 	defer server.Close()
 
 	client, err := NewClient(server.URL, time.Second)
 	require.NoError(t, err)
 
-	results, err := client.Search(context.Background(), tenantID, "consulta", 5, nil)
+	results, err := client.Search(context.Background(), tenantID, "consulta", 5, nil, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, http.MethodPost, gotMethod)
 	require.Equal(t, "/internal/search", gotPath)
 	require.NotContains(t, gotRawBody, `"document_ids"`)
+	require.NotContains(t, gotRawBody, `"min_score"`)
 	require.Equal(t, searchRequest{TenantID: tenantID, Query: "consulta", Limit: 5}, gotBody)
 	require.Equal(t, []Result{{
 		DocumentID: tenantID,
 		Filename:   "manual.pdf",
 		ChunkIndex: 2,
+		PageStart:  3,
+		PageEnd:    4,
 		Content:    "texto",
 		Score:      0.82,
 	}}, results)
@@ -79,11 +82,43 @@ func TestClientSearchSendsDocumentIDsWhenProvided(t *testing.T) {
 	client, err := NewClient(server.URL, time.Second)
 	require.NoError(t, err)
 
-	_, err = client.Search(context.Background(), tenantID, "consulta", 5, []uuid.UUID{docID1, docID2})
+	_, err = client.Search(context.Background(), tenantID, "consulta", 5, []uuid.UUID{docID1, docID2}, nil)
 
 	require.NoError(t, err)
 	require.Contains(t, gotRawBody, `"document_ids"`)
 	require.Equal(t, []uuid.UUID{docID1, docID2}, gotBody.DocumentIDs)
+}
+
+func TestClientSearchSendsMinScoreIncludingZeroWhenProvided(t *testing.T) {
+	for _, value := range []float64{0.0, 0.75} {
+		minScore := value
+		tenantID := uuid.New()
+		var gotRawBody string
+		var gotBody searchRequest
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			gotRawBody = string(raw)
+			require.NoError(t, json.Unmarshal(raw, &gotBody))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"results":[]}`))
+		}))
+
+		client, err := NewClient(server.URL, time.Second)
+		require.NoError(t, err)
+
+		_, err = client.Search(context.Background(), tenantID, "consulta", 5, nil, &minScore)
+		server.Close()
+
+		require.NoError(t, err)
+		if minScore == 0.0 {
+			require.Contains(t, gotRawBody, `"min_score":0`)
+		} else {
+			require.Contains(t, gotRawBody, `"min_score":0.75`)
+		}
+		require.NotNil(t, gotBody.MinScore)
+		require.Equal(t, minScore, *gotBody.MinScore)
+	}
 }
 
 func TestClientSearchMapsUpstreamErrors(t *testing.T) {
@@ -106,7 +141,7 @@ func TestClientSearchMapsUpstreamErrors(t *testing.T) {
 			client, err := NewClient(server.URL, time.Second)
 			require.NoError(t, err)
 
-			_, err = client.Search(context.Background(), uuid.New(), "consulta", 10, nil)
+			_, err = client.Search(context.Background(), uuid.New(), "consulta", 10, nil, nil)
 
 			require.ErrorIs(t, err, test.wantErr)
 		})
@@ -121,7 +156,7 @@ func TestClientSearchRejectsMalformedResponse(t *testing.T) {
 	client, err := NewClient(server.URL, time.Second)
 	require.NoError(t, err)
 
-	_, err = client.Search(context.Background(), uuid.New(), "consulta", 10, nil)
+	_, err = client.Search(context.Background(), uuid.New(), "consulta", 10, nil, nil)
 
 	require.ErrorIs(t, err, ErrUnavailable)
 }
@@ -132,7 +167,7 @@ func TestClientSearchReportsNetworkFailureAndTimeout(t *testing.T) {
 	offline.Close()
 	client, err := NewClient(offlineURL, time.Second)
 	require.NoError(t, err)
-	_, err = client.Search(context.Background(), uuid.New(), "consulta", 10, nil)
+	_, err = client.Search(context.Background(), uuid.New(), "consulta", 10, nil, nil)
 	require.ErrorIs(t, err, ErrUnavailable)
 
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -142,7 +177,7 @@ func TestClientSearchReportsNetworkFailureAndTimeout(t *testing.T) {
 	defer slow.Close()
 	client, err = NewClient(slow.URL, 10*time.Millisecond)
 	require.NoError(t, err)
-	_, err = client.Search(context.Background(), uuid.New(), "consulta", 10, nil)
+	_, err = client.Search(context.Background(), uuid.New(), "consulta", 10, nil, nil)
 	require.ErrorIs(t, err, ErrUnavailable)
 }
 

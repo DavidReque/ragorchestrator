@@ -23,14 +23,16 @@ type fakeAnswerer struct {
 	query       string
 	limit       int
 	documentIDs []uuid.UUID
+	minScore    *float64
 }
 
-func (f *fakeAnswerer) Answer(_ context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID) (Response, error) {
+func (f *fakeAnswerer) Answer(_ context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID, minScore *float64) (Response, error) {
 	f.calls++
 	f.tenantID = tenantID
 	f.query = query
 	f.limit = limit
 	f.documentIDs = documentIDs
+	f.minScore = minScore
 	return f.response, f.err
 }
 
@@ -61,6 +63,8 @@ func TestAnswerReturnsGroundedResponseAndPassesArguments(t *testing.T) {
 			DocumentID: documentID,
 			Filename:   "manual.pdf",
 			ChunkIndex: 2,
+			PageStart:  3,
+			PageEnd:    4,
 			Content:    "texto",
 			Score:      0.82,
 		}},
@@ -69,12 +73,13 @@ func TestAnswerReturnsGroundedResponseAndPassesArguments(t *testing.T) {
 	response := serveAnswer(answerer, newAnswerRequest(testTenantID, `{"query":"consulta"}`))
 
 	require.Equal(t, http.StatusOK, response.Code)
-	require.JSONEq(t, `{"answer":"respuesta [1]","citations":[{"id":1,"document_id":"`+documentID.String()+`","filename":"manual.pdf","chunk_index":2,"content":"texto","score":0.82}]}`, response.Body.String())
+	require.JSONEq(t, `{"answer":"respuesta [1]","citations":[{"id":1,"document_id":"`+documentID.String()+`","filename":"manual.pdf","chunk_index":2,"page_start":3,"page_end":4,"content":"texto","score":0.82}]}`, response.Body.String())
 	require.Equal(t, 1, answerer.calls)
 	require.Equal(t, testTenantID, answerer.tenantID)
 	require.Equal(t, "consulta", answerer.query)
 	require.Equal(t, 5, answerer.limit)
 	require.Nil(t, answerer.documentIDs)
+	require.Nil(t, answerer.minScore)
 }
 
 func TestAnswerAcceptsAndDeduplicatesDocumentIDs(t *testing.T) {
@@ -118,6 +123,37 @@ func TestAnswerAcceptsLimitRange(t *testing.T) {
 	}
 }
 
+func TestAnswerAcceptsMinScoreRange(t *testing.T) {
+	zero := 0.0
+	mid := 0.65
+	one := 1.0
+	tests := []struct {
+		name string
+		raw  string
+		want *float64
+	}{
+		{name: "zero", raw: "0", want: &zero},
+		{name: "mid", raw: "0.65", want: &mid},
+		{name: "one", raw: "1", want: &one},
+		{name: "null", raw: "null", want: nil},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			answerer := &fakeAnswerer{}
+			response := serveAnswer(answerer, newAnswerRequest(testTenantID, `{"query":"consulta","min_score":`+test.raw+`}`))
+
+			require.Equal(t, http.StatusOK, response.Code)
+			if test.want == nil {
+				require.Nil(t, answerer.minScore)
+			} else {
+				require.NotNil(t, answerer.minScore)
+				require.Equal(t, *test.want, *answerer.minScore)
+			}
+		})
+	}
+}
+
 func TestAnswerRejectsInvalidRequests(t *testing.T) {
 	over50Identical := make([]string, 51)
 	for i := range over50Identical {
@@ -134,6 +170,9 @@ func TestAnswerRejectsInvalidRequests(t *testing.T) {
 		{name: "zero limit", body: `{"query":"consulta","limit":0}`},
 		{name: "negative limit", body: `{"query":"consulta","limit":-1}`},
 		{name: "limit over maximum", body: `{"query":"consulta","limit":11}`},
+		{name: "negative min_score", body: `{"query":"consulta","min_score":-0.01}`},
+		{name: "min_score over 1", body: `{"query":"consulta","min_score":1.01}`},
+		{name: "string min_score", body: `{"query":"consulta","min_score":"0.5"}`},
 		{name: "empty document_ids", body: `{"query":"consulta","document_ids":[]}`},
 		{name: "invalid document_id uuid", body: `{"query":"consulta","document_ids":["not-a-uuid"]}`},
 		{name: "blank document_id", body: `{"query":"consulta","document_ids":["   "]}`},

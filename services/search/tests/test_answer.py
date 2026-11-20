@@ -15,6 +15,8 @@ def sample_result(**overrides):
         document_id=uuid4(),
         filename="manual.pdf",
         chunk_index=2,
+        page_start=3,
+        page_end=4,
         content="texto del chunk",
         score=0.82,
     )
@@ -28,8 +30,8 @@ class FakeSearch:
         self.error = error
         self.calls = []
 
-    def search(self, tenant_id, query, limit, document_ids=None):
-        self.calls.append((tenant_id, query, limit, document_ids))
+    def search(self, tenant_id, query, limit, document_ids=None, min_score=None):
+        self.calls.append((tenant_id, query, limit, document_ids, min_score))
         if self.error is not None:
             raise self.error
         return self.results
@@ -60,7 +62,7 @@ def test_answer_passes_tenant_query_and_min_of_limit_and_cap(requested, cap, exp
 
     service.answer(TENANT_ID, "consulta", requested)
 
-    assert search.calls == [(TENANT_ID, "consulta", expected, None)]
+    assert search.calls == [(TENANT_ID, "consulta", expected, None, None)]
 
 
 def test_answer_forwards_document_ids_to_search():
@@ -70,15 +72,35 @@ def test_answer_forwards_document_ids_to_search():
 
     service.answer(TENANT_ID, "consulta", 4, doc_ids)
 
-    assert search.calls == [(TENANT_ID, "consulta", 4, doc_ids)]
+    assert search.calls == [(TENANT_ID, "consulta", 4, doc_ids, None)]
+
+
+def test_answer_forwards_min_score_to_search():
+    doc_ids = (uuid4(),)
+    search = FakeSearch(results=(sample_result(),))
+    service = AnswerService(search, FakeLLM(), 5)
+
+    service.answer(TENANT_ID, "consulta", 4, doc_ids, 0.8)
+
+    assert search.calls == [(TENANT_ID, "consulta", 4, doc_ids, 0.8)]
 
 
 def test_answer_returns_grounded_text_with_mapped_citations():
     first = sample_result(
-        filename="manual.pdf", chunk_index=2, content="texto uno", score=0.9
+        filename="manual.pdf",
+        chunk_index=2,
+        page_start=1,
+        page_end=2,
+        content="texto uno",
+        score=0.9,
     )
     second = sample_result(
-        filename="notas.pdf", chunk_index=0, content="texto dos", score=0.7
+        filename="notas.pdf",
+        chunk_index=0,
+        page_start=5,
+        page_end=5,
+        content="texto dos",
+        score=0.7,
     )
     llm = FakeLLM(response="Revisa el filtro [1] y la válvula [2].")
     service = AnswerService(FakeSearch(results=(first, second)), llm, 5)
@@ -93,6 +115,8 @@ def test_answer_returns_grounded_text_with_mapped_citations():
                 document_id=first.document_id,
                 filename="manual.pdf",
                 chunk_index=2,
+                page_start=1,
+                page_end=2,
                 content="texto uno",
                 score=0.9,
             ),
@@ -101,6 +125,8 @@ def test_answer_returns_grounded_text_with_mapped_citations():
                 document_id=second.document_id,
                 filename="notas.pdf",
                 chunk_index=0,
+                page_start=5,
+                page_end=5,
                 content="texto dos",
                 score=0.7,
             ),

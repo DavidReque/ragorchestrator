@@ -134,6 +134,8 @@ def insert_chunk(
     embedding: str,
     model_name: str = EMBEDDING_MODEL,
     embedder_version: str = EMBEDDING_VERSION,
+    page_start: int = 1,
+    page_end: int = 1,
 ) -> None:
     cursor.execute(
         """
@@ -141,12 +143,14 @@ def insert_chunk(
             document_id, chunk_index, text_content, page_start, page_end,
             char_start, char_end, content_hash, chunker_version
         )
-        VALUES (%s, %s, %s, 1, 1, %s, %s, %s, 'chars-v1')
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'chars-v1')
         """,
         (
             document_id,
             chunk_index,
             text,
+            page_start,
+            page_end,
             chunk_index * 10,
             chunk_index * 10 + 10,
             content_hash(text),
@@ -206,6 +210,8 @@ def seed_search_data(connection, schema: str) -> SearchFixture:
         insert_chunk(
             cursor, document_main, 1, "segundo chunk",
             vector_literal((0, 0.6), (1, 0.8)),
+            page_start=2,
+            page_end=3,
         )
 
         document_orthogonal = insert_document(cursor, tenant_active, "notas.pdf")

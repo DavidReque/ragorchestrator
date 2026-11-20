@@ -35,6 +35,7 @@ class FakeRepository:
         model_name,
         embedder_version,
         document_ids=None,
+        min_score=None,
     ):
         self.events.append("search")
         self.search_calls.append(
@@ -45,6 +46,7 @@ class FakeRepository:
                 model_name,
                 embedder_version,
                 document_ids,
+                min_score,
             )
         )
         if self.error is not None:
@@ -72,6 +74,8 @@ def sample_result():
         document_id=uuid4(),
         filename="manual.pdf",
         chunk_index=0,
+        page_start=1,
+        page_end=2,
         content="contenido",
         score=0.9,
     )
@@ -122,6 +126,7 @@ def test_valid_query_is_embedded_before_searching_with_configured_model():
             "sentence-transformers/all-MiniLM-L6-v2",
             "sentence-transformers-v1",
             None,
+            None,
         )
     ]
     assert results == repository.results
@@ -145,6 +150,30 @@ def test_search_forwards_document_ids_to_repository():
             "sentence-transformers/all-MiniLM-L6-v2",
             "sentence-transformers-v1",
             doc_ids,
+            None,
+        )
+    ]
+
+
+def test_search_forwards_min_score_to_repository():
+    tenant_id = uuid4()
+    doc_ids = (uuid4(),)
+    vector = (0.25,) * 384
+    repository = FakeRepository(results=(sample_result(),))
+    provider = FakeProvider(vector=vector)
+    service = SearchService(repository, provider, CONFIG)
+
+    service.search(tenant_id, "como se procesa", 5, doc_ids, 0.75)
+
+    assert repository.search_calls == [
+        (
+            tenant_id,
+            vector,
+            5,
+            "sentence-transformers/all-MiniLM-L6-v2",
+            "sentence-transformers-v1",
+            doc_ids,
+            0.75,
         )
     ]
 

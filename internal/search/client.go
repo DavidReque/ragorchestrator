@@ -28,6 +28,7 @@ type searchRequest struct {
 	Query       string      `json:"query"`
 	Limit       int         `json:"limit"`
 	DocumentIDs []uuid.UUID `json:"document_ids,omitempty"`
+	MinScore    *float64    `json:"min_score,omitempty"`
 }
 
 type searchResponse struct {
@@ -51,12 +52,13 @@ func NewClient(baseURL string, timeout time.Duration) (*Client, error) {
 	}, nil
 }
 
-func (c *Client) Search(ctx context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID) ([]Result, error) {
+func (c *Client) Search(ctx context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID, minScore *float64) ([]Result, error) {
 	body, err := json.Marshal(searchRequest{
 		TenantID:    tenantID,
 		Query:       query,
 		Limit:       limit,
 		DocumentIDs: documentIDs,
+		MinScore:    minScore,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal search request: %w", err)

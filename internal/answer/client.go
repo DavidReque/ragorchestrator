@@ -28,6 +28,7 @@ type answerRequest struct {
 	Query       string      `json:"query"`
 	Limit       int         `json:"limit"`
 	DocumentIDs []uuid.UUID `json:"document_ids,omitempty"`
+	MinScore    *float64    `json:"min_score,omitempty"`
 }
 
 func NewClient(baseURL string, timeout time.Duration) (*Client, error) {
@@ -47,12 +48,13 @@ func NewClient(baseURL string, timeout time.Duration) (*Client, error) {
 	}, nil
 }
 
-func (c *Client) Answer(ctx context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID) (Response, error) {
+func (c *Client) Answer(ctx context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID, minScore *float64) (Response, error) {
 	body, err := json.Marshal(answerRequest{
 		TenantID:    tenantID,
 		Query:       query,
 		Limit:       limit,
 		DocumentIDs: documentIDs,
+		MinScore:    minScore,
 	})
 	if err != nil {
 		return Response{}, fmt.Errorf("marshal answer request: %w", err)
