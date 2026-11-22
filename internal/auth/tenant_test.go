@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"ragorchestrator/internal/observability"
 	"ragorchestrator/internal/store"
 )
 
@@ -188,4 +189,32 @@ func TestRequireTenantInjectsContextAndEnforcesOptionalTenantHeaderMatch(t *test
 		require.False(t, nextCalled)
 		require.Equal(t, http.StatusUnauthorized, rec.Code)
 	})
+}
+
+func TestRequireTenantRecordsTenantIDForObservability(t *testing.T) {
+	tenantID := uuid.New()
+	rawKey, _, _, err := GenerateAPIKey()
+	require.NoError(t, err)
+
+	authenticator := fakeTenantAuthenticator{
+		fn: func(_ context.Context, _ string) (store.Tenant, error) {
+			return store.Tenant{ID: tenantID, IsActive: true}, nil
+		},
+	}
+
+	handler := RequireTenant(authenticator, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	ctx := observability.WithTenantRecorder(context.Background())
+	req := httptest.NewRequest(http.MethodPost, "/search", nil).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer "+rawKey)
+	rec := httptest.NewRecorder()
+
+	handler.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	gotTenantID, ok := observability.RecordedTenantID(ctx)
+	require.True(t, ok)
+	require.Equal(t, tenantID, gotTenantID)
 }

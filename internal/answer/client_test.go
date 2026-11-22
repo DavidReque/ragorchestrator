@@ -12,6 +12,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+
+	"ragorchestrator/internal/observability"
 )
 
 func TestNewClientRejectsInvalidURLAndTimeout(t *testing.T) {
@@ -214,4 +216,23 @@ func TestClientAnswerNormalizesNullCitations(t *testing.T) {
 	require.Nil(t, response.Answer)
 	require.NotNil(t, response.Citations)
 	require.Empty(t, response.Citations)
+}
+
+func TestClientAnswerPropagatesRequestID(t *testing.T) {
+	var gotRequestID string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRequestID = r.Header.Get(observability.HeaderRequestID)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answer":null,"citations":[]}`))
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, time.Second)
+	require.NoError(t, err)
+
+	ctx := observability.WithRequestID(context.Background(), "req-answer-1")
+	_, err = client.Answer(ctx, uuid.New(), "consulta", 5, nil, nil)
+
+	require.NoError(t, err)
+	require.Equal(t, "req-answer-1", gotRequestID)
 }

@@ -39,6 +39,7 @@ type fakeOutboxRepository struct {
 	StaleBefore      time.Time
 	StaleNow         time.Time
 	StaleLimit       int
+	FailStaleCount   int
 	FailStaleErr     error
 }
 
@@ -94,7 +95,7 @@ func (f *fakeOutboxRepository) FailStaleProcessingTasks(_ context.Context, stale
 	if f.TrackStaleCall && f.Calls != nil {
 		*f.Calls = append(*f.Calls, "fail-stale")
 	}
-	return 0, f.FailStaleErr
+	return f.FailStaleCount, f.FailStaleErr
 }
 
 type fakePublisher struct {
@@ -580,4 +581,78 @@ func TestNewDispatcherValidatesConfig(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+type recordedOutboxEvent struct {
+	eventType string
+	outcome   string
+}
+
+type fakeDispatcherMetrics struct {
+	outboxEvents     []recordedOutboxEvent
+	staleTasksFailed []int64
+}
+
+var _ Metrics = (*fakeDispatcherMetrics)(nil)
+
+func (f *fakeDispatcherMetrics) IncOutboxEvent(eventType, outcome string) {
+	f.outboxEvents = append(f.outboxEvents, recordedOutboxEvent{eventType: eventType, outcome: outcome})
+}
+
+func (f *fakeDispatcherMetrics) AddStaleTasksFailed(count int64) {
+	f.staleTasksFailed = append(f.staleTasksFailed, count)
+}
+
+func TestDispatcherRecordsMetrics(t *testing.T) {
+	now := time.Unix(100, 0)
+
+	t.Run("records stale tasks failed and published outbox event", func(t *testing.T) {
+		message := messageWithValidProcessEvent(t, 0)
+		repo := &fakeOutboxRepository{
+			FailStaleCount: 2,
+			Messages:       []store.OutboxMessage{message},
+		}
+		publisher := &fakePublisher{}
+		metrics := &fakeDispatcherMetrics{}
+
+		dispatcher, err := NewDispatcher(repo, publisher, Config{
+			PollInterval: time.Second,
+			BatchSize:    10,
+			Lease:        time.Second,
+			RetryBase:    time.Second,
+			RetryMax:     time.Minute,
+			Clock:        func() time.Time { return now },
+			Metrics:      metrics,
+		})
+		require.NoError(t, err)
+
+		require.NoError(t, dispatcher.dispatchBatch(context.Background(), now))
+		require.Equal(t, []int64{2}, metrics.staleTasksFailed)
+		require.Equal(t, []recordedOutboxEvent{{eventType: ProcessEventType, outcome: "published"}}, metrics.outboxEvents)
+	})
+
+	t.Run("skips zero stale count and records retry on publish failure", func(t *testing.T) {
+		message := messageWithValidProcessEvent(t, 1)
+		repo := &fakeOutboxRepository{
+			FailStaleCount: 0,
+			Messages:       []store.OutboxMessage{message},
+		}
+		publisher := &fakePublisher{Err: errors.New("broker down")}
+		metrics := &fakeDispatcherMetrics{}
+
+		dispatcher, err := NewDispatcher(repo, publisher, Config{
+			PollInterval: time.Second,
+			BatchSize:    10,
+			Lease:        time.Second,
+			RetryBase:    time.Second,
+			RetryMax:     time.Minute,
+			Clock:        func() time.Time { return now },
+			Metrics:      metrics,
+		})
+		require.NoError(t, err)
+
+		require.NoError(t, dispatcher.dispatchBatch(context.Background(), now))
+		require.Empty(t, metrics.staleTasksFailed)
+		require.Equal(t, []recordedOutboxEvent{{eventType: ProcessEventType, outcome: "retry"}}, metrics.outboxEvents)
+	})
 }

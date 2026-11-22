@@ -341,3 +341,51 @@ func TestRevokeTenantAPIKeyEndpoint(t *testing.T) {
 		require.JSONEq(t, `{"error":"service_unavailable"}`, rec.Body.String())
 	})
 }
+
+func TestRequireAdmin(t *testing.T) {
+	t.Run("returns 503 when admin key is empty", func(t *testing.T) {
+		called := false
+		handler := RequireAdmin("   ", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, newAdminRequest(http.MethodGet, "/metrics", "", "Bearer "+testAdminKey))
+
+		require.False(t, called)
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		require.JSONEq(t, `{"error":"service_unavailable"}`, rec.Body.String())
+	})
+
+	t.Run("returns 401 when token is missing or wrong", func(t *testing.T) {
+		called := false
+		handler := RequireAdmin(testAdminKey, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		for _, authHeader := range []string{"", "Basic abc", "Bearer wrong-key"} {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, newAdminRequest(http.MethodGet, "/metrics", "", authHeader))
+
+			require.False(t, called)
+			require.Equal(t, http.StatusUnauthorized, rec.Code)
+			require.JSONEq(t, `{"error":"unauthorized"}`, rec.Body.String())
+		}
+	})
+
+	t.Run("delegates when bearer token matches", func(t *testing.T) {
+		called := false
+		handler := RequireAdmin(testAdminKey, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, newAdminRequest(http.MethodGet, "/metrics", "", "Bearer "+testAdminKey))
+
+		require.True(t, called)
+		require.Equal(t, http.StatusOK, rec.Code)
+	})
+}

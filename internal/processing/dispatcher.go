@@ -16,6 +16,11 @@ const (
 	defaultTaskProcessingTimeout = 5 * time.Minute
 )
 
+type Metrics interface {
+	IncOutboxEvent(eventType, outcome string)
+	AddStaleTasksFailed(count int64)
+}
+
 type Config struct {
 	PollInterval          time.Duration
 	BatchSize             int
@@ -25,6 +30,7 @@ type Config struct {
 	TaskProcessingTimeout time.Duration
 	Clock                 func() time.Time
 	Logger                *log.Logger
+	Metrics               Metrics
 }
 
 type Dispatcher struct {
@@ -99,7 +105,11 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 }
 
 func (d *Dispatcher) dispatchBatch(ctx context.Context, now time.Time) error {
-	_, staleErr := d.repo.FailStaleProcessingTasks(ctx, now.Add(-d.cfg.TaskProcessingTimeout), now, d.cfg.BatchSize)
+	staleCount, staleErr := d.repo.FailStaleProcessingTasks(ctx, now.Add(-d.cfg.TaskProcessingTimeout), now, d.cfg.BatchSize)
+	// If there are stale tasks, we log the count and any error that occurred while failing them. This helps in monitoring and debugging the outbox processing.
+	if d.cfg.Metrics != nil && staleCount > 0 {
+		d.cfg.Metrics.AddStaleTasksFailed(int64(staleCount))
+	}
 
 	messages, err := d.repo.ClaimOutboxEvents(ctx, now, d.cfg.Lease, d.cfg.BatchSize)
 	if err != nil {
@@ -143,6 +153,10 @@ func (d *Dispatcher) dispatchBatch(ctx context.Context, now time.Time) error {
 
 		if err := d.repo.MarkOutboxPublished(ctx, message.ID, now); err != nil {
 			firstErr = firstError(firstErr, d.reschedule(ctx, message, now, err))
+			continue
+		}
+		if d.cfg.Metrics != nil {
+			d.cfg.Metrics.IncOutboxEvent(message.EventType, "published")
 		}
 	}
 	return firstErr
@@ -191,6 +205,9 @@ func decodeEmbedEvent(message store.OutboxMessage) (EmbedEvent, error) {
 }
 
 func (d *Dispatcher) reschedule(ctx context.Context, message store.OutboxMessage, now time.Time, cause error) error {
+	if d.cfg.Metrics != nil {
+		d.cfg.Metrics.IncOutboxEvent(message.EventType, "retry")
+	}
 	err := d.repo.RescheduleOutboxEvent(
 		ctx,
 		message.ID,

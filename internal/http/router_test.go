@@ -9,7 +9,7 @@ import (
 )
 
 func TestNewRouterDelegatesFeatureRoutes(t *testing.T) {
-	var uploadCalls, documentsCalls, searchCalls, answerCalls, adminCalls, statusCalls int
+	var uploadCalls, documentsCalls, searchCalls, answerCalls, adminCalls, statusCalls, metricsCalls int
 	upload := stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 		uploadCalls++
 		w.WriteHeader(stdhttp.StatusCreated)
@@ -34,7 +34,11 @@ func TestNewRouterDelegatesFeatureRoutes(t *testing.T) {
 		statusCalls++
 		w.WriteHeader(stdhttp.StatusOK)
 	})
-	router := NewRouter(upload, documents, search, answer, admin, status)
+	metrics := stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		metricsCalls++
+		w.WriteHeader(stdhttp.StatusOK)
+	})
+	router := NewRouter(upload, documents, search, answer, admin, status, metrics)
 
 	tests := []struct {
 		name       string
@@ -52,6 +56,7 @@ func TestNewRouterDelegatesFeatureRoutes(t *testing.T) {
 		{name: "admin tenants", method: stdhttp.MethodPost, path: "/admin/tenants", wantStatus: stdhttp.StatusCreated},
 		{name: "health", method: stdhttp.MethodGet, path: "/healthz", wantStatus: stdhttp.StatusOK},
 		{name: "readiness", method: stdhttp.MethodGet, path: "/readyz", wantStatus: stdhttp.StatusOK},
+		{name: "metrics", method: stdhttp.MethodGet, path: "/metrics", wantStatus: stdhttp.StatusOK},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -69,15 +74,19 @@ func TestNewRouterDelegatesFeatureRoutes(t *testing.T) {
 	require.Equal(t, 1, answerCalls)
 	require.Equal(t, 1, adminCalls)
 	require.Equal(t, 2, statusCalls)
+	require.Equal(t, 1, metricsCalls)
 }
 
 func TestNewRouterReturnsNotFoundForUnknownRoute(t *testing.T) {
 	handler := stdhttp.HandlerFunc(func(stdhttp.ResponseWriter, *stdhttp.Request) {})
-	router := NewRouter(handler, handler, handler, handler, handler, handler)
-	request := httptest.NewRequest(stdhttp.MethodGet, "/unknown", nil)
-	response := httptest.NewRecorder()
+	router := NewRouter(handler, handler, handler, handler, handler, handler, nil)
 
-	router.ServeHTTP(response, request)
+	for _, path := range []string{"/unknown", "/metrics"} {
+		request := httptest.NewRequest(stdhttp.MethodGet, path, nil)
+		response := httptest.NewRecorder()
 
-	require.Equal(t, stdhttp.StatusNotFound, response.Code)
+		router.ServeHTTP(response, request)
+
+		require.Equal(t, stdhttp.StatusNotFound, response.Code, "path=%s", path)
+	}
 }

@@ -17,6 +17,7 @@ RAG Orchestrator accepts a PDF synchronously, persists its metadata and processi
 | `internal/answer/` | Public `POST /answer` handler and internal answer client. |
 | `internal/processing/` | Event contracts, RabbitMQ publisher, and outbox dispatcher. |
 | `internal/http/` | HTTP router composition. |
+| `internal/observability/` | `X-Request-ID` correlation, tenant ID log recorder, JSON request logging middleware, and Prometheus 0.0.4 metrics registry. |
 | `internal/storage/` | Local PDF storage, signature validation, and 25 MB default size validation. |
 | `internal/store/` | PostgreSQL models and transactional repository operations. |
 | `internal/documents/` | Public document status, listing, retry, and terminal deletion HTTP handlers. |
@@ -121,3 +122,11 @@ The outbox dispatcher sweeps stale `processing` tasks before each claim. Any tas
 - A duplicate embedder event is safe for a terminal embed task and does not insert a second embedding set.
 - Delivery is at least once. A terminal duplicate event is acknowledged without duplicating rows.
 - Recovery of a worker interruption that leaves a task in `processing` is handled by the dispatcher's stale-task sweep. Tasks older than `TASK_PROCESSING_TIMEOUT` are marked `failed`, and `document.parse` tasks also fail their parent document. The client can then retry through `POST /documents/{document_id}/retry`.
+
+## Observability
+
+- **Request correlation (`X-Request-ID`)**: The outer Go middleware (`observability.Middleware`) and `services/search` HTTP middleware validate incoming `X-Request-ID` headers (trimmed printable ASCII `0x21..0x7E`, `1..128` bytes, otherwise replaced with a UUID v4), echo the resolved ID in the response header, and propagate it from `internal/search` and `internal/answer` clients to `services/search`.
+- **Structured JSON logs**: Both HTTP services emit one JSON log line per request (`request_id`, `method`, normalized `route`/`path`, `status`, `duration_ms`). On the Go API, `auth.RequireTenant` records the authenticated `tenant_id` in a request-scoped context recorder so the outer middleware includes `tenant_id` in logs without altering middleware order. Secret headers, API keys, query strings, and chunk text are never logged.
+- **Prometheus metrics (`GET /metrics`)**: Both services serve `text/plain; version=0.0.4; charset=utf-8` with low-cardinality route labels (UUID document IDs normalize to `/documents/{id}` and `/documents/{id}/retry`, `/admin/*` collapses admin paths, and unknown paths map to `other`; `/metrics` scrapes are excluded from HTTP request counters and logs).
+  - Go API `GET /metrics` is protected with `admin.RequireAdmin` (`ADMIN_API_KEY`) and exposes `rag_api_http_requests_total`, `rag_api_http_request_duration_seconds`, `rag_api_outbox_events_total` (`published` / `retry`), and `rag_api_stale_tasks_failed_total`.
+  - `services/search` `GET /metrics` is internal and unauthenticated (matching `/healthz` and `/readyz`) and exposes `rag_search_http_requests_total`, `rag_search_http_request_duration_seconds`, `rag_search_llm_requests_total` (`ok` / `invalid_citations` / `error`), and `rag_search_llm_duration_seconds`.

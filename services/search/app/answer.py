@@ -1,8 +1,10 @@
 import re
+import time
 from dataclasses import dataclass
 from uuid import UUID
 
 from .llm import ChatCompletionProvider
+from .metrics import SearchMetrics
 from .repository import SearchResult
 from .service import SearchService
 
@@ -45,10 +47,12 @@ class AnswerService:
         search: SearchService,
         llm: ChatCompletionProvider,
         answer_context_chunks: int,
+        metrics: SearchMetrics | None = None,
     ) -> None:
         self._search = search
         self._llm = llm
         self._answer_context_chunks = answer_context_chunks
+        self._metrics = metrics
 
     def answer(
         self,
@@ -68,10 +72,25 @@ class AnswerService:
         if not results:
             return AnswerResult(answer=None, citations=())
 
-        text = self._llm.complete(SYSTEM_PROMPT, _user_prompt(query, results))
+        started = time.perf_counter()
+        try:
+            text = self._llm.complete(SYSTEM_PROMPT, _user_prompt(query, results))
+        except Exception:
+            if self._metrics is not None:
+                self._metrics.observe_llm_request(
+                    "error", time.perf_counter() - started
+                )
+            raise
+
+        elapsed = time.perf_counter() - started
         citation_ids = _citation_ids(text, len(results))
         if citation_ids is None:
+            if self._metrics is not None:
+                self._metrics.observe_llm_request("invalid_citations", elapsed)
             return AnswerResult(answer=None, citations=())
+
+        if self._metrics is not None:
+            self._metrics.observe_llm_request("ok", elapsed)
 
         return AnswerResult(
             answer=text,

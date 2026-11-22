@@ -28,9 +28,6 @@ var slugPattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`) // matches lo
 
 // NewHandler creates a new HTTP handler for the admin API, which includes endpoints for managing tenants and their API keys. It requires a TenantAdminRepository for data access and an admin API key for authentication.
 func NewHandler(repo store.TenantAdminRepository, adminAPIKey string) http.Handler {
-	trimmedKey := strings.TrimSpace(adminAPIKey)
-	expectedDigest := sha256.Sum256([]byte(trimmedKey))
-
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /admin/tenants", func(w http.ResponseWriter, r *http.Request) {
 		handleCreateTenant(w, r, repo)
@@ -44,6 +41,14 @@ func NewHandler(repo store.TenantAdminRepository, adminAPIKey string) http.Handl
 	mux.HandleFunc("DELETE /admin/tenants/{tenant_id}/keys/{key_id}", func(w http.ResponseWriter, r *http.Request) {
 		handleRevokeTenantKey(w, r, repo)
 	})
+
+	return RequireAdmin(adminAPIKey, mux)
+}
+
+// RequireAdmin protects next with constant-time bearer token verification against adminAPIKey.
+func RequireAdmin(adminAPIKey string, next http.Handler) http.Handler {
+	trimmedKey := strings.TrimSpace(adminAPIKey)
+	expectedDigest := sha256.Sum256([]byte(trimmedKey))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if trimmedKey == "" {
@@ -60,7 +65,7 @@ func NewHandler(repo store.TenantAdminRepository, adminAPIKey string) http.Handl
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
-		mux.ServeHTTP(w, r)
+		next.ServeHTTP(w, r)
 	})
 }
 

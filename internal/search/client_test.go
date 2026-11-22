@@ -11,6 +11,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+
+	"ragorchestrator/internal/observability"
 )
 
 func TestNewClientRejectsInvalidURLAndTimeout(t *testing.T) {
@@ -208,4 +210,23 @@ func TestClientPingReportsUnavailable(t *testing.T) {
 	err = client.Ping(context.Background())
 
 	require.ErrorIs(t, err, ErrUnavailable)
+}
+
+func TestClientSearchPropagatesRequestID(t *testing.T) {
+	var gotRequestID string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRequestID = r.Header.Get(observability.HeaderRequestID)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[]}`))
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, time.Second)
+	require.NoError(t, err)
+
+	ctx := observability.WithRequestID(context.Background(), "req-search-1")
+	_, err = client.Search(ctx, uuid.New(), "consulta", 5, nil, nil)
+
+	require.NoError(t, err)
+	require.Equal(t, "req-search-1", gotRequestID)
 }

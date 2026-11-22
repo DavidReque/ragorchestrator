@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"ragorchestrator/internal/observability"
 	"ragorchestrator/internal/store"
 )
 
@@ -61,6 +62,8 @@ func RequireTenant(authenticator store.TenantAuthenticator, next http.Handler) h
 			}
 		}
 
+		// Set the tenant ID in the context for downstream handlers
+		observability.SetTenantID(r.Context(), tenant.ID)
 		next.ServeHTTP(w, r.WithContext(WithTenantID(r.Context(), tenant.ID)))
 	})
 }

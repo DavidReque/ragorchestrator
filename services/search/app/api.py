@@ -1,15 +1,25 @@
 from contextlib import asynccontextmanager
+import logging
+import sys
+import time
 from typing import Any
 from uuid import UUID
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .answer import AnswerService
 from .config import Settings
 from .llm import ChatCompletionProvider
+from .logging_utils import (
+    HEADER_REQUEST_ID,
+    emit_http_log,
+    normalize_path,
+    resolve_request_id,
+)
+from .metrics import SearchMetrics
 from .provider import QueryEmbeddingProvider, QueryTooLongError
 from .repository import SearchRepository
 from .service import SearchService, TenantInactiveError
@@ -74,12 +84,28 @@ class AnswerRequest(_TenantQueryRequest):
     limit: int = Field(default=5, ge=1, le=10)
 
 
+def _default_logger() -> logging.Logger:
+    logger = logging.getLogger("search.http")
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    return logger
+
+
 def create_app(
     settings: Settings,
     repository: SearchRepository,
     provider: QueryEmbeddingProvider | None,
     chat_provider: ChatCompletionProvider | None = None,
+    metrics: SearchMetrics | None = None,
+    logger: logging.Logger | None = None,
 ) -> FastAPI:
+    active_metrics = metrics if metrics is not None else SearchMetrics()
+    active_logger = logger if logger is not None else _default_logger()
+
     search_service = (
         SearchService(repository, provider, settings.embedding)
         if provider is not None
@@ -90,6 +116,7 @@ def create_app(
             search_service,
             chat_provider,
             settings.answer_context_chunks,
+            metrics=active_metrics,
         )
         if search_service is not None and chat_provider is not None
         else None
@@ -108,6 +135,32 @@ def create_app(
         openapi_url=None,
         lifespan=lifespan,
     )
+
+    @app.middleware("http")
+    async def observability_middleware(request: Request, call_next: Any) -> Response:
+        request_id = resolve_request_id(request.headers.get(HEADER_REQUEST_ID))
+        started = time.perf_counter()
+        response = await call_next(request)
+        elapsed_seconds = time.perf_counter() - started
+        response.headers[HEADER_REQUEST_ID] = request_id
+
+        normalized = normalize_path(request.url.path)
+        if normalized != "/metrics":
+            active_metrics.observe_http_request(
+                request.method,
+                normalized,
+                response.status_code,
+                elapsed_seconds,
+            )
+            emit_http_log(
+                active_logger,
+                request_id=request_id,
+                method=request.method,
+                path=normalized,
+                status=response.status_code,
+                duration_ms=elapsed_seconds * 1000.0,
+            )
+        return response
 
     @app.exception_handler(RequestValidationError)
     async def request_validation_error(
@@ -201,5 +254,12 @@ def create_app(
                 content={"error": "not_ready"},
             )
         return {"status": "ready"}
+
+    @app.get("/metrics")
+    def metrics_endpoint() -> Response:
+        return Response(
+            content=active_metrics.render(),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
 
     return app

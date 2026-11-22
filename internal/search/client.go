@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"ragorchestrator/internal/observability"
 )
 
 const maxResponseBytes = 1 << 20
@@ -69,6 +71,10 @@ func (c *Client) Search(ctx context.Context, tenantID uuid.UUID, query string, l
 		return nil, fmt.Errorf("create search request: %w", err)
 	}
 	request.Header.Set("Content-Type", "application/json")
+	// Add the request ID to the header if it exists in the context
+	if reqID := observability.RequestIDFromContext(ctx); reqID != "" {
+		request.Header.Set(observability.HeaderRequestID, reqID)
+	}
 
 	response, err := c.http.Do(request)
 	if err != nil {

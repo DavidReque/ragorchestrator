@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -17,6 +18,7 @@ import (
 	"ragorchestrator/internal/config"
 	"ragorchestrator/internal/documents"
 	httpapi "ragorchestrator/internal/http"
+	"ragorchestrator/internal/observability"
 	"ragorchestrator/internal/processing"
 	"ragorchestrator/internal/ratelimit"
 	"ragorchestrator/internal/search"
@@ -99,6 +101,9 @@ func run() (runErr error) {
 		return fmt.Errorf("create answer client: %w", err)
 	}
 
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	metrics := observability.NewMetrics()
+
 	fileStorage := storage.NewLocalStorage(cfg.UploadDir)
 	service := upload.NewService(repo, fileStorage)
 	uploadHandler := auth.RequireTenant(repo, ratelimit.Middleware(repo, ratelimit.BucketUpload, cfg.RateLimitUploadPerMinute, time.Now, upload.NewHandler(service)))
@@ -107,7 +112,12 @@ func run() (runErr error) {
 	answerHandler := auth.RequireTenant(repo, ratelimit.Middleware(repo, ratelimit.BucketAnswer, cfg.RateLimitAnswerPerMinute, time.Now, answer.NewHandler(answerClient)))
 	adminHandler := admin.NewHandler(repo, cfg.AdminAPIKey)
 	statusHandler := status.NewHandler(repo, publisher, searchClient)
-	handler := httpapi.NewRouter(uploadHandler, documentsHandler, searchHandler, answerHandler, adminHandler, statusHandler)
+	metricsHandler := admin.RequireAdmin(cfg.AdminAPIKey, metrics.Handler())
+	handler := observability.Middleware(
+		logger,
+		metrics,
+		httpapi.NewRouter(uploadHandler, documentsHandler, searchHandler, answerHandler, adminHandler, statusHandler, metricsHandler),
+	)
 
 	dispatcher, err := processing.NewDispatcher(repo, publisher, processing.Config{
 		PollInterval:          cfg.OutboxPollInterval,
@@ -117,6 +127,7 @@ func run() (runErr error) {
 		RetryMax:              time.Minute,
 		TaskProcessingTimeout: cfg.TaskProcessingTimeout,
 		Clock:                 time.Now,
+		Metrics:               metrics,
 	})
 	if err != nil {
 		return fmt.Errorf("create outbox dispatcher: %w", err)

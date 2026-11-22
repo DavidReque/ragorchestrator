@@ -52,6 +52,7 @@ The system separates responsibilities into a Go API, a PDF parser worker, an ind
 - **Document status, retry, and lifecycle management**: `GET /documents` and `GET /documents/{document_id}` expose per-tenant pipeline status (`processing`, `ready`, `failed`) derived from the document and its `document.parse`, `document.chunk`, and `document.embed` tasks. `POST /documents/{document_id}/retry` re-queues the failed stage (parse, chunk, or embed) for a failed document. `DELETE /documents/{document_id}` removes terminal documents and their stored file; active documents return `409 document_processing`.
 - **Stale task timeout recovery**: the outbox dispatcher marks tasks stuck in `processing` longer than `TASK_PROCESSING_TIMEOUT` as failed, so they can be retried through the API.
 - **Per-tenant rate limiting**: `POST /upload`, `POST /search`, and `POST /answer` are limited per tenant per UTC minute (configurable, shared across replicas through PostgreSQL). Excess requests return `429 {"error":"rate_limited"}` with a `Retry-After` header in seconds.
+- **Operational observability**: `X-Request-ID` correlation across the Go API and `services/search`, single-line JSON HTTP logs (without logging API keys, queries, or chunk content), and Prometheus 0.0.4 `/metrics` endpoints (`ADMIN_API_KEY`-protected on the Go API; internal on `services/search`).
 - **Local and Kubernetes deployment**: Docker Compose supports local development; Kubernetes manifests deploy the API and workers independently.
 
 ## Architecture
@@ -187,6 +188,21 @@ The response contains an `answer` string with `[n]` citation markers and a `cita
 ```
 
 Answers remain tenant-scoped, and `/search` is unchanged. Generation uses the provider configured for the whole deployment: an OpenAI-compatible local server or an external API. See [Configuration](docs/configuration.md) for the provider variables and their privacy implications. The Python service still publishes no host port.
+
+### Observability (`X-Request-ID`, JSON Logs, and `/metrics`)
+
+Both the Go API and the internal Python `services/search` service support `X-Request-ID` request correlation, structured single-line JSON HTTP logs on `stdout`, and Prometheus 0.0.4 metrics on `GET /metrics`:
+
+- **`X-Request-ID`**: Incoming headers are trimmed and accepted if they are `1..128` bytes of non-whitespace printable ASCII (`0x21..0x7E`); missing or invalid headers are replaced with a generated UUID v4. The resolved `X-Request-ID` is echoed on every HTTP response and forwarded by the Go `search` and `answer` clients to `services/search`.
+- **Structured JSON logs**: Each non-`/metrics` request emits a single-line JSON record (`request_id`, `method`, `route`/`path`, `status`, `duration_ms`, plus `tenant_id` on authenticated Go API requests). Authorization headers, API keys, query text, and document/chunk contents are never logged.
+- **Prometheus metrics (`GET /metrics`)**:
+  - Go API (`Authorization: Bearer $ADMIN_API_KEY` required, returning `503` when `ADMIN_API_KEY` is unset and `401` on invalid tokens): exposes `rag_api_http_requests_total`, `rag_api_http_request_duration_seconds`, `rag_api_outbox_events_total`, and `rag_api_stale_tasks_failed_total`.
+  - `services/search` (internal only, unauthenticated like `/healthz` and `/readyz`): exposes `rag_search_http_requests_total`, `rag_search_http_request_duration_seconds`, `rag_search_llm_requests_total`, and `rag_search_llm_duration_seconds`.
+
+```bash
+curl -s http://localhost:8080/metrics \
+  -H "Authorization: Bearer $ADMIN_API_KEY"
+```
 
 ## Get Started
 
