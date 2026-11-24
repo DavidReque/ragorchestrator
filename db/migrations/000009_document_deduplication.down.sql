@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS documents_tenant_checksum_unique_idx;

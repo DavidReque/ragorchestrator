@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -55,7 +56,7 @@ func TestMain(m *testing.M) {
 }
 
 func ensureTestSchema(ctx context.Context) error {
-	var tenantsExists, outboxExists, pagesExists, chunksExists, embeddingsExists, embeddingsIndexExists, tenantAPIKeysExists, tenantRateLimitsExists bool
+	var tenantsExists, outboxExists, pagesExists, chunksExists, embeddingsExists, embeddingsIndexExists, tenantAPIKeysExists, tenantRateLimitsExists, documentDedupIndexExists bool
 	if err := testPool.QueryRow(ctx, `
 		SELECT
 			to_regclass('public.tenants') IS NOT NULL,
@@ -65,8 +66,9 @@ func ensureTestSchema(ctx context.Context) error {
 			to_regclass('public.document_embeddings') IS NOT NULL,
 			to_regclass('public.document_embeddings_embedding_hnsw_idx') IS NOT NULL,
 			to_regclass('public.tenant_api_keys') IS NOT NULL,
-			to_regclass('public.tenant_rate_limits') IS NOT NULL`).
-		Scan(&tenantsExists, &outboxExists, &pagesExists, &chunksExists, &embeddingsExists, &embeddingsIndexExists, &tenantAPIKeysExists, &tenantRateLimitsExists); err != nil {
+			to_regclass('public.tenant_rate_limits') IS NOT NULL,
+			to_regclass('public.documents_tenant_checksum_unique_idx') IS NOT NULL`).
+		Scan(&tenantsExists, &outboxExists, &pagesExists, &chunksExists, &embeddingsExists, &embeddingsIndexExists, &tenantAPIKeysExists, &tenantRateLimitsExists, &documentDedupIndexExists); err != nil {
 		return err
 	}
 
@@ -147,6 +149,15 @@ func ensureTestSchema(ctx context.Context) error {
 			return err
 		}
 	}
+	if !documentDedupIndexExists {
+		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000009_document_deduplication.up.sql"))
+		if err != nil {
+			return fmt.Errorf("read document deduplication migration: %w", err)
+		}
+		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -193,7 +204,7 @@ func newPendingDocument(tenantID uuid.UUID) Document {
 		ContentType:      "application/pdf",
 		StoragePath:      "/uploads/" + id.String() + ".pdf",
 		SizeBytes:        12,
-		ChecksumSHA256:   strings.Repeat("a", 64),
+		ChecksumSHA256:   fmt.Sprintf("%x", sha256.Sum256(id[:])),
 		Status:           DocumentStatusPending,
 	}
 }
@@ -1106,4 +1117,96 @@ func TestIncrementRateLimitWindowRejectsUnknownBucket(t *testing.T) {
 
 	_, err := repo.IncrementRateLimitWindow(context.Background(), tenantID, "documents", time.Now().UTC().Truncate(time.Minute))
 	require.Error(t, err)
+}
+
+func TestCreateDocumentTaskAndOutboxRejectsDuplicateChecksumForSameTenant(t *testing.T) {
+	repo := newPostgresRepository(t)
+	ctx := context.Background()
+	tenantID := insertActiveTenant(t)
+	checksum := strings.Repeat("b", 64)
+
+	firstDoc := newPendingDocument(tenantID)
+	firstDoc.ChecksumSHA256 = checksum
+	firstTask := newQueuedTask(tenantID, firstDoc.ID)
+	firstEvent := newOutboxEvent(firstTask.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, firstDoc, firstTask, firstEvent))
+
+	secondDoc := newPendingDocument(tenantID)
+	secondDoc.ChecksumSHA256 = checksum
+	secondTask := newQueuedTask(tenantID, secondDoc.ID)
+	secondEvent := newOutboxEvent(secondTask.ID)
+
+	err := repo.CreateDocumentTaskAndOutbox(ctx, secondDoc, secondTask, secondEvent)
+	require.ErrorIs(t, err, ErrDuplicateDocument)
+
+	var dupErr *DuplicateDocumentError
+	require.ErrorAs(t, err, &dupErr)
+	require.Equal(t, firstDoc.ID, dupErr.DocumentID)
+
+	var docCount, taskCount, outboxCount int
+	require.NoError(t, testPool.QueryRow(ctx, `SELECT COUNT(*) FROM documents WHERE tenant_id = $1`, tenantID).Scan(&docCount))
+	require.NoError(t, testPool.QueryRow(ctx, `SELECT COUNT(*) FROM tasks WHERE tenant_id = $1`, tenantID).Scan(&taskCount))
+	require.NoError(t, testPool.QueryRow(ctx, `SELECT COUNT(*) FROM outbox_events WHERE task_id IN (SELECT id FROM tasks WHERE tenant_id = $1)`, tenantID).Scan(&outboxCount))
+	require.Equal(t, 1, docCount)
+	require.Equal(t, 1, taskCount)
+	require.Equal(t, 1, outboxCount)
+}
+
+func TestCreateDocumentTaskAndOutboxAllowsSameChecksumAcrossTenants(t *testing.T) {
+	repo := newPostgresRepository(t)
+	ctx := context.Background()
+	tenantA := insertActiveTenant(t)
+	tenantB := insertActiveTenant(t)
+	checksum := strings.Repeat("c", 64)
+
+	docA := newPendingDocument(tenantA)
+	docA.ChecksumSHA256 = checksum
+	taskA := newQueuedTask(tenantA, docA.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, docA, taskA, newOutboxEvent(taskA.ID)))
+
+	docB := newPendingDocument(tenantB)
+	docB.ChecksumSHA256 = checksum
+	taskB := newQueuedTask(tenantB, docB.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, docB, taskB, newOutboxEvent(taskB.ID)))
+}
+
+func TestCreateDocumentTaskAndOutboxAllowsReuploadAfterTerminalDelete(t *testing.T) {
+	repo := newPostgresRepository(t)
+	ctx := context.Background()
+	tenantID := insertActiveTenant(t)
+	checksum := strings.Repeat("d", 64)
+
+	firstDoc := newPendingDocument(tenantID)
+	firstDoc.ChecksumSHA256 = checksum
+	parseTask := newQueuedTask(tenantID, firstDoc.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, firstDoc, parseTask, newOutboxEvent(parseTask.ID)))
+
+	updateDocumentStatus(t, firstDoc.ID, DocumentStatusCompleted)
+	completeTask(t, parseTask.ID)
+	createTask(t, tenantID, firstDoc.ID, "document.chunk", TaskStatusCompleted, 1, `{}`)
+	createTask(t, tenantID, firstDoc.ID, "document.embed", TaskStatusCompleted, 1, `{}`)
+
+	_, err := repo.DeleteTerminalDocument(ctx, tenantID, firstDoc.ID)
+	require.NoError(t, err)
+
+	secondDoc := newPendingDocument(tenantID)
+	secondDoc.ChecksumSHA256 = checksum
+	secondTask := newQueuedTask(tenantID, secondDoc.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, secondDoc, secondTask, newOutboxEvent(secondTask.ID)))
+}
+
+func TestCreateDocumentTaskAndOutboxAllowsMultipleEmptyChecksums(t *testing.T) {
+	repo := newPostgresRepository(t)
+	ctx := context.Background()
+	tenantID := insertActiveTenant(t)
+
+	doc1 := newPendingDocument(tenantID)
+	doc1.ChecksumSHA256 = ""
+	task1 := newQueuedTask(tenantID, doc1.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, doc1, task1, newOutboxEvent(task1.ID)))
+
+	doc2 := newPendingDocument(tenantID)
+	doc2.ChecksumSHA256 = ""
+	task2 := newQueuedTask(tenantID, doc2.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, doc2, task2, newOutboxEvent(task2.ID)))
 }

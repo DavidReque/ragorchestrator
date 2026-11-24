@@ -234,3 +234,34 @@ func TestUploadMapsServiceErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestUploadReturnsConflictWithExistingDocumentIDOnDuplicate(t *testing.T) {
+	service, repo, _ := handlerServiceWithErrors()
+	existingID := uuid.MustParse("22222222-2222-2222-2222-222222222222")
+	repo.createErr = &store.DuplicateDocumentError{DocumentID: existingID}
+
+	body, contentType := multipartBody(t, "file", "report.pdf", "%PDF-1.7\nbody")
+	req := newUploadRequest(t, body, contentType, testTenantID)
+	response := httptest.NewRecorder()
+
+	NewHandler(service).ServeHTTP(response, req)
+
+	require.Equal(t, http.StatusConflict, response.Code)
+	requireJSONResponse(t, response)
+	require.JSONEq(t, `{"error":"duplicate_document","document_id":"22222222-2222-2222-2222-222222222222"}`, response.Body.String())
+}
+
+func TestUploadReturnsConflictWithoutDocumentIDWhenMissing(t *testing.T) {
+	service, repo, _ := handlerServiceWithErrors()
+	repo.createErr = &store.DuplicateDocumentError{}
+
+	body, contentType := multipartBody(t, "file", "report.pdf", "%PDF-1.7\nbody")
+	req := newUploadRequest(t, body, contentType, testTenantID)
+	response := httptest.NewRecorder()
+
+	NewHandler(service).ServeHTTP(response, req)
+
+	require.Equal(t, http.StatusConflict, response.Code)
+	requireJSONResponse(t, response)
+	require.JSONEq(t, `{"error":"duplicate_document"}`, response.Body.String())
+}

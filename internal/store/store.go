@@ -17,7 +17,21 @@ var (
 	ErrDocumentNotFound     = errors.New("document not found")
 	ErrDocumentProcessing   = errors.New("document is still processing")
 	ErrDocumentAlreadyReady = errors.New("document is already ready")
+	ErrDuplicateDocument    = errors.New("duplicate document")
 )
+
+// DuplicateDocumentError reports that a tenant already has a document with the same checksum.
+type DuplicateDocumentError struct {
+	DocumentID uuid.UUID
+}
+
+func (e *DuplicateDocumentError) Error() string {
+	return ErrDuplicateDocument.Error()
+}
+
+func (e *DuplicateDocumentError) Unwrap() error {
+	return ErrDuplicateDocument
+}
 
 const (
 	DocumentStatusPending    = "pending"

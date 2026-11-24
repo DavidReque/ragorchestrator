@@ -263,3 +263,34 @@ func TestUploadReconcilesFileCleanupAfterRequestCancellation(t *testing.T) {
 	require.NoError(t, fileStorage.DeleteContextErr)
 	require.True(t, fileStorage.DeleteHasDeadline)
 }
+
+func TestUploadReturnsDuplicateDocumentAndDeletesStoredFile(t *testing.T) {
+	repo, fileStorage := newSuccessfulFakes()
+	existingID := uuid.New()
+	repo.createErr = &store.DuplicateDocumentError{DocumentID: existingID}
+	service := NewService(repo, fileStorage)
+
+	_, err := upload(t, service, uuid.New())
+	require.ErrorIs(t, err, store.ErrDuplicateDocument)
+
+	var dupErr *store.DuplicateDocumentError
+	require.ErrorAs(t, err, &dupErr)
+	require.Equal(t, existingID, dupErr.DocumentID)
+	require.True(t, fileStorage.DeleteCalled)
+	require.Equal(t, "/uploads/file.pdf", fileStorage.DeletedPath)
+	require.Equal(t, []string{"tenant-active", "save", "create", "delete"}, *repo.calls)
+}
+
+func TestUploadReturnsDuplicateDocumentWhenExistingIDMissing(t *testing.T) {
+	repo, fileStorage := newSuccessfulFakes()
+	repo.createErr = &store.DuplicateDocumentError{}
+	service := NewService(repo, fileStorage)
+
+	_, err := upload(t, service, uuid.New())
+	require.ErrorIs(t, err, store.ErrDuplicateDocument)
+
+	var dupErr *store.DuplicateDocumentError
+	require.ErrorAs(t, err, &dupErr)
+	require.Equal(t, uuid.Nil, dupErr.DocumentID)
+	require.True(t, fileStorage.DeleteCalled)
+}

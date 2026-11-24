@@ -113,6 +113,9 @@ func (s *Service) Upload(ctx context.Context, tenantID uuid.UUID, src io.Reader,
 		Payload:   payload,
 	}
 	if err := s.repo.CreateDocumentTaskAndOutbox(ctx, document, task, outboxEvent); err != nil {
+		if errors.Is(err, store.ErrDuplicateDocument) {
+			return UploadResult{}, err
+		}
 		return UploadResult{}, fmt.Errorf("%w: create document, task, and outbox event: %w", ErrPersistence, err)
 	}
 

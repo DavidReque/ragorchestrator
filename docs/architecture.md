@@ -64,7 +64,7 @@ flowchart TB
     Embedder --> DB
 ```
 
-The upload responds with `201` only after one PostgreSQL transaction has stored the document, process task, and `document.process` outbox row. RabbitMQ is not contacted during the upload.
+The upload responds with `201` only after one PostgreSQL transaction has stored the document, process task, and `document.process` outbox row. RabbitMQ is not contacted during the upload. A partial unique index on `documents (tenant_id, checksum_sha256) WHERE checksum_sha256 IS NOT NULL` prevents duplicate PDFs within the same tenant; when violated, the API removes the newly written file and returns `409 {"error":"duplicate_document","document_id":"<uuid>"}`. Deleting a terminal document (`ready` or `failed`) via `DELETE /documents/{document_id}` allows the tenant to upload that PDF again.
 
 ## Authentication Flow
 
@@ -121,6 +121,7 @@ The outbox dispatcher sweeps stale `processing` tasks before each claim. Any tas
 - A duplicate chunker event is safe for a terminal chunk task and does not insert a second chunk set. Chunker completion creates the embedding task and outbox event atomically in the same transaction.
 - A duplicate embedder event is safe for a terminal embed task and does not insert a second embedding set.
 - Delivery is at least once. A terminal duplicate event is acknowledged without duplicating rows.
+- Duplicate uploads with the same `checksum_sha256` within the same tenant are rejected atomically by PostgreSQL with `409 duplicate_document` (including the existing `document_id`), without creating duplicate rows or leaving orphaned PDFs on disk. Different tenants can upload the same PDF independently.
 - Recovery of a worker interruption that leaves a task in `processing` is handled by the dispatcher's stale-task sweep. Tasks older than `TASK_PROCESSING_TIMEOUT` are marked `failed`, and `document.parse` tasks also fail their parent document. The client can then retry through `POST /documents/{document_id}/retry`.
 
 ## Observability

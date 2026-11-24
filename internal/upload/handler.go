@@ -5,7 +5,10 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/google/uuid"
+
 	"ragorchestrator/internal/auth"
+	"ragorchestrator/internal/store"
 )
 
 const (
@@ -17,6 +20,11 @@ type uploadResponse struct {
 	DocumentID string `json:"document_id"`
 	TaskID     string `json:"task_id"`
 	Status     string `json:"status"`
+}
+
+type duplicateErrorResponse struct {
+	Error      string `json:"error"`
+	DocumentID string `json:"document_id,omitempty"`
 }
 
 func NewHandler(service *Service) http.Handler {
@@ -58,6 +66,16 @@ func handleUpload(w http.ResponseWriter, r *http.Request, service *Service) {
 
 	result, err := service.Upload(r.Context(), tenantID, file, header.Filename, header.Header.Get("Content-Type"))
 	if err != nil {
+		// Handle duplicate document error specifically
+		if errors.Is(err, store.ErrDuplicateDocument) {
+			resp := duplicateErrorResponse{Error: "duplicate_document"}
+			var dupErr *store.DuplicateDocumentError
+			if errors.As(err, &dupErr) && dupErr.DocumentID != uuid.Nil {
+				resp.DocumentID = dupErr.DocumentID.String()
+			}
+			writeJSON(w, http.StatusConflict, resp)
+			return
+		}
 		status, message := uploadErrorResponse(err)
 		writeJSONError(w, status, message)
 		return

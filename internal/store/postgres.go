@@ -18,7 +18,10 @@ type PostgresRepository struct {
 	pool *pgxpool.Pool
 }
 
-const maxErrorMessageLength = 1024
+const (
+	maxErrorMessageLength            = 1024
+	documentsTenantChecksumUniqueIdx = "documents_tenant_checksum_unique_idx"
+)
 
 const upsertOutboxEventSQL = `
 INSERT INTO outbox_events (id, task_id, event_type, payload, status, attempts, available_at, locked_until, last_error, published_at)
@@ -247,6 +250,23 @@ func (r *PostgresRepository) CreateDocumentTaskAndOutbox(ctx context.Context, do
 		document.Status,
 	)
 	if err != nil {
+		// Check for unique constraint violation on (tenant_id, checksum_sha256)
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == documentsTenantChecksumUniqueIdx {
+			_ = tx.Rollback(ctx)
+			var existingID uuid.UUID
+			lookupErr := r.pool.QueryRow(ctx,
+				`SELECT id FROM documents WHERE tenant_id = $1 AND checksum_sha256 = $2`,
+				document.TenantID, document.ChecksumSHA256,
+			).Scan(&existingID)
+			if lookupErr == nil {
+				return &DuplicateDocumentError{DocumentID: existingID}
+			}
+			if errors.Is(lookupErr, pgx.ErrNoRows) {
+				return &DuplicateDocumentError{}
+			}
+			return fmt.Errorf("lookup duplicate document: %w", lookupErr)
+		}
 		return fmt.Errorf("insert document: %w", err)
 	}
 

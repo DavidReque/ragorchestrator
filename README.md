@@ -40,7 +40,7 @@ The system separates responsibilities into a Go API, a PDF parser worker, an ind
 
 ## Key Capabilities
 
-- **Reliable ingestion**: stores the PDF, document metadata, processing task, and outbox event in one transaction.
+- **Reliable ingestion**: stores the PDF, document metadata, processing task, and outbox event in one transaction; deduplicates uploads per tenant by `checksum_sha256` and rejects duplicates with `409 {"error":"duplicate_document","document_id":"<uuid>"}` while cleaning up the extra file.
 - **Asynchronous processing**: the API returns `201` after persistence; parsing and chunking happen in independent workers.
 - **PDF page extraction**: the parser persists page content and metadata using PyMuPDF.
 - **Independent chunking**: the chunker reads persisted pages from PostgreSQL and writes `document_chunks` without mounting the upload volume.
@@ -79,7 +79,7 @@ flowchart TB
 ### Processing Flow
 
 1. The operator creates a tenant and API key through `POST /admin/tenants` and `POST /admin/tenants/{tenant_id}/keys` using the configured `ADMIN_API_KEY`. The client then uploads a PDF with `Authorization: Bearer <tenant_api_key>` to `POST /upload`.
-2. The API validates the tenant and PDF, stores the file, and commits the document, process task, and `document.process` outbox row.
+2. The API validates the tenant and PDF, stores the file, and commits the document, process task, and `document.process` outbox row. If the tenant already has a document with the same `checksum_sha256`, the API deletes the newly stored file and responds `409 {"error":"duplicate_document","document_id":"<uuid>"}`.
 3. The dispatcher publishes the event to RabbitMQ after leasing it from PostgreSQL.
 4. The parser extracts pages, persists them, completes the process task, and creates one `document.chunk` task and outbox event in the same transaction.
 5. The chunker reads pages from PostgreSQL, persists chunks, completes the chunk task, creates one `document.embed` task and outbox event in the same transaction, and acknowledges the event.
