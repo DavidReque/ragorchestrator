@@ -2,13 +2,13 @@
 package ratelimit
 
 import (
-	"encoding/json"
 	"math"
 	"net/http"
 	"strconv"
 	"time"
 
 	"ragorchestrator/internal/auth"
+	"ragorchestrator/internal/httpjson"
 	"ragorchestrator/internal/store"
 )
 
@@ -28,7 +28,7 @@ func Middleware(counter store.RateLimitCounter, bucket string, limit int, clock 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tenantID, ok := auth.TenantIDFromContext(r.Context())
 		if !ok {
-			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			httpjson.WriteError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
 
@@ -37,14 +37,14 @@ func Middleware(counter store.RateLimitCounter, bucket string, limit int, clock 
 
 		count, err := counter.IncrementRateLimitWindow(r.Context(), tenantID, bucket, windowStart)
 		if err != nil {
-			writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable")
+			httpjson.WriteError(w, http.StatusServiceUnavailable, "service_unavailable")
 			return
 		}
 
 		// Set the rate limit headers
 		if count > limit {
 			w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(now, windowStart)))
-			writeJSONError(w, http.StatusTooManyRequests, "rate_limited")
+			httpjson.WriteError(w, http.StatusTooManyRequests, "rate_limited")
 			return
 		}
 
@@ -62,10 +62,4 @@ func retryAfterSeconds(now, windowStart time.Time) int {
 		return 60
 	}
 	return seconds
-}
-
-func writeJSONError(w http.ResponseWriter, status int, message string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
 }

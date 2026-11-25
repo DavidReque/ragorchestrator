@@ -377,7 +377,7 @@ func TestRescheduleOutboxEventClearsLease(t *testing.T) {
 	var lastError string
 	require.NoError(t, testPool.QueryRow(context.Background(),
 		`SELECT last_error FROM outbox_events WHERE id = $1`, event.ID).Scan(&lastError))
-	require.Len(t, []rune(lastError), maxErrorMessageLength)
+	require.Len(t, []rune(lastError), MaxErrorMessageRunes)
 }
 
 func TestTenantIsActiveReturnsFalseForInactiveOrMissingTenant(t *testing.T) {

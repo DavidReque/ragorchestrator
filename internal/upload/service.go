@@ -89,12 +89,12 @@ func (s *Service) Upload(ctx context.Context, tenantID uuid.UUID, src io.Reader,
 		ID:         taskID,
 		TenantID:   tenantID,
 		DocumentID: documentID,
-		TaskType:   "document.parse",
+		TaskType:   store.TaskTypeParse,
 		Status:     store.TaskStatusQueued,
 	}
 
 	event := processing.ProcessEvent{
-		EventType:   "document.process",
+		EventType:   processing.ProcessEventType,
 		Version:     1,
 		TaskID:      taskID,
 		DocumentID:  documentID,

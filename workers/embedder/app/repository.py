@@ -1,13 +1,14 @@
 from dataclasses import dataclass
-from typing import Any, Callable
 
-import psycopg
 from pgvector import Vector
-from psycopg.types.json import Json
+
+from rag_worker_shared.repository import BaseTaskRepository, ClaimResult
 
 from .config import EmbeddingConfig
 from .event import EmbedEvent
 from .provider import EmbeddedChunk
+
+__all__ = ["ChunkInput", "ClaimResult", "EmbeddingRepository"]
 
 
 @dataclass(frozen=True)
@@ -17,30 +18,7 @@ class ChunkInput:
     content_hash: str
 
 
-@dataclass(frozen=True)
-class ClaimResult:
-    claimed: bool
-    terminal: bool
-    attempts: int
-    payload: dict[str, Any] | None
-
-
-class EmbeddingRepository:
-    _ATTEMPT_LIMIT_MESSAGE = "maximum processing attempts reached"
-
-    def __init__(
-        self,
-        database_url: str,
-        connection_factory: Callable[[], Any] | None = None,
-        max_attempts: int = 3,
-    ) -> None:
-        if max_attempts < 1:
-            raise ValueError("max_attempts must be positive")
-        self._connection_factory = connection_factory or (
-            lambda: psycopg.connect(database_url)
-        )
-        self._max_attempts = max_attempts
-
+class EmbeddingRepository(BaseTaskRepository):
     def claim_task(self, event: EmbedEvent) -> ClaimResult:
         with self._connection_factory() as connection:
             with connection.cursor() as cursor:
@@ -158,7 +136,7 @@ class EmbeddingRepository:
                         (
                             event.document_id,
                             chunk.chunk_index,
-                            Vector(chunk.vector), # pgvector expects a Vector type for embeddings
+                            Vector(chunk.vector),  # pgvector expects a Vector type for embeddings
                             chunk.content_hash,
                             config.model_name,
                             config.version,
@@ -179,65 +157,25 @@ class EmbeddingRepository:
                     raise RuntimeError("task is not processing")
 
     def fail_task(self, event: EmbedEvent, message: str) -> None:
-        bounded_message = message[:1024]
-        with self._connection_factory() as connection:
-            with connection.cursor() as cursor:
-                task = self._locked_task(cursor, event)
-                if task is None:
-                    raise ValueError("embedding task not found")
-
-                status, _, _ = task
-                if status == "failed":
-                    return
-                if status == "completed":
-                    return
-
-                self._mark_failed(cursor, event, bounded_message)
+        self._fail_task_with(
+            event,
+            message,
+            lock_fn=self._locked_task,
+            not_found_message="embedding task not found",
+            mark_failed_fn=self._mark_failed,
+        )
 
     def retry_or_fail(
         self, event: EmbedEvent, message: str, max_attempts: int
     ) -> bool:
-        if max_attempts < 1:
-            raise ValueError("max_attempts must be positive")
-
-        bounded_message = message[:1024]
-        with self._connection_factory() as connection:
-            with connection.cursor() as cursor:
-                task = self._locked_task(cursor, event)
-                if task is None:
-                    raise ValueError("embedding task not found")
-
-                status, attempts, _ = task
-                if status in {"completed", "failed"}:
-                    return False
-                if status != "processing":
-                    raise ValueError(f"task is not processing: {status}")
-
-                if attempts < max_attempts:
-                    cursor.execute(
-                        """
-                        UPDATE tasks
-                        SET status = 'queued', error_message = %s,
-                            updated_at = NOW()
-                        WHERE id = %s AND document_id = %s
-                          AND tenant_id = %s AND status = 'processing'
-                        """,
-                        (
-                            bounded_message,
-                            event.task_id,
-                            event.document_id,
-                            event.tenant_id,
-                        ),
-                    )
-                    if cursor.rowcount != 1:
-                        raise RuntimeError("task is not processing")
-                    return True
-
-                self._mark_failed(cursor, event, bounded_message)
-                return False
-
-    def close(self) -> None:
-        return None
+        return self._retry_or_fail_with(
+            event,
+            message,
+            max_attempts,
+            lock_fn=self._locked_task,
+            not_found_message="embedding task not found",
+            mark_failed_fn=self._mark_failed,
+        )
 
     @staticmethod
     def _locked_task(cursor, event: EmbedEvent):

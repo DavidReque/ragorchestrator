@@ -2,7 +2,6 @@ package documents
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -13,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"ragorchestrator/internal/auth"
+	"ragorchestrator/internal/httpjson"
 	"ragorchestrator/internal/storage"
 	"ragorchestrator/internal/store"
 )
@@ -43,19 +43,19 @@ func NewHandler(repo store.DocumentRepository, fileStorage storage.Storage) http
 func (h *handler) handleListDocuments(w http.ResponseWriter, r *http.Request) {
 	tenantID, ok := auth.TenantIDFromContext(r.Context())
 	if !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		httpjson.WriteError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
 	limit, ok := parseListLimit(r)
 	if !ok {
-		writeJSONError(w, http.StatusBadRequest, "bad_request")
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
 
 	summaries, err := h.repo.ListDocuments(r.Context(), tenantID, limit)
 	if err != nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable")
+		httpjson.WriteError(w, http.StatusServiceUnavailable, "service_unavailable")
 		return
 	}
 
@@ -73,7 +73,7 @@ func (h *handler) handleListDocuments(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	writeJSON(w, http.StatusOK, resp)
+	httpjson.Write(w, http.StatusOK, resp)
 }
 
 func parseListLimit(r *http.Request) (int, bool) {
@@ -99,13 +99,13 @@ func parseListLimit(r *http.Request) (int, bool) {
 func (h *handler) handleGetDocument(w http.ResponseWriter, r *http.Request) {
 	tenantID, ok := auth.TenantIDFromContext(r.Context())
 	if !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		httpjson.WriteError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
 	documentID, err := uuid.Parse(r.PathValue("document_id"))
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "bad_request")
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
 
@@ -113,9 +113,9 @@ func (h *handler) handleGetDocument(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrDocumentNotFound):
-			writeJSONError(w, http.StatusNotFound, "document_not_found")
+			httpjson.WriteError(w, http.StatusNotFound, "document_not_found")
 		default:
-			writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable")
+			httpjson.WriteError(w, http.StatusServiceUnavailable, "service_unavailable")
 		}
 		return
 	}
@@ -124,7 +124,7 @@ func (h *handler) handleGetDocument(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeDocumentDetail(w http.ResponseWriter, status int, detail store.DocumentDetail) {
-	writeJSON(w, status, documentDetailResponse{
+	httpjson.Write(w, status, documentDetailResponse{
 		ID:             detail.ID.String(),
 		Filename:       detail.OriginalFilename,
 		ContentType:    detail.ContentType,
@@ -168,13 +168,13 @@ func taskStageToResponse(stage store.TaskStage) taskStageResponse {
 func (h *handler) handleDeleteDocument(w http.ResponseWriter, r *http.Request) {
 	tenantID, ok := auth.TenantIDFromContext(r.Context())
 	if !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		httpjson.WriteError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
 	documentID, err := uuid.Parse(r.PathValue("document_id"))
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "bad_request")
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
 
@@ -182,11 +182,11 @@ func (h *handler) handleDeleteDocument(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrDocumentNotFound):
-			writeJSONError(w, http.StatusNotFound, "document_not_found")
+			httpjson.WriteError(w, http.StatusNotFound, "document_not_found")
 		case errors.Is(err, store.ErrDocumentProcessing):
-			writeJSONError(w, http.StatusConflict, "document_processing")
+			httpjson.WriteError(w, http.StatusConflict, "document_processing")
 		default:
-			writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable")
+			httpjson.WriteError(w, http.StatusServiceUnavailable, "service_unavailable")
 		}
 		return
 	}
@@ -208,13 +208,13 @@ func (h *handler) handleDeleteDocument(w http.ResponseWriter, r *http.Request) {
 func (h *handler) handleRetryDocument(w http.ResponseWriter, r *http.Request) {
 	tenantID, ok := auth.TenantIDFromContext(r.Context())
 	if !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		httpjson.WriteError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
 	documentID, err := uuid.Parse(r.PathValue("document_id"))
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "bad_request")
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
 
@@ -222,26 +222,16 @@ func (h *handler) handleRetryDocument(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrDocumentNotFound):
-			writeJSONError(w, http.StatusNotFound, "document_not_found")
+			httpjson.WriteError(w, http.StatusNotFound, "document_not_found")
 		case errors.Is(err, store.ErrDocumentProcessing):
-			writeJSONError(w, http.StatusConflict, "document_processing")
+			httpjson.WriteError(w, http.StatusConflict, "document_processing")
 		case errors.Is(err, store.ErrDocumentAlreadyReady):
-			writeJSONError(w, http.StatusConflict, "document_already_ready")
+			httpjson.WriteError(w, http.StatusConflict, "document_already_ready")
 		default:
-			writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable")
+			httpjson.WriteError(w, http.StatusServiceUnavailable, "service_unavailable")
 		}
 		return
 	}
 
 	writeDocumentDetail(w, http.StatusOK, detail)
-}
-
-func writeJSONError(w http.ResponseWriter, status int, message string) {
-	writeJSON(w, status, map[string]string{"error": message})
-}
-
-func writeJSON(w http.ResponseWriter, status int, value any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
 }

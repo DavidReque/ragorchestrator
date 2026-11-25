@@ -1,12 +1,14 @@
 package config
 
 import (
+	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"ragorchestrator/internal/query"
 )
 
 type Config struct {
@@ -36,35 +38,12 @@ type Config struct {
 }
 
 func Load() (Config, error) {
-	httpAddr, httpAddrSet := os.LookupEnv("HTTP_ADDR")
-	if !httpAddrSet {
-		httpAddr = ":8080"
-	}
-
-	rabbitMQKey, rabbitMQKeySet := os.LookupEnv("RABBITMQ_ROUTING_KEY")
-	if !rabbitMQKeySet {
-		rabbitMQKey = "document.process"
-	}
-
-	rabbitMQChunkQueue, rabbitMQChunkQueueSet := os.LookupEnv("RABBITMQ_CHUNK_QUEUE")
-	if !rabbitMQChunkQueueSet {
-		rabbitMQChunkQueue = "document-chunking"
-	}
-
-	rabbitMQChunkKey, rabbitMQChunkKeySet := os.LookupEnv("RABBITMQ_CHUNK_ROUTING_KEY")
-	if !rabbitMQChunkKeySet {
-		rabbitMQChunkKey = "document.chunk"
-	}
-
-	rabbitMQEmbedQueue, rabbitMQEmbedQueueSet := os.LookupEnv("RABBITMQ_EMBED_QUEUE")
-	if !rabbitMQEmbedQueueSet {
-		rabbitMQEmbedQueue = "document-embedding"
-	}
-
-	rabbitMQEmbedKey, rabbitMQEmbedKeySet := os.LookupEnv("RABBITMQ_EMBED_ROUTING_KEY")
-	if !rabbitMQEmbedKeySet {
-		rabbitMQEmbedKey = "document.embed"
-	}
+	httpAddr := loadString("HTTP_ADDR", ":8080")
+	rabbitMQKey := loadString("RABBITMQ_ROUTING_KEY", "document.process")
+	rabbitMQChunkQueue := loadString("RABBITMQ_CHUNK_QUEUE", "document-chunking")
+	rabbitMQChunkKey := loadString("RABBITMQ_CHUNK_ROUTING_KEY", "document.chunk")
+	rabbitMQEmbedQueue := loadString("RABBITMQ_EMBED_QUEUE", "document-embedding")
+	rabbitMQEmbedKey := loadString("RABBITMQ_EMBED_ROUTING_KEY", "document.embed")
 
 	maxUploadBytesText, maxUploadBytesSet := os.LookupEnv("MAX_UPLOAD_BYTES")
 	maxUploadBytes := int64(25 * 1024 * 1024)
@@ -163,19 +142,23 @@ func Load() (Config, error) {
 	}, nil
 }
 
-func loadHTTPURL(name, fallback string) (string, error) {
-	text := fallback
+func loadString(name, fallback string) string {
 	if value, set := os.LookupEnv(name); set {
-		text = value
+		return value
 	}
-	parsed, err := url.Parse(strings.TrimSpace(text))
+	return fallback
+}
+
+func loadHTTPURL(name, fallback string) (string, error) {
+	text := loadString(name, fallback)
+	parsed, err := query.ParseHTTPURL(text)
 	if err != nil {
+		if errors.Is(err, query.ErrInvalidHTTPURL) {
+			return "", fmt.Errorf("%s must be an absolute HTTP(S) URL", name)
+		}
 		return "", fmt.Errorf("parse %s: %w", name, err)
 	}
-	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return "", fmt.Errorf("%s must be an absolute HTTP(S) URL", name)
-	}
-	return parsed.String(), nil
+	return parsed, nil
 }
 
 func loadPositiveDuration(name string, fallback time.Duration) (time.Duration, error) {

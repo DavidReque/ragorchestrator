@@ -45,12 +45,49 @@ const (
 	TaskStatusCompleted  = "completed"
 	TaskStatusFailed     = "failed"
 
+	TaskTypeParse = "document.parse"
+	TaskTypeChunk = "document.chunk"
+	TaskTypeEmbed = "document.embed"
+
+	EventTypeProcess = "document.process"
+	EventTypeChunk   = "document.chunk"
+	EventTypeEmbed   = "document.embed"
+
 	PipelineStatusProcessing = "processing"
 	PipelineStatusReady      = "ready"
 	PipelineStatusFailed     = "failed"
 
 	StaleTaskErrorMessage = "task processing timed out"
+	MaxErrorMessageRunes  = 1024
 )
+
+// BoundErrorMessage truncates message to at most MaxErrorMessageRunes Unicode code points.
+func BoundErrorMessage(message string) string {
+	runes := []rune(message)
+	if len(runes) <= MaxErrorMessageRunes {
+		return message
+	}
+	return string(runes[:MaxErrorMessageRunes])
+}
+
+// ProcessEventPayload is the outbox JSON payload for document.process events.
+type ProcessEventPayload struct {
+	EventType   string    `json:"event_type"`
+	Version     int       `json:"version"`
+	TaskID      uuid.UUID `json:"task_id"`
+	DocumentID  uuid.UUID `json:"document_id"`
+	TenantID    uuid.UUID `json:"tenant_id"`
+	StoragePath string    `json:"storage_path"`
+}
+
+// TaskEventPayload is the outbox JSON payload for document.chunk and document.embed events.
+type TaskEventPayload struct {
+	EventType  string    `json:"event_type"`
+	Version    int       `json:"version"`
+	TaskID     uuid.UUID `json:"task_id"`
+	DocumentID uuid.UUID `json:"document_id"`
+	TenantID   uuid.UUID `json:"tenant_id"`
+}
 
 type Tenant struct {
 	ID        uuid.UUID

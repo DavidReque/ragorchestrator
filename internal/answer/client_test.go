@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"ragorchestrator/internal/observability"
+	"ragorchestrator/internal/query"
 )
 
 func TestNewClientRejectsInvalidURLAndTimeout(t *testing.T) {
@@ -32,7 +33,7 @@ func TestClientAnswerSendsTenantQueryAndLimit(t *testing.T) {
 	tenantID := uuid.New()
 	documentID := uuid.New()
 	var gotMethod, gotPath, gotRawBody string
-	var gotBody answerRequest
+	var gotBody query.InternalRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotMethod = r.Method
 		gotPath = r.URL.Path
@@ -55,7 +56,7 @@ func TestClientAnswerSendsTenantQueryAndLimit(t *testing.T) {
 	require.Equal(t, "/internal/answer", gotPath)
 	require.NotContains(t, gotRawBody, `"document_ids"`)
 	require.NotContains(t, gotRawBody, `"min_score"`)
-	require.Equal(t, answerRequest{TenantID: tenantID, Query: "consulta", Limit: 5}, gotBody)
+	require.Equal(t, query.InternalRequest{TenantID: tenantID, Query: "consulta", Limit: 5}, gotBody)
 	require.NotNil(t, response.Answer)
 	require.Equal(t, "respuesta [1]", *response.Answer)
 	require.Equal(t, []Citation{{
@@ -75,7 +76,7 @@ func TestClientAnswerSendsDocumentIDsWhenProvided(t *testing.T) {
 	docID1 := uuid.New()
 	docID2 := uuid.New()
 	var gotRawBody string
-	var gotBody answerRequest
+	var gotBody query.InternalRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(r.Body)
 		require.NoError(t, err)
@@ -101,7 +102,7 @@ func TestClientAnswerSendsMinScoreIncludingZeroWhenProvided(t *testing.T) {
 		minScore := value
 		tenantID := uuid.New()
 		var gotRawBody string
-		var gotBody answerRequest
+		var gotBody query.InternalRequest
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			raw, err := io.ReadAll(r.Body)
 			require.NoError(t, err)

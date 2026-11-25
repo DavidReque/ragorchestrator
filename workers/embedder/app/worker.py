@@ -1,6 +1,13 @@
 import logging
 from typing import Any
 
+from rag_worker_shared.worker_utils import (
+    fail_and_ack_or_requeue,
+    log_event,
+    log_failure,
+    retry_or_ack_or_requeue,
+)
+
 from .config import EmbeddingConfig
 from .event import EmbedEvent, parse_event
 from .provider import EmbeddedChunk, ProviderError, validate_embeddings
@@ -106,51 +113,36 @@ def process_message(
 
 
 def _fail_and_ack_or_requeue(channel, method, repository, event, message) -> None:
-    try:
-        repository.fail_task(event, message)
-    except Exception as exc:
-        _log_failure("could not record permanent embed failure", event, exc)
-        channel.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
-        return
-
-    channel.basic_ack(delivery_tag=method.delivery_tag)
+    fail_and_ack_or_requeue(
+        channel,
+        method,
+        repository,
+        event,
+        message,
+        logger=logger,
+        stage_label="embed",
+    )
 
 
 def _retry_or_ack_or_requeue(
     channel, method, repository, settings, event, message, error: Any
 ) -> None:
-    _log_failure("embed attempt failed", event, error)
-    try:
-        requeue = repository.retry_or_fail(
-            event, message, settings.embedder_max_attempts
-        )
-    except Exception as exc:
-        _log_failure("could not record embed retry", event, exc)
-        channel.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
-        return
-
-    if requeue:
-        channel.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
-    else:
-        channel.basic_ack(delivery_tag=method.delivery_tag)
+    retry_or_ack_or_requeue(
+        channel,
+        method,
+        repository,
+        settings.embedder_max_attempts,
+        event,
+        message,
+        error,
+        logger=logger,
+        stage_label="embed",
+    )
 
 
 def _log_event(message: str, event: EmbedEvent) -> None:
-    logger.info(
-        "%s task_id=%s document_id=%s tenant_id=%s",
-        message,
-        event.task_id,
-        event.document_id,
-        event.tenant_id,
-    )
+    log_event(logger, message, event)
 
 
 def _log_failure(message: str, event: EmbedEvent, error: Exception) -> None:
-    logger.warning(
-        "%s task_id=%s document_id=%s tenant_id=%s error_type=%s",
-        message,
-        event.task_id,
-        event.document_id,
-        event.tenant_id,
-        type(error).__name__,
-    )
+    log_failure(logger, message, event, error)

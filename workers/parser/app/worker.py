@@ -3,6 +3,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from rag_worker_shared.worker_utils import (
+    fail_and_ack_or_requeue,
+    log_event,
+    log_failure,
+    retry_or_ack_or_requeue,
+)
+
 from .event import ProcessEvent, parse_event
 from .extractor import (
     ExtractionResult,
@@ -75,7 +82,9 @@ def process_message(
         return
 
     try:
-        repository.complete_task(event, result, settings.parser_version, settings.chunking)
+        repository.complete_task(
+            event, result, settings.parser_version, settings.chunking
+        )
     except Exception as exc:
         _retry_or_ack_or_requeue(
             channel, method, repository, settings, event, str(exc), exc
@@ -87,51 +96,36 @@ def process_message(
 
 
 def _fail_and_ack_or_requeue(channel, method, repository, event, message) -> None:
-    try:
-        repository.fail_task(event, message)
-    except Exception as exc:
-        _log_failure("could not record permanent processing failure", event, exc)
-        channel.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
-        return
-
-    channel.basic_ack(delivery_tag=method.delivery_tag)
+    fail_and_ack_or_requeue(
+        channel,
+        method,
+        repository,
+        event,
+        message,
+        logger=logger,
+        stage_label="processing",
+    )
 
 
 def _retry_or_ack_or_requeue(
     channel, method, repository, settings, event, message, error: Any
 ) -> None:
-    _log_failure("processing attempt failed", event, error)
-    try:
-        requeue = repository.retry_or_fail(
-            event, message, settings.parser_max_attempts
-        )
-    except Exception as exc:
-        _log_failure("could not record processing retry", event, exc)
-        channel.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
-        return
-
-    if requeue:
-        channel.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
-    else:
-        channel.basic_ack(delivery_tag=method.delivery_tag)
+    retry_or_ack_or_requeue(
+        channel,
+        method,
+        repository,
+        settings.parser_max_attempts,
+        event,
+        message,
+        error,
+        logger=logger,
+        stage_label="processing",
+    )
 
 
 def _log_event(message: str, event: ProcessEvent) -> None:
-    logger.info(
-        "%s task_id=%s document_id=%s tenant_id=%s",
-        message,
-        event.task_id,
-        event.document_id,
-        event.tenant_id,
-    )
+    log_event(logger, message, event)
 
 
 def _log_failure(message: str, event: ProcessEvent, error: Exception) -> None:
-    logger.warning(
-        "%s task_id=%s document_id=%s tenant_id=%s error_type=%s",
-        message,
-        event.task_id,
-        event.document_id,
-        event.tenant_id,
-        type(error).__name__,
-    )
+    log_failure(logger, message, event, error)

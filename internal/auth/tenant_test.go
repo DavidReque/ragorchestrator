@@ -218,3 +218,27 @@ func TestRequireTenantRecordsTenantIDForObservability(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, tenantID, gotTenantID)
 }
+
+func TestExtractBearerToken(t *testing.T) {
+	tests := []struct {
+		name      string
+		header    string
+		wantToken string
+		wantOK    bool
+	}{
+		{name: "standard Bearer", header: "Bearer tok", wantToken: "tok", wantOK: true},
+		{name: "lowercase bearer", header: "bearer tok", wantToken: "tok", wantOK: true},
+		{name: "extra spaces", header: "  Bearer   tok  ", wantToken: "tok", wantOK: true},
+		{name: "missing token", header: "Bearer ", wantToken: "", wantOK: false},
+		{name: "wrong scheme", header: "Basic tok", wantToken: "", wantOK: false},
+		{name: "empty header", header: "", wantToken: "", wantOK: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			token, ok := ExtractBearerToken(tc.header)
+			require.Equal(t, tc.wantOK, ok)
+			require.Equal(t, tc.wantToken, token)
+		})
+	}
+}

@@ -1,5 +1,4 @@
 import hashlib
-from uuid import uuid4
 
 import psycopg
 import pytest
@@ -7,7 +6,7 @@ import pytest
 from app.config import EmbeddingConfig
 from app.event import EmbedEvent
 from app.provider import EmbeddedChunk
-from app.repository import ChunkInput, EmbeddingRepository
+from app.repository import EmbeddingRepository
 
 
 EMBEDDING = EmbeddingConfig(

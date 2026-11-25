@@ -17,11 +17,14 @@ RAG Orchestrator accepts a PDF synchronously, persists its metadata and processi
 | `internal/answer/` | Public `POST /answer` handler and internal answer client. |
 | `internal/processing/` | Event contracts, RabbitMQ publisher, and outbox dispatcher. |
 | `internal/http/` | HTTP router composition. |
+| `internal/httpjson/` | Shared strict JSON decoding and JSON response/error helpers. |
+| `internal/query/` | Shared query validation (`document_ids`, `min_score`), HTTP URL parsing, and internal search/answer HTTP client helper. |
 | `internal/observability/` | `X-Request-ID` correlation, tenant ID log recorder, JSON request logging middleware, and Prometheus 0.0.4 metrics registry. |
 | `internal/storage/` | Local PDF storage, signature validation, and 25 MB default size validation. |
 | `internal/store/` | PostgreSQL models and transactional repository operations. |
 | `internal/documents/` | Public document status, listing, retry, and terminal deletion HTTP handlers. |
 | `db/migrations/` | Versioned schema for tenants, documents, tasks, pages, chunks, and outbox events. |
+| `workers/shared/` | Shared Python library (`rag_worker_shared`) for worker events, config parsing, logging/ACK helpers, RabbitMQ runner, and base task repository operations. |
 | `workers/parser/` | Extracts PDF content, persists pages, and creates chunking work. |
 | `workers/chunker/` | Reads persisted pages and writes `document_chunks`. |
 | `workers/embedder/` | Reads chunks from PostgreSQL and writes `document_embeddings`. |

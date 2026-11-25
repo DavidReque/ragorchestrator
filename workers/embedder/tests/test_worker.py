@@ -6,7 +6,6 @@ from uuid import UUID
 import pytest
 
 from app.config import EmbeddingConfig, Settings
-from app.provider import EmbeddedChunk
 from app.repository import ClaimResult
 from app.worker import process_message
 

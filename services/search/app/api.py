@@ -95,6 +95,36 @@ def _default_logger() -> logging.Logger:
     return logger
 
 
+def _handle_query_endpoint(
+    service: Any,
+    call: Any,
+    build_response: Any,
+) -> Any:
+    if service is None:
+        return JSONResponse(
+            status_code=503,
+            content={"error": "service_unavailable"},
+        )
+    try:
+        result = call(service)
+    except TenantInactiveError:
+        return JSONResponse(
+            status_code=404,
+            content={"error": "tenant_inactive"},
+        )
+    except QueryTooLongError:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "bad_request"},
+        )
+    except Exception:
+        return JSONResponse(
+            status_code=503,
+            content={"error": "service_unavailable"},
+        )
+    return build_response(result)
+
+
 def create_app(
     settings: Settings,
     repository: SearchRepository,
@@ -173,67 +203,34 @@ def create_app(
 
     @app.post("/internal/search")
     def search(request: SearchRequest) -> Any:
-        if search_service is None:
-            return JSONResponse(
-                status_code=503,
-                content={"error": "service_unavailable"},
-            )
-        try:
-            results = search_service.search(
+        return _handle_query_endpoint(
+            search_service,
+            lambda svc: svc.search(
                 request.tenant_id,
                 request.query,
                 request.limit,
                 request.document_ids,
                 request.min_score,
-            )
-        except TenantInactiveError:
-            return JSONResponse(
-                status_code=404,
-                content={"error": "tenant_inactive"},
-            )
-        except QueryTooLongError:
-            return JSONResponse(
-                status_code=400,
-                content={"error": "bad_request"},
-            )
-        except Exception:
-            return JSONResponse(
-                status_code=503,
-                content={"error": "service_unavailable"},
-            )
-        return {"results": results}
+            ),
+            lambda results: {"results": results},
+        )
 
     @app.post("/internal/answer")
     def answer(request: AnswerRequest) -> Any:
-        if answer_service is None:
-            return JSONResponse(
-                status_code=503,
-                content={"error": "service_unavailable"},
-            )
-        try:
-            result = answer_service.answer(
+        return _handle_query_endpoint(
+            answer_service,
+            lambda svc: svc.answer(
                 request.tenant_id,
                 request.query,
                 request.limit,
                 request.document_ids,
                 request.min_score,
-            )
-        except TenantInactiveError:
-            return JSONResponse(
-                status_code=404,
-                content={"error": "tenant_inactive"},
-            )
-        except QueryTooLongError:
-            return JSONResponse(
-                status_code=400,
-                content={"error": "bad_request"},
-            )
-        except Exception:
-            return JSONResponse(
-                status_code=503,
-                content={"error": "service_unavailable"},
-            )
-        return {"answer": result.answer, "citations": result.citations}
+            ),
+            lambda result: {
+                "answer": result.answer,
+                "citations": result.citations,
+            },
+        )
 
     @app.get("/healthz")
     def health() -> dict[str, str]:

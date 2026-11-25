@@ -1,9 +1,9 @@
 import json
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import pytest
 
-from app.event import EmbedEvent, parse_event
+from app.event import parse_event
 
 TASK_ID = "11111111-1111-4111-8111-111111111111"
 DOCUMENT_ID = "22222222-2222-4222-8222-222222222222"

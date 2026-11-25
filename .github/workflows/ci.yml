@@ -43,14 +43,14 @@ jobs:
 
       - name: Run Ruff (Python linter)
         run: |
-          pip install ruff
+          pip install ruff pyyaml
           ruff check workers services
 
       - name: Validate Docker Compose
         run: docker compose -f deployments/docker/docker-compose.yml config --quiet
 
       - name: Validate Kubernetes Manifests
-        run: ./scripts/k8s-validate.sh
+        run: bash ./scripts/k8s-validate.sh
 
   test-go:
     name: Go Unit Tests
@@ -66,7 +66,7 @@ jobs:
           cache: true
 
       - name: Run Go Unit Tests
-        run: ./scripts/test.sh unit-go
+        run: bash ./scripts/test.sh unit-go
 
   test-python:
     name: Python Unit Tests
@@ -85,10 +85,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install pytest
+          pip install -e "workers/shared"
           pip install -e "workers/parser[dev]"
           pip install -e "workers/chunker[dev]"
           pip install -e "workers/embedder[dev]"
           pip install -e "services/search[dev]"
 
       - name: Run Python Unit Tests
-        run: ./scripts/test.sh unit-python
+        run: bash ./scripts/test.sh unit-python

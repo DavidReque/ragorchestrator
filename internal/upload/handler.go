@@ -1,13 +1,13 @@
 package upload
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 
 	"github.com/google/uuid"
 
 	"ragorchestrator/internal/auth"
+	"ragorchestrator/internal/httpjson"
 	"ragorchestrator/internal/store"
 )
 
@@ -38,7 +38,7 @@ func NewHandler(service *Service) http.Handler {
 func handleUpload(w http.ResponseWriter, r *http.Request, service *Service) {
 	tenantID, ok := auth.TenantIDFromContext(r.Context())
 	if !ok {
-		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		httpjson.WriteError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
@@ -50,16 +50,16 @@ func handleUpload(w http.ResponseWriter, r *http.Request, service *Service) {
 	if parseErr != nil {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(parseErr, &maxBytesErr) {
-			writeJSONError(w, http.StatusRequestEntityTooLarge, "size_exceeded")
+			httpjson.WriteError(w, http.StatusRequestEntityTooLarge, "size_exceeded")
 			return
 		}
-		writeJSONError(w, http.StatusBadRequest, "bad_request")
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
 
 	file, header, err := r.FormFile("file")
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "bad_request")
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
 	defer file.Close()
@@ -73,15 +73,15 @@ func handleUpload(w http.ResponseWriter, r *http.Request, service *Service) {
 			if errors.As(err, &dupErr) && dupErr.DocumentID != uuid.Nil {
 				resp.DocumentID = dupErr.DocumentID.String()
 			}
-			writeJSON(w, http.StatusConflict, resp)
+			httpjson.Write(w, http.StatusConflict, resp)
 			return
 		}
 		status, message := uploadErrorResponse(err)
-		writeJSONError(w, status, message)
+		httpjson.WriteError(w, status, message)
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, uploadResponse{
+	httpjson.Write(w, http.StatusCreated, uploadResponse{
 		DocumentID: result.DocumentID.String(),
 		TaskID:     result.TaskID.String(),
 		Status:     result.Status,
@@ -99,14 +99,4 @@ func uploadErrorResponse(err error) (int, string) {
 	default:
 		return http.StatusServiceUnavailable, "service_unavailable"
 	}
-}
-
-func writeJSONError(w http.ResponseWriter, status int, message string) {
-	writeJSON(w, status, map[string]string{"error": message})
-}
-
-func writeJSON(w http.ResponseWriter, status int, value any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
 }

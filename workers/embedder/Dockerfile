@@ -2,7 +2,7 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-COPY pyproject.toml .
+COPY embedder/pyproject.toml .
 RUN pip install --no-cache-dir \
     "pydantic>=2.0,<3.0" \
     "pika>=1.3,<2.0" \
@@ -17,7 +17,8 @@ RUN python -c "\
 from sentence_transformers import SentenceTransformer; \
 SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')"
 
-COPY app ./app
+COPY shared/rag_worker_shared ./rag_worker_shared
+COPY embedder/app ./app
 
 RUN useradd --create-home --uid 10003 embedder
 RUN chmod -R a+rX /opt/model-cache

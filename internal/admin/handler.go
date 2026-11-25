@@ -3,9 +3,7 @@ package admin
 import (
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"regexp"
 	"strings"
@@ -15,13 +13,13 @@ import (
 	"github.com/google/uuid"
 
 	"ragorchestrator/internal/auth"
+	"ragorchestrator/internal/httpjson"
 	"ragorchestrator/internal/store"
 )
 
 const (
-	maxAdminBodyBytes = 16 * 1024
-	maxNameRunes      = 120
-	maxSlugLen        = 64
+	maxNameRunes = 120
+	maxSlugLen   = 64
 )
 
 var slugPattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`) // matches lowercase alphanumeric strings with optional hyphens, but not starting or ending with a hyphen
@@ -52,17 +50,17 @@ func RequireAdmin(adminAPIKey string, next http.Handler) http.Handler {
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if trimmedKey == "" {
-			writeError(w, http.StatusServiceUnavailable, "service_unavailable")
+			httpjson.WriteError(w, http.StatusServiceUnavailable, "service_unavailable")
 			return
 		}
-		token, ok := extractBearerToken(r.Header.Get("Authorization"))
+		token, ok := auth.ExtractBearerToken(r.Header.Get("Authorization"))
 		if !ok {
-			writeError(w, http.StatusUnauthorized, "unauthorized")
+			httpjson.WriteError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
 		providedDigest := sha256.Sum256([]byte(token))
 		if subtle.ConstantTimeCompare(expectedDigest[:], providedDigest[:]) != 1 {
-			writeError(w, http.StatusUnauthorized, "unauthorized")
+			httpjson.WriteError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -71,94 +69,94 @@ func RequireAdmin(adminAPIKey string, next http.Handler) http.Handler {
 
 func handleCreateTenant(w http.ResponseWriter, r *http.Request, repo store.TenantAdminRepository) {
 	var req createTenantRequest
-	if !decodeStrictJSON(w, r, &req) {
+	if !httpjson.DecodeStrict(w, r, httpjson.DefaultMaxBodyBytes, &req) {
 		return
 	}
 	name := strings.TrimSpace(req.Name)
 	slug := strings.TrimSpace(req.Slug)
 	nameLen := utf8.RuneCountInString(name)
 	if nameLen < 1 || nameLen > maxNameRunes || len(slug) < 1 || len(slug) > maxSlugLen || !slugPattern.MatchString(slug) {
-		writeError(w, http.StatusBadRequest, "bad_request")
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
 
 	tenant, err := repo.CreateTenant(r.Context(), name, slug)
 	if err != nil {
 		if errors.Is(err, store.ErrTenantConflict) {
-			writeError(w, http.StatusConflict, "tenant_conflict")
+			httpjson.WriteError(w, http.StatusConflict, "tenant_conflict")
 			return
 		}
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable")
+		httpjson.WriteError(w, http.StatusServiceUnavailable, "service_unavailable")
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, toTenantResponse(tenant))
+	httpjson.Write(w, http.StatusCreated, toTenantResponse(tenant))
 }
 
 func handlePatchTenant(w http.ResponseWriter, r *http.Request, repo store.TenantAdminRepository) {
 	tenantID, err := uuid.Parse(strings.TrimSpace(r.PathValue("tenant_id")))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request")
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
 
 	var req patchTenantRequest
-	if !decodeStrictJSON(w, r, &req) {
+	if !httpjson.DecodeStrict(w, r, httpjson.DefaultMaxBodyBytes, &req) {
 		return
 	}
 	if req.IsActive == nil {
-		writeError(w, http.StatusBadRequest, "bad_request")
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
 
 	tenant, err := repo.SetTenantActive(r.Context(), tenantID, *req.IsActive)
 	if err != nil {
 		if errors.Is(err, store.ErrTenantNotFound) {
-			writeError(w, http.StatusNotFound, "tenant_not_found")
+			httpjson.WriteError(w, http.StatusNotFound, "tenant_not_found")
 			return
 		}
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable")
+		httpjson.WriteError(w, http.StatusServiceUnavailable, "service_unavailable")
 		return
 	}
 
-	writeJSON(w, http.StatusOK, toTenantResponse(tenant))
+	httpjson.Write(w, http.StatusOK, toTenantResponse(tenant))
 }
 
 func handleCreateTenantKey(w http.ResponseWriter, r *http.Request, repo store.TenantAdminRepository) {
 	tenantID, err := uuid.Parse(strings.TrimSpace(r.PathValue("tenant_id")))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request")
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
 
 	var req createKeyRequest
-	if !decodeStrictJSON(w, r, &req) {
+	if !httpjson.DecodeStrict(w, r, httpjson.DefaultMaxBodyBytes, &req) {
 		return
 	}
 	name := strings.TrimSpace(req.Name)
 	nameLen := utf8.RuneCountInString(name)
 	if nameLen < 1 || nameLen > maxNameRunes {
-		writeError(w, http.StatusBadRequest, "bad_request")
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
 
 	rawKey, keyPrefix, keyHash, err := auth.GenerateAPIKey()
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable")
+		httpjson.WriteError(w, http.StatusServiceUnavailable, "service_unavailable")
 		return
 	}
 
 	created, err := repo.CreateTenantAPIKey(r.Context(), tenantID, name, keyPrefix, keyHash)
 	if err != nil {
 		if errors.Is(err, store.ErrTenantNotFound) {
-			writeError(w, http.StatusNotFound, "tenant_not_found")
+			httpjson.WriteError(w, http.StatusNotFound, "tenant_not_found")
 			return
 		}
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable")
+		httpjson.WriteError(w, http.StatusServiceUnavailable, "service_unavailable")
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, createdKeyResponse{
+	httpjson.Write(w, http.StatusCreated, createdKeyResponse{
 		ID:        created.ID.String(),
 		TenantID:  created.TenantID.String(),
 		Name:      created.Name,
@@ -171,21 +169,21 @@ func handleCreateTenantKey(w http.ResponseWriter, r *http.Request, repo store.Te
 func handleRevokeTenantKey(w http.ResponseWriter, r *http.Request, repo store.TenantAdminRepository) {
 	tenantID, err := uuid.Parse(strings.TrimSpace(r.PathValue("tenant_id")))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request")
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
 	keyID, err := uuid.Parse(strings.TrimSpace(r.PathValue("key_id")))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request")
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
 
 	if err := repo.RevokeTenantAPIKey(r.Context(), tenantID, keyID); err != nil {
 		if errors.Is(err, store.ErrAPIKeyNotFound) {
-			writeError(w, http.StatusNotFound, "key_not_found")
+			httpjson.WriteError(w, http.StatusNotFound, "key_not_found")
 			return
 		}
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable")
+		httpjson.WriteError(w, http.StatusServiceUnavailable, "service_unavailable")
 		return
 	}
 
@@ -200,37 +198,4 @@ func toTenantResponse(tenant store.Tenant) tenantResponse {
 		IsActive:  tenant.IsActive,
 		CreatedAt: tenant.CreatedAt.UTC().Truncate(time.Second),
 	}
-}
-
-func decodeStrictJSON(w http.ResponseWriter, r *http.Request, target any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, maxAdminBodyBytes)
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request")
-		return false
-	}
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		writeError(w, http.StatusBadRequest, "bad_request")
-		return false
-	}
-	return true
-}
-
-func extractBearerToken(header string) (string, bool) {
-	parts := strings.Fields(header)
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-		return "", false
-	}
-	return parts[1], true
-}
-
-func writeError(w http.ResponseWriter, status int, message string) {
-	writeJSON(w, status, map[string]string{"error": message})
-}
-
-func writeJSON(w http.ResponseWriter, status int, value any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
 }

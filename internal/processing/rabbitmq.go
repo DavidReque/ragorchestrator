@@ -64,58 +64,32 @@ func openRabbitTopology(ctx context.Context, cfg RabbitPublisherConfig) (*amqp09
 		return nil, nil, nil, fmt.Errorf("declare RabbitMQ exchange %q: %w", cfg.Exchange, err)
 	}
 
-	if err := ctx.Err(); err != nil {
-		closeResources()
-		return nil, nil, nil, err
+	queues := []struct {
+		queue      string
+		routingKey string
+	}{
+		{queue: cfg.ProcessQueue, routingKey: cfg.ProcessRoutingKey},
+		{queue: cfg.ChunkQueue, routingKey: cfg.ChunkRoutingKey},
+		{queue: cfg.EmbedQueue, routingKey: cfg.EmbedRoutingKey},
 	}
-	if _, err := channel.QueueDeclare(cfg.ProcessQueue, true, false, false, false, nil); err != nil {
-		closeResources()
-		return nil, nil, nil, fmt.Errorf("declare RabbitMQ queue %q: %w", cfg.ProcessQueue, err)
-	}
+	for _, q := range queues {
+		if err := ctx.Err(); err != nil {
+			closeResources()
+			return nil, nil, nil, err
+		}
+		if _, err := channel.QueueDeclare(q.queue, true, false, false, false, nil); err != nil {
+			closeResources()
+			return nil, nil, nil, fmt.Errorf("declare RabbitMQ queue %q: %w", q.queue, err)
+		}
 
-	if err := ctx.Err(); err != nil {
-		closeResources()
-		return nil, nil, nil, err
-	}
-	if err := channel.QueueBind(cfg.ProcessQueue, cfg.ProcessRoutingKey, cfg.Exchange, false, nil); err != nil {
-		closeResources()
-		return nil, nil, nil, fmt.Errorf("bind RabbitMQ queue %q: %w", cfg.ProcessQueue, err)
-	}
-
-	if err := ctx.Err(); err != nil {
-		closeResources()
-		return nil, nil, nil, err
-	}
-	if _, err := channel.QueueDeclare(cfg.ChunkQueue, true, false, false, false, nil); err != nil {
-		closeResources()
-		return nil, nil, nil, fmt.Errorf("declare RabbitMQ queue %q: %w", cfg.ChunkQueue, err)
-	}
-
-	if err := ctx.Err(); err != nil {
-		closeResources()
-		return nil, nil, nil, err
-	}
-	if err := channel.QueueBind(cfg.ChunkQueue, cfg.ChunkRoutingKey, cfg.Exchange, false, nil); err != nil {
-		closeResources()
-		return nil, nil, nil, fmt.Errorf("bind RabbitMQ queue %q: %w", cfg.ChunkQueue, err)
-	}
-
-	if err := ctx.Err(); err != nil {
-		closeResources()
-		return nil, nil, nil, err
-	}
-	if _, err := channel.QueueDeclare(cfg.EmbedQueue, true, false, false, false, nil); err != nil {
-		closeResources()
-		return nil, nil, nil, fmt.Errorf("declare RabbitMQ queue %q: %w", cfg.EmbedQueue, err)
-	}
-
-	if err := ctx.Err(); err != nil {
-		closeResources()
-		return nil, nil, nil, err
-	}
-	if err := channel.QueueBind(cfg.EmbedQueue, cfg.EmbedRoutingKey, cfg.Exchange, false, nil); err != nil {
-		closeResources()
-		return nil, nil, nil, fmt.Errorf("bind RabbitMQ queue %q: %w", cfg.EmbedQueue, err)
+		if err := ctx.Err(); err != nil {
+			closeResources()
+			return nil, nil, nil, err
+		}
+		if err := channel.QueueBind(q.queue, q.routingKey, cfg.Exchange, false, nil); err != nil {
+			closeResources()
+			return nil, nil, nil, fmt.Errorf("bind RabbitMQ queue %q: %w", q.queue, err)
+		}
 	}
 
 	return connection, channel, confirmations, nil
@@ -314,41 +288,27 @@ func (p *rabbitPublisher) publish(ctx context.Context, routingKey, eventName str
 	return err
 }
 
-func (p *rabbitPublisher) PublishDocumentProcess(ctx context.Context, event ProcessEvent) error {
+func (p *rabbitPublisher) publishEvent(ctx context.Context, routingKey, eventName string, event any) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
 	body, err := json.Marshal(event)
 	if err != nil {
-		return fmt.Errorf("marshal document process event: %w", err)
+		return fmt.Errorf("marshal %s: %w", eventName, err)
 	}
 
-	return p.publish(ctx, p.processRoutingKey, "document process event", body)
+	return p.publish(ctx, routingKey, eventName, body)
+}
+
+func (p *rabbitPublisher) PublishDocumentProcess(ctx context.Context, event ProcessEvent) error {
+	return p.publishEvent(ctx, p.processRoutingKey, "document process event", event)
 }
 
 func (p *rabbitPublisher) PublishDocumentChunk(ctx context.Context, event ChunkEvent) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	body, err := json.Marshal(event)
-	if err != nil {
-		return fmt.Errorf("marshal document chunk event: %w", err)
-	}
-
-	return p.publish(ctx, p.chunkRoutingKey, "document chunk event", body)
+	return p.publishEvent(ctx, p.chunkRoutingKey, "document chunk event", event)
 }
 
 func (p *rabbitPublisher) PublishDocumentEmbed(ctx context.Context, event EmbedEvent) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	body, err := json.Marshal(event)
-	if err != nil {
-		return fmt.Errorf("marshal document embed event: %w", err)
-	}
-
-	return p.publish(ctx, p.embedRoutingKey, "document embed event", body)
+	return p.publishEvent(ctx, p.embedRoutingKey, "document embed event", event)
 }

@@ -1,0 +1,81 @@
+package query
+
+import (
+	"errors"
+	"math"
+	"net/url"
+	"strings"
+
+	"github.com/google/uuid"
+)
+
+// MaxDocumentIDs is the maximum number of document IDs allowed in a single search or answer request.
+const MaxDocumentIDs = 50
+
+// ErrInvalidHTTPURL indicates a URL is not an absolute HTTP(S) URL with a non-empty host.
+var ErrInvalidHTTPURL = errors.New("must be an absolute HTTP(S) URL")
+
+// Request represents the shared JSON body accepted by public search and answer handlers.
+type Request struct {
+	Query       string    `json:"query"`
+	Limit       *int      `json:"limit"`
+	DocumentIDs *[]string `json:"document_ids"`
+	MinScore    *float64  `json:"min_score"`
+}
+
+// InternalRequest represents the shared JSON payload sent to internal search and answer endpoints.
+type InternalRequest struct {
+	TenantID    uuid.UUID   `json:"tenant_id"`
+	Query       string      `json:"query"`
+	Limit       int         `json:"limit"`
+	DocumentIDs []uuid.UUID `json:"document_ids,omitempty"`
+	MinScore    *float64    `json:"min_score,omitempty"`
+}
+
+// ParseDocumentIDs parses and deduplicates a slice of UUID strings, preserving order.
+// Returns (nil, true) when raw or *raw is nil, and (nil, false) when empty, oversized, or invalid.
+func ParseDocumentIDs(raw *[]string) ([]uuid.UUID, bool) {
+	if raw == nil || *raw == nil {
+		return nil, true
+	}
+	list := *raw
+	if len(list) < 1 || len(list) > MaxDocumentIDs {
+		return nil, false
+	}
+	seen := make(map[uuid.UUID]struct{}, len(list))
+	deduped := make([]uuid.UUID, 0, len(list))
+	for _, item := range list {
+		parsed, err := uuid.Parse(strings.TrimSpace(item))
+		if err != nil {
+			return nil, false
+		}
+		if _, exists := seen[parsed]; !exists {
+			seen[parsed] = struct{}{}
+			deduped = append(deduped, parsed)
+		}
+	}
+	return deduped, true
+}
+
+// ValidateMinScore validates that an optional similarity threshold is finite and in [0, 1].
+func ValidateMinScore(raw *float64) (*float64, bool) {
+	if raw == nil {
+		return nil, true
+	}
+	if math.IsNaN(*raw) || math.IsInf(*raw, 0) || *raw < 0 || *raw > 1 {
+		return nil, false
+	}
+	return raw, true
+}
+
+// ParseHTTPURL validates that raw is an absolute http:// or https:// URL with a non-empty host.
+func ParseHTTPURL(raw string) (string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", err
+	}
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return "", ErrInvalidHTTPURL
+	}
+	return parsed.String(), nil
+}

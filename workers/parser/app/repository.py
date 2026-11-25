@@ -1,10 +1,8 @@
 from dataclasses import dataclass
-from typing import Any, Callable
-from uuid import uuid4
-import json
 
-import psycopg
 from psycopg.types.json import Json
+
+from rag_worker_shared.repository import BaseTaskRepository
 
 from .config import ChunkingConfig
 from .event import ProcessEvent, build_chunk_event
@@ -20,22 +18,7 @@ class ClaimResult:
     attempts: int
 
 
-class ProcessingRepository:
-    _ATTEMPT_LIMIT_MESSAGE = "maximum processing attempts reached"
-
-    def __init__(
-        self,
-        database_url: str,
-        connection_factory: Callable[[], Any] | None = None,
-        max_attempts: int = 3,
-    ) -> None:
-        if max_attempts < 1:
-            raise ValueError("max_attempts must be positive")
-        self._connection_factory = connection_factory or (
-            lambda: psycopg.connect(database_url)
-        )
-        self._max_attempts = max_attempts
-
+class ProcessingRepository(BaseTaskRepository):
     def claim_task(self, event: ProcessEvent) -> ClaimResult:
         with self._connection_factory() as connection:
             with connection.cursor() as cursor:
@@ -73,12 +56,16 @@ class ProcessingRepository:
                     )
                     reclaimed = cursor.fetchone()
                     if reclaimed is None:
-                        raise RuntimeError("processing task disappeared while reclaiming")
+                        raise RuntimeError(
+                            "processing task disappeared while reclaiming"
+                        )
                     return ClaimResult(
                         True, False, False, storage_path, reclaimed[0]
                     )
                 if status != "queued":
-                    return ClaimResult(False, False, False, storage_path, attempts)
+                    return ClaimResult(
+                        False, False, False, storage_path, attempts
+                    )
 
                 if attempts >= self._max_attempts:
                     self._mark_failed(
@@ -88,7 +75,9 @@ class ProcessingRepository:
                         task_statuses=("queued", "processing"),
                         document_statuses=("pending", "processing"),
                     )
-                    return ClaimResult(False, True, False, storage_path, attempts)
+                    return ClaimResult(
+                        False, True, False, storage_path, attempts
+                    )
 
                 cursor.execute(
                     """
@@ -103,7 +92,9 @@ class ProcessingRepository:
                 )
                 claimed = cursor.fetchone()
                 if claimed is None:
-                    return ClaimResult(False, False, False, storage_path, attempts)
+                    return ClaimResult(
+                        False, False, False, storage_path, attempts
+                    )
 
                 cursor.execute(
                     """
@@ -114,7 +105,9 @@ class ProcessingRepository:
                     (event.document_id, event.tenant_id),
                 )
                 if cursor.rowcount != 1:
-                    raise RuntimeError("document disappeared while claiming task")
+                    raise RuntimeError(
+                        "document disappeared while claiming task"
+                    )
 
                 return ClaimResult(
                     True, False, False, storage_path, claimed[0]
@@ -189,74 +182,25 @@ class ProcessingRepository:
                 if cursor.rowcount != 1:
                     raise RuntimeError("task is not processing")
 
-                chunk_task_id = uuid4()
-                cursor.execute(
-                    """
-                    INSERT INTO tasks (
-                        id, tenant_id, document_id, task_type, status,
-                        attempts, queued_at, payload
-                    )
-                    VALUES (%s, %s, %s, 'document.chunk', 'queued', 0, NOW(), %s)
-                    ON CONFLICT (document_id, task_type) DO NOTHING
-                    RETURNING id
-                    """,
-                    (
-                        chunk_task_id,
-                        event.tenant_id,
-                        event.document_id,
-                        Json(chunking.as_payload()),
-                    ),
-                )
-                inserted = cursor.fetchone()
-                if inserted is None:
-                    cursor.execute(
-                        """
-                        SELECT id FROM tasks
-                        WHERE document_id = %s AND task_type = 'document.chunk'
-                        FOR UPDATE
-                        """,
-                        (event.document_id,),
-                    )
-                    existing = cursor.fetchone()
-                    if existing is None:
-                        raise RuntimeError("chunk task disappeared")
-                    chunk_task_id = existing[0]
-                else:
-                    chunk_task_id = inserted[0]
-
-                chunk_event = build_chunk_event(
-                    chunk_task_id, event.document_id, event.tenant_id
-                )
-                chunk_payload = json.loads(chunk_event.model_dump_json())
-                cursor.execute(
-                    """
-                    INSERT INTO outbox_events (
-                        id, task_id, event_type, payload, status, attempts
-                    )
-                    VALUES (%s, %s, 'document.chunk', %s, 'pending', 0)
-                    ON CONFLICT (task_id, event_type) DO NOTHING
-                    """,
-                    (
-                        uuid4(),
-                        chunk_task_id,
-                        Json(chunk_payload),
-                    ),
+                self._enqueue_downstream_task(
+                    cursor,
+                    tenant_id=event.tenant_id,
+                    document_id=event.document_id,
+                    task_type="document.chunk",
+                    task_payload=chunking.as_payload(),
+                    event_type="document.chunk",
+                    build_event=build_chunk_event,
+                    missing_task_error="chunk task disappeared",
                 )
 
     def fail_task(self, event: ProcessEvent, message: str) -> None:
-        bounded_message = message[:1024]
-        with self._connection_factory() as connection:
-            with connection.cursor() as cursor:
-                task = self._locked_task(cursor, event)
-                if task is None:
-                    raise ValueError("processing task not found")
-
-                status, _, _ = task
-                if status == "failed":
-                    return
-                if status == "completed":
-                    return
-                self._mark_failed(cursor, event, bounded_message)
+        self._fail_task_with(
+            event,
+            message,
+            lock_fn=self._locked_task,
+            not_found_message="processing task not found",
+            mark_failed_fn=self._mark_failed,
+        )
 
     def retry_or_fail(
         self,
@@ -264,47 +208,14 @@ class ProcessingRepository:
         message: str,
         max_attempts: int,
     ) -> bool:
-        if max_attempts < 1:
-            raise ValueError("max_attempts must be positive")
-
-        bounded_message = message[:1024]
-        with self._connection_factory() as connection:
-            with connection.cursor() as cursor:
-                task = self._locked_task(cursor, event)
-                if task is None:
-                    raise ValueError("processing task not found")
-
-                status, attempts, _ = task
-                if status in {"completed", "failed"}:
-                    return False
-                if status != "processing":
-                    raise ValueError(f"task is not processing: {status}")
-
-                if attempts < max_attempts:
-                    cursor.execute(
-                        """
-                        UPDATE tasks
-                        SET status = 'queued', error_message = %s,
-                            updated_at = NOW()
-                        WHERE id = %s AND document_id = %s
-                          AND tenant_id = %s AND status = 'processing'
-                        """,
-                        (
-                            bounded_message,
-                            event.task_id,
-                            event.document_id,
-                            event.tenant_id,
-                        ),
-                    )
-                    if cursor.rowcount != 1:
-                        raise RuntimeError("task is not processing")
-                    return True
-
-                self._mark_failed(cursor, event, bounded_message)
-                return False
-
-    def close(self) -> None:
-        return None
+        return self._retry_or_fail_with(
+            event,
+            message,
+            max_attempts,
+            lock_fn=self._locked_task,
+            not_found_message="processing task not found",
+            mark_failed_fn=self._mark_failed,
+        )
 
     @staticmethod
     def _locked_task(cursor, event: ProcessEvent):

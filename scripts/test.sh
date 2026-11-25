@@ -16,10 +16,11 @@ else
 fi
 
 run_unit_go() {
-    go test ./cmd/api ./internal/admin ./internal/answer ./internal/auth ./internal/config ./internal/documents ./internal/http ./internal/processing ./internal/ratelimit ./internal/search ./internal/status ./internal/storage ./internal/upload -count=1
+    go test ./cmd/api ./internal/admin ./internal/answer ./internal/auth ./internal/config ./internal/documents ./internal/http ./internal/httpjson ./internal/processing ./internal/query ./internal/ratelimit ./internal/search ./internal/status ./internal/storage ./internal/upload -count=1
 }
 
 run_unit_python() {
+    "${PYTHON_CMD[@]}" -m pytest workers/shared/tests -q
     "${PYTHON_CMD[@]}" -m pytest \
         workers/parser/tests/test_event.py \
         workers/parser/tests/test_extractor.py \

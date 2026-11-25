@@ -18,10 +18,7 @@ type PostgresRepository struct {
 	pool *pgxpool.Pool
 }
 
-const (
-	maxErrorMessageLength            = 1024
-	documentsTenantChecksumUniqueIdx = "documents_tenant_checksum_unique_idx"
-)
+const documentsTenantChecksumUniqueIdx = "documents_tenant_checksum_unique_idx"
 
 const upsertOutboxEventSQL = `
 INSERT INTO outbox_events (id, task_id, event_type, payload, status, attempts, available_at, locked_until, last_error, published_at)
@@ -36,29 +33,8 @@ SET payload = EXCLUDED.payload,
     published_at = NULL
 `
 
-type documentProcessPayload struct {
-	EventType   string    `json:"event_type"`
-	Version     int       `json:"version"`
-	TaskID      uuid.UUID `json:"task_id"`
-	DocumentID  uuid.UUID `json:"document_id"`
-	TenantID    uuid.UUID `json:"tenant_id"`
-	StoragePath string    `json:"storage_path"`
-}
-
-type documentChunkPayload struct {
-	EventType  string    `json:"event_type"`
-	Version    int       `json:"version"`
-	TaskID     uuid.UUID `json:"task_id"`
-	DocumentID uuid.UUID `json:"document_id"`
-	TenantID   uuid.UUID `json:"tenant_id"`
-}
-
-type documentEmbedPayload struct {
-	EventType  string    `json:"event_type"`
-	Version    int       `json:"version"`
-	TaskID     uuid.UUID `json:"task_id"`
-	DocumentID uuid.UUID `json:"document_id"`
-	TenantID   uuid.UUID `json:"tenant_id"`
+type taskQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }
 
 // Ensure PostgresRepository implements the required interfaces
@@ -376,7 +352,7 @@ func (r *PostgresRepository) RescheduleOutboxEvent(ctx context.Context, eventID 
 	result, err := r.pool.Exec(ctx, `
 		UPDATE outbox_events
 		SET status = 'pending', available_at = $2, locked_until = NULL, last_error = $3
-		WHERE id = $1 AND status = 'processing'`, eventID, availableAt, boundErrorMessage(lastError))
+		WHERE id = $1 AND status = 'processing'`, eventID, availableAt, BoundErrorMessage(lastError))
 	if err != nil {
 		return fmt.Errorf("reschedule outbox event %s: %w", eventID, err)
 	}
@@ -419,7 +395,7 @@ func (r *PostgresRepository) FailStaleProcessingTasks(ctx context.Context, stale
 			return 0, fmt.Errorf("scan stale processing task: %w", err)
 		}
 		taskIDs = append(taskIDs, id)
-		if taskType == "document.parse" {
+		if taskType == TaskTypeParse {
 			parseDocIDs = append(parseDocIDs, documentID)
 		}
 	}
@@ -489,45 +465,9 @@ func (r *PostgresRepository) GetDocument(ctx context.Context, tenantID, document
 		return DocumentDetail{}, fmt.Errorf("query document: %w", err)
 	}
 
-	stages := DefaultDocumentStages()
-	rows, err := r.pool.Query(ctx, `
-		SELECT id, task_type, status, attempts, error_message, updated_at
-		FROM tasks
-		WHERE document_id = $1 AND tenant_id = $2`,
-		documentID, tenantID,
-	)
+	stages, err := queryDocumentStages(ctx, r.pool, tenantID, documentID, false)
 	if err != nil {
-		return DocumentDetail{}, fmt.Errorf("query document tasks: %w", err)
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var taskID uuid.UUID
-		var taskType, status string
-		var attempts int
-		var errorMessage *string
-		var updatedAt *time.Time
-		if err := rows.Scan(&taskID, &taskType, &status, &attempts, &errorMessage, &updatedAt); err != nil {
-			return DocumentDetail{}, fmt.Errorf("scan document task: %w", err)
-		}
-		stage := TaskStage{
-			TaskID:       &taskID,
-			Status:       status,
-			Attempts:     attempts,
-			ErrorMessage: errorMessage,
-			UpdatedAt:    updatedAt,
-		}
-		switch taskType {
-		case "document.parse":
-			stages.Parse = stage
-		case "document.chunk":
-			stages.Chunk = stage
-		case "document.embed":
-			stages.Embed = stage
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return DocumentDetail{}, fmt.Errorf("read document tasks: %w", err)
+		return DocumentDetail{}, err
 	}
 
 	detail.Stages = stages
@@ -600,22 +540,14 @@ func (r *PostgresRepository) ListDocuments(ctx context.Context, tenantID uuid.UU
 		if err := taskRows.Scan(&docID, &taskID, &taskType, &status, &attempts, &errorMessage, &updatedAt); err != nil {
 			return nil, fmt.Errorf("scan document task: %w", err)
 		}
-		stage := TaskStage{
+		stages := stagesByDoc[docID]
+		assignTaskStage(&stages, taskType, TaskStage{
 			TaskID:       &taskID,
 			Status:       status,
 			Attempts:     attempts,
 			ErrorMessage: errorMessage,
 			UpdatedAt:    updatedAt,
-		}
-		stages := stagesByDoc[docID]
-		switch taskType {
-		case "document.parse":
-			stages.Parse = stage
-		case "document.chunk":
-			stages.Chunk = stage
-		case "document.embed":
-			stages.Embed = stage
-		}
+		})
 		stagesByDoc[docID] = stages
 	}
 	if err := taskRows.Err(); err != nil {
@@ -653,48 +585,10 @@ func (r *PostgresRepository) DeleteTerminalDocument(ctx context.Context, tenantI
 		return "", fmt.Errorf("lock document: %w", err)
 	}
 
-	stages := DefaultDocumentStages()
-	rows, err := tx.Query(ctx, `
-		SELECT id, task_type, status, attempts, error_message, updated_at
-		FROM tasks
-		WHERE document_id = $1 AND tenant_id = $2
-		FOR UPDATE`,
-		documentID, tenantID,
-	)
+	stages, err := queryDocumentStages(ctx, tx, tenantID, documentID, true)
 	if err != nil {
-		return "", fmt.Errorf("lock document tasks: %w", err)
+		return "", err
 	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var taskID uuid.UUID
-		var taskType, status string
-		var attempts int
-		var errorMessage *string
-		var updatedAt *time.Time
-		if err := rows.Scan(&taskID, &taskType, &status, &attempts, &errorMessage, &updatedAt); err != nil {
-			return "", fmt.Errorf("scan document task: %w", err)
-		}
-		stage := TaskStage{
-			TaskID:       &taskID,
-			Status:       status,
-			Attempts:     attempts,
-			ErrorMessage: errorMessage,
-			UpdatedAt:    updatedAt,
-		}
-		switch taskType {
-		case "document.parse":
-			stages.Parse = stage
-		case "document.chunk":
-			stages.Chunk = stage
-		case "document.embed":
-			stages.Embed = stage
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return "", fmt.Errorf("read document tasks: %w", err)
-	}
-	rows.Close()
 
 	pipelineStatus, _ := DeriveDocumentPipeline(docStatus, docError, stages)
 	if pipelineStatus == PipelineStatusProcessing {
@@ -744,46 +638,10 @@ func (r *PostgresRepository) RetryFailedDocument(ctx context.Context, tenantID, 
 		return DocumentDetail{}, fmt.Errorf("lock document: %w", err)
 	}
 
-	stages := DefaultDocumentStages()
-	rows, err := tx.Query(ctx, `
-		SELECT id, task_type, status, attempts, error_message, updated_at
-		FROM tasks
-		WHERE document_id = $1 AND tenant_id = $2
-		FOR UPDATE`, documentID, tenantID)
+	stages, err := queryDocumentStages(ctx, tx, tenantID, documentID, true)
 	if err != nil {
-		return DocumentDetail{}, fmt.Errorf("lock document tasks: %w", err)
+		return DocumentDetail{}, err
 	}
-	for rows.Next() {
-		var taskID uuid.UUID
-		var taskType, status string
-		var attempts int
-		var errorMessage *string
-		var updatedAt *time.Time
-		if err := rows.Scan(&taskID, &taskType, &status, &attempts, &errorMessage, &updatedAt); err != nil {
-			rows.Close()
-			return DocumentDetail{}, fmt.Errorf("scan document task: %w", err)
-		}
-		stage := TaskStage{
-			TaskID:       &taskID,
-			Status:       status,
-			Attempts:     attempts,
-			ErrorMessage: errorMessage,
-			UpdatedAt:    updatedAt,
-		}
-		switch taskType {
-		case "document.parse":
-			stages.Parse = stage
-		case "document.chunk":
-			stages.Chunk = stage
-		case "document.embed":
-			stages.Embed = stage
-		}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return DocumentDetail{}, fmt.Errorf("read document tasks: %w", err)
-	}
-	rows.Close()
 
 	pipelineStatus, _ := DeriveDocumentPipeline(detail.Status, docError, stages)
 	if pipelineStatus == PipelineStatusProcessing {
@@ -848,8 +706,8 @@ func (r *PostgresRepository) RetryFailedDocument(ctx context.Context, tenantID, 
 			UpdatedAt:    &updatedAt,
 		}
 
-		payload, err := json.Marshal(documentProcessPayload{
-			EventType:   "document.process",
+		payload, err := json.Marshal(ProcessEventPayload{
+			EventType:   EventTypeProcess,
 			Version:     1,
 			TaskID:      taskID,
 			DocumentID:  documentID,
@@ -859,7 +717,7 @@ func (r *PostgresRepository) RetryFailedDocument(ctx context.Context, tenantID, 
 		if err != nil {
 			return DocumentDetail{}, fmt.Errorf("marshal parse outbox payload: %w", err)
 		}
-		_, err = tx.Exec(ctx, upsertOutboxEventSQL, uuid.New(), taskID, "document.process", payload)
+		_, err = tx.Exec(ctx, upsertOutboxEventSQL, uuid.New(), taskID, EventTypeProcess, payload)
 		if err != nil {
 			return DocumentDetail{}, fmt.Errorf("upsert parse outbox event: %w", err)
 		}
@@ -893,8 +751,8 @@ func (r *PostgresRepository) RetryFailedDocument(ctx context.Context, tenantID, 
 			UpdatedAt:    &updatedAt,
 		}
 
-		payload, err := json.Marshal(documentChunkPayload{
-			EventType:  "document.chunk",
+		payload, err := json.Marshal(TaskEventPayload{
+			EventType:  EventTypeChunk,
 			Version:    1,
 			TaskID:     taskID,
 			DocumentID: documentID,
@@ -903,7 +761,7 @@ func (r *PostgresRepository) RetryFailedDocument(ctx context.Context, tenantID, 
 		if err != nil {
 			return DocumentDetail{}, fmt.Errorf("marshal chunk outbox payload: %w", err)
 		}
-		_, err = tx.Exec(ctx, upsertOutboxEventSQL, uuid.New(), taskID, "document.chunk", payload)
+		_, err = tx.Exec(ctx, upsertOutboxEventSQL, uuid.New(), taskID, EventTypeChunk, payload)
 		if err != nil {
 			return DocumentDetail{}, fmt.Errorf("upsert chunk outbox event: %w", err)
 		}
@@ -928,8 +786,8 @@ func (r *PostgresRepository) RetryFailedDocument(ctx context.Context, tenantID, 
 			UpdatedAt:    &updatedAt,
 		}
 
-		payload, err := json.Marshal(documentEmbedPayload{
-			EventType:  "document.embed",
+		payload, err := json.Marshal(TaskEventPayload{
+			EventType:  EventTypeEmbed,
 			Version:    1,
 			TaskID:     taskID,
 			DocumentID: documentID,
@@ -938,7 +796,7 @@ func (r *PostgresRepository) RetryFailedDocument(ctx context.Context, tenantID, 
 		if err != nil {
 			return DocumentDetail{}, fmt.Errorf("marshal embed outbox payload: %w", err)
 		}
-		_, err = tx.Exec(ctx, upsertOutboxEventSQL, uuid.New(), taskID, "document.embed", payload)
+		_, err = tx.Exec(ctx, upsertOutboxEventSQL, uuid.New(), taskID, EventTypeEmbed, payload)
 		if err != nil {
 			return DocumentDetail{}, fmt.Errorf("upsert embed outbox event: %w", err)
 		}
@@ -964,10 +822,54 @@ func (r *PostgresRepository) RetryFailedDocument(ctx context.Context, tenantID, 
 	return detail, nil
 }
 
-func boundErrorMessage(message string) string {
-	runes := []rune(message)
-	if len(runes) <= maxErrorMessageLength {
-		return message
+func assignTaskStage(stages *DocumentStages, taskType string, stage TaskStage) {
+	switch taskType {
+	case TaskTypeParse:
+		stages.Parse = stage
+	case TaskTypeChunk:
+		stages.Chunk = stage
+	case TaskTypeEmbed:
+		stages.Embed = stage
 	}
-	return string(runes[:maxErrorMessageLength])
+}
+
+func queryDocumentStages(ctx context.Context, q taskQuerier, tenantID, documentID uuid.UUID, forUpdate bool) (DocumentStages, error) {
+	query := `
+		SELECT id, task_type, status, attempts, error_message, updated_at
+		FROM tasks
+		WHERE document_id = $1 AND tenant_id = $2`
+	queryErrPrefix := "query document tasks"
+	if forUpdate {
+		query += "\n\t\tFOR UPDATE"
+		queryErrPrefix = "lock document tasks"
+	}
+
+	rows, err := q.Query(ctx, query, documentID, tenantID)
+	if err != nil {
+		return DocumentStages{}, fmt.Errorf("%s: %w", queryErrPrefix, err)
+	}
+	defer rows.Close()
+
+	stages := DefaultDocumentStages()
+	for rows.Next() {
+		var taskID uuid.UUID
+		var taskType, status string
+		var attempts int
+		var errorMessage *string
+		var updatedAt *time.Time
+		if err := rows.Scan(&taskID, &taskType, &status, &attempts, &errorMessage, &updatedAt); err != nil {
+			return DocumentStages{}, fmt.Errorf("scan document task: %w", err)
+		}
+		assignTaskStage(&stages, taskType, TaskStage{
+			TaskID:       &taskID,
+			Status:       status,
+			Attempts:     attempts,
+			ErrorMessage: errorMessage,
+			UpdatedAt:    updatedAt,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return DocumentStages{}, fmt.Errorf("read document tasks: %w", err)
+	}
+	return stages, nil
 }

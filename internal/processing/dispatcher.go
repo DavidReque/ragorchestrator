@@ -11,10 +11,7 @@ import (
 	"ragorchestrator/internal/store"
 )
 
-const (
-	maxErrorMessageRunes         = 1024 // Maximum number of runes to store in the error message field of the outbox event. This limit is set to prevent excessively long error messages from being stored, which could lead to performance issues or storage constraints. By bounding the error message length, we ensure that only relevant and concise information is retained for debugging and analysis purposes.
-	defaultTaskProcessingTimeout = 5 * time.Minute
-)
+const defaultTaskProcessingTimeout = 5 * time.Minute
 
 type Metrics interface {
 	IncOutboxEvent(eventType, outcome string)
@@ -121,21 +118,27 @@ func (d *Dispatcher) dispatchBatch(ctx context.Context, now time.Time) error {
 		var publishErr error
 		switch message.EventType {
 		case ProcessEventType:
-			event, err := decodeProcessEvent(message)
+			event, err := decodeOutboxEvent(message, ProcessEventType, func(e ProcessEvent) (string, int) {
+				return e.EventType, e.Version
+			})
 			if err != nil {
 				firstErr = firstError(firstErr, d.reschedule(ctx, message, now, err))
 				continue
 			}
 			publishErr = d.publisher.PublishDocumentProcess(ctx, event)
 		case ChunkEventType:
-			event, err := decodeChunkEvent(message)
+			event, err := decodeOutboxEvent(message, ChunkEventType, func(e ChunkEvent) (string, int) {
+				return e.EventType, e.Version
+			})
 			if err != nil {
 				firstErr = firstError(firstErr, d.reschedule(ctx, message, now, err))
 				continue
 			}
 			publishErr = d.publisher.PublishDocumentChunk(ctx, event)
 		case EmbedEventType:
-			event, err := decodeEmbedEvent(message)
+			event, err := decodeOutboxEvent(message, EmbedEventType, func(e EmbedEvent) (string, int) {
+				return e.EventType, e.Version
+			})
 			if err != nil {
 				firstErr = firstError(firstErr, d.reschedule(ctx, message, now, err))
 				continue
@@ -162,44 +165,20 @@ func (d *Dispatcher) dispatchBatch(ctx context.Context, now time.Time) error {
 	return firstErr
 }
 
-func decodeProcessEvent(message store.OutboxMessage) (ProcessEvent, error) {
-	var event ProcessEvent
+func decodeOutboxEvent[T any](message store.OutboxMessage, expectedType string, meta func(T) (string, int)) (T, error) {
+	var event T
 	if err := json.Unmarshal(message.Payload, &event); err != nil {
-		return ProcessEvent{}, fmt.Errorf("decode outbox payload: %w", err)
+		var zero T
+		return zero, fmt.Errorf("decode outbox payload: %w", err)
 	}
-	if message.EventType != ProcessEventType || event.EventType != message.EventType {
-		return ProcessEvent{}, fmt.Errorf("outbox event type %q does not match row type %q", event.EventType, message.EventType)
+	eventType, version := meta(event)
+	if message.EventType != expectedType || eventType != message.EventType {
+		var zero T
+		return zero, fmt.Errorf("outbox event type %q does not match row type %q", eventType, message.EventType)
 	}
-	if event.Version != 1 {
-		return ProcessEvent{}, fmt.Errorf("unsupported outbox event version %d for type %q", event.Version, message.EventType)
-	}
-	return event, nil
-}
-
-func decodeChunkEvent(message store.OutboxMessage) (ChunkEvent, error) {
-	var event ChunkEvent
-	if err := json.Unmarshal(message.Payload, &event); err != nil {
-		return ChunkEvent{}, fmt.Errorf("decode outbox payload: %w", err)
-	}
-	if message.EventType != ChunkEventType || event.EventType != message.EventType {
-		return ChunkEvent{}, fmt.Errorf("outbox event type %q does not match row type %q", event.EventType, message.EventType)
-	}
-	if event.Version != 1 {
-		return ChunkEvent{}, fmt.Errorf("unsupported outbox event version %d for type %q", event.Version, message.EventType)
-	}
-	return event, nil
-}
-
-func decodeEmbedEvent(message store.OutboxMessage) (EmbedEvent, error) {
-	var event EmbedEvent
-	if err := json.Unmarshal(message.Payload, &event); err != nil {
-		return EmbedEvent{}, fmt.Errorf("decode outbox payload: %w", err)
-	}
-	if message.EventType != EmbedEventType || event.EventType != message.EventType {
-		return EmbedEvent{}, fmt.Errorf("outbox event type %q does not match row type %q", event.EventType, message.EventType)
-	}
-	if event.Version != 1 {
-		return EmbedEvent{}, fmt.Errorf("unsupported outbox event version %d for type %q", event.Version, message.EventType)
+	if version != 1 {
+		var zero T
+		return zero, fmt.Errorf("unsupported outbox event version %d for type %q", version, message.EventType)
 	}
 	return event, nil
 }
@@ -212,7 +191,7 @@ func (d *Dispatcher) reschedule(ctx context.Context, message store.OutboxMessage
 		ctx,
 		message.ID,
 		now.Add(d.retryDelay(message.Attempts)),
-		boundErrorMessage(cause.Error()),
+		store.BoundErrorMessage(cause.Error()),
 	)
 	return err
 }
@@ -230,14 +209,6 @@ func (d *Dispatcher) retryDelay(attempts int) time.Duration {
 		delay *= 2
 	}
 	return delay
-}
-
-func boundErrorMessage(message string) string {
-	runes := []rune(message)
-	if len(runes) <= maxErrorMessageRunes {
-		return message
-	}
-	return string(runes[:maxErrorMessageRunes])
 }
 
 func firstError(first, next error) error {

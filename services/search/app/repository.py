@@ -19,7 +19,11 @@ class SearchResult:
 
 
 # SQL query for searching documents
-SEARCH_SQL = """
+def _build_search_sql(*, filter_by_documents: bool) -> str:
+    document_filter = (
+        "  AND d.id = ANY(%(document_ids)s)\n" if filter_by_documents else ""
+    )
+    return f"""
 SELECT
     d.id,
     d.original_filename,
@@ -37,7 +41,7 @@ JOIN documents AS d
 JOIN tenants AS tn
   ON tn.id = d.tenant_id
 WHERE d.tenant_id = %(tenant_id)s
-  AND tn.is_active
+{document_filter}  AND tn.is_active
   AND d.status = 'completed'
   AND e.model_name = %(model_name)s
   AND e.embedder_version = %(embedder_version)s
@@ -53,40 +57,9 @@ ORDER BY e.embedding <=> %(query_vector)s
 LIMIT %(limit)s
 """
 
-SEARCH_BY_DOCUMENTS_SQL = """
-SELECT
-    d.id,
-    d.original_filename,
-    c.chunk_index,
-    c.page_start,
-    c.page_end,
-    c.text_content,
-    1 - (e.embedding <=> %(query_vector)s) AS score
-FROM document_embeddings AS e
-JOIN document_chunks AS c
-  ON c.document_id = e.document_id
- AND c.chunk_index = e.chunk_index
-JOIN documents AS d
-  ON d.id = c.document_id
-JOIN tenants AS tn
-  ON tn.id = d.tenant_id
-WHERE d.tenant_id = %(tenant_id)s
-  AND d.id = ANY(%(document_ids)s)
-  AND tn.is_active
-  AND d.status = 'completed'
-  AND e.model_name = %(model_name)s
-  AND e.embedder_version = %(embedder_version)s
-  AND EXISTS (
-      SELECT 1
-      FROM tasks AS t
-      WHERE t.document_id = d.id
-        AND t.tenant_id = d.tenant_id
-        AND t.task_type = 'document.embed'
-        AND t.status = 'completed'
-  )
-ORDER BY e.embedding <=> %(query_vector)s
-LIMIT %(limit)s
-"""
+
+SEARCH_SQL = _build_search_sql(filter_by_documents=False)
+SEARCH_BY_DOCUMENTS_SQL = _build_search_sql(filter_by_documents=True)
 
 
 # Repository class for searching documents in the database
