@@ -57,6 +57,9 @@ The internal Python search service loads the query embedding model before servin
 | --- | --- | --- |
 | `SEARCH_HTTP_ADDR` | `:8090` | Internal HTTP listen address. |
 | `DATABASE_URL` | empty | PostgreSQL connection URL. Required at runtime. |
+| `DB_POOL_MIN_SIZE` | `1` | Minimum pooled PostgreSQL connections per replica (`1..100`). |
+| `DB_POOL_MAX_SIZE` | `10` | Maximum pooled PostgreSQL connections per replica (`DB_POOL_MIN_SIZE..100`). |
+| `DB_POOL_TIMEOUT` | `5s` | Maximum wait time for a pooled PostgreSQL connection; accepts seconds with an optional `s` suffix. |
 | `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Query embedding model. |
 | `EMBEDDING_DIMENSIONS` | `384` | Required embedding dimension; must match `vector(384)`. |
 | `EMBEDDER_VERSION` | `sentence-transformers-v1` | Embedding version expected in `document_embeddings`. |

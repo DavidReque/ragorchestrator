@@ -1,6 +1,7 @@
 from dataclasses import replace
 from uuid import UUID, uuid4
 
+import psycopg_pool
 import pytest
 from fastapi.testclient import TestClient
 
@@ -552,3 +553,66 @@ def test_search_and_answer_reject_invalid_min_score(invalid_min_score):
     assert search_resp.json() == {"error": "bad_request"}
     assert answer_resp.status_code == 400
     assert answer_resp.json() == {"error": "bad_request"}
+
+
+def test_lifespan_opens_and_closes_repository_even_if_chat_provider_close_fails():
+    events = []
+
+    class _RepositorySpy(FakeRepository):
+        def open(self):
+            events.append("repository.open")
+
+        def close(self):
+            events.append("repository.close")
+
+    class _FailingCloseChatProvider(FakeChatProvider):
+        def close(self):
+            events.append("chat.close")
+            raise RuntimeError("chat close boom")
+
+    with pytest.raises(RuntimeError, match="chat close boom"):
+        with TestClient(
+            create_app(
+                ANSWER_SETTINGS,
+                _RepositorySpy(),
+                FakeProvider(),
+                _FailingCloseChatProvider(),
+            )
+        ):
+            pass
+
+    assert events == ["repository.open", "chat.close", "repository.close"]
+
+
+def test_pool_timeout_maps_to_service_unavailable_and_not_ready():
+    repository = FakeRepository(
+        search_error=psycopg_pool.PoolTimeout("pool exhausted"),
+        ping_error=psycopg_pool.PoolTimeout("pool exhausted"),
+    )
+    client = client_for(
+        repository=repository,
+        chat_provider=FakeChatProvider(),
+        settings=ANSWER_SETTINGS,
+    )
+
+    search_resp = client.post(
+        "/internal/search",
+        json={"tenant_id": str(TENANT_ID), "query": "consulta"},
+    )
+    answer_resp = client.post(
+        "/internal/answer",
+        json=answer_body(),
+    )
+    ready_resp = client.get("/readyz")
+
+    assert search_resp.status_code == 503
+    assert search_resp.json() == {"error": "service_unavailable"}
+    assert "pool exhausted" not in search_resp.text
+
+    assert answer_resp.status_code == 503
+    assert answer_resp.json() == {"error": "service_unavailable"}
+    assert "pool exhausted" not in answer_resp.text
+
+    assert ready_resp.status_code == 503
+    assert ready_resp.json() == {"error": "not_ready"}
+    assert "pool exhausted" not in ready_resp.text

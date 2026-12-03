@@ -1,16 +1,12 @@
-import psycopg
-
 from .api import create_app
 from .config import Settings
 from .llm import OpenAICompatibleChatCompletionProvider
 from .provider import SentenceTransformerQueryProvider
-from .repository import SearchRepository
+from .repository import SearchRepository, create_search_pool
 
 
 settings = Settings.from_env()
-repository = SearchRepository(
-    lambda: psycopg.connect(settings.database_url)
-)
+repository = SearchRepository(pool=create_search_pool(settings))
 provider = SentenceTransformerQueryProvider(
     settings.embedding,
     settings.sentence_transformers_home,

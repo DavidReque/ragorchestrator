@@ -20,7 +20,7 @@ class ChunkInput:
 
 class EmbeddingRepository(BaseTaskRepository):
     def claim_task(self, event: EmbedEvent) -> ClaimResult:
-        with self._connection_factory() as connection:
+        with self._transaction() as connection:
             with connection.cursor() as cursor:
                 task = self._locked_task(cursor, event)
                 if task is None:
@@ -54,7 +54,7 @@ class EmbeddingRepository(BaseTaskRepository):
                 return ClaimResult(True, False, claimed[0], payload)
 
     def fetch_chunks(self, event: EmbedEvent) -> tuple[ChunkInput, ...]:
-        with self._connection_factory() as connection:
+        with self._transaction() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
                     """
@@ -108,7 +108,7 @@ class EmbeddingRepository(BaseTaskRepository):
         embeddings: tuple[EmbeddedChunk, ...],
         config: EmbeddingConfig,
     ) -> None:
-        with self._connection_factory() as connection:
+        with self._transaction() as connection:
             with connection.cursor() as cursor:
                 task = self._locked_task(cursor, event)
                 if task is None:

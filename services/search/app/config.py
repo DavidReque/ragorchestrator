@@ -1,3 +1,4 @@
+import math
 import os
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -8,6 +9,9 @@ DEFAULT_DIMENSIONS = 384
 DEFAULT_VERSION = "sentence-transformers-v1"
 DEFAULT_CONTEXT_CHUNKS = 5 # Maximum number of context chunks to use when answering questions
 DEFAULT_LLM_TIMEOUT_SECONDS = 50.0
+DEFAULT_DB_POOL_MIN_SIZE = 1
+DEFAULT_DB_POOL_MAX_SIZE = 10
+DEFAULT_DB_POOL_TIMEOUT_SECONDS = 5.0
 VALID_BACKENDS = ("local", "external")
 
 
@@ -28,6 +32,13 @@ class LLMConfig:
 
 
 @dataclass(frozen=True)
+class PoolConfig:
+    min_size: int = DEFAULT_DB_POOL_MIN_SIZE
+    max_size: int = DEFAULT_DB_POOL_MAX_SIZE
+    timeout_seconds: float = DEFAULT_DB_POOL_TIMEOUT_SECONDS
+
+
+@dataclass(frozen=True)
 class Settings:
     database_url: str
     http_addr: str
@@ -35,6 +46,7 @@ class Settings:
     sentence_transformers_home: str
     llm: LLMConfig | None = None
     answer_context_chunks: int = DEFAULT_CONTEXT_CHUNKS
+    db_pool: PoolConfig = PoolConfig()
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -54,6 +66,7 @@ class Settings:
             ),
             llm=_llm_config(),
             answer_context_chunks=_context_chunks(),
+            db_pool=_pool_config(),
         )
 
 
@@ -105,7 +118,9 @@ def _llm_config() -> LLMConfig | None:
         base_url=base_url,
         model=model,
         api_key=api_key,
-        timeout_seconds=_llm_timeout_seconds(),
+        timeout_seconds=_positive_seconds(
+            "LLM_TIMEOUT", DEFAULT_LLM_TIMEOUT_SECONDS
+        ),
     )
 
 
@@ -117,27 +132,62 @@ def _validate_llm_base_url(value: str) -> None:
         raise ValueError("LLM_BASE_URL must not contain credentials")
 
 
-def _llm_timeout_seconds() -> float:
-    raw = os.getenv("LLM_TIMEOUT", str(DEFAULT_LLM_TIMEOUT_SECONDS)).strip()
+def _positive_seconds(name: str, default: float) -> float:
+    raw = os.getenv(name, str(default)).strip()
     if raw.endswith("s"):
         raw = raw[:-1]
     try:
         value = float(raw)
     except ValueError as exc:
-        raise ValueError("LLM_TIMEOUT must be a positive number of seconds") from exc
-    if value <= 0:
-        raise ValueError("LLM_TIMEOUT must be a positive number of seconds")
+        raise ValueError(f"{name} must be a positive number of seconds") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a positive number of seconds")
     return value
 
 
-def _context_chunks() -> int:
-    raw = os.getenv("ANSWER_CONTEXT_CHUNKS", str(DEFAULT_CONTEXT_CHUNKS)).strip()
+def _bounded_int(
+    name: str, default: int, min_value: int, max_value: int, error_message: str
+) -> int:
+    raw = os.getenv(name, str(default)).strip()
     try:
         value = int(raw)
     except ValueError as exc:
-        raise ValueError(
-            "ANSWER_CONTEXT_CHUNKS must be an integer between 1 and 10"
-        ) from exc
-    if not 1 <= value <= 10:
-        raise ValueError("ANSWER_CONTEXT_CHUNKS must be an integer between 1 and 10")
+        raise ValueError(error_message) from exc
+    if not min_value <= value <= max_value:
+        raise ValueError(error_message)
     return value
+
+# Get the number of context chunks for answer generation
+def _context_chunks() -> int:
+    return _bounded_int(
+        "ANSWER_CONTEXT_CHUNKS",
+        DEFAULT_CONTEXT_CHUNKS,
+        1,
+        10,
+        "ANSWER_CONTEXT_CHUNKS must be an integer between 1 and 10",
+    )
+
+# Get the database connection pool configuration
+def _pool_config() -> PoolConfig:
+    min_size = _bounded_int(
+        "DB_POOL_MIN_SIZE",
+        DEFAULT_DB_POOL_MIN_SIZE,
+        1,
+        100,
+        "DB_POOL_MIN_SIZE must be an integer between 1 and 100",
+    )
+    max_size = _bounded_int(
+        "DB_POOL_MAX_SIZE",
+        DEFAULT_DB_POOL_MAX_SIZE,
+        min_size,
+        100,
+        "DB_POOL_MAX_SIZE must be an integer between DB_POOL_MIN_SIZE and 100",
+    )
+    timeout_seconds = _positive_seconds(
+        "DB_POOL_TIMEOUT", DEFAULT_DB_POOL_TIMEOUT_SECONDS
+    )
+    return PoolConfig(
+        min_size=min_size,
+        max_size=max_size,
+        timeout_seconds=timeout_seconds,
+    )

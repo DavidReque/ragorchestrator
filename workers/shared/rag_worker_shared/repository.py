@@ -1,6 +1,8 @@
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
+import time
 from typing import Any
 from uuid import uuid4
 
@@ -9,6 +11,7 @@ from psycopg.types.json import Json
 
 MAX_ERROR_MESSAGE_LENGTH = 1024
 ATTEMPT_LIMIT_MESSAGE = "maximum processing attempts reached"
+IDLE_CHECK_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -27,6 +30,9 @@ class BaseTaskRepository:
         database_url: str,
         connection_factory: Callable[[], Any] | None = None,
         max_attempts: int = 3,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        idle_check_seconds: float = IDLE_CHECK_SECONDS,
     ) -> None:
         if max_attempts < 1:
             raise ValueError("max_attempts must be positive")
@@ -34,9 +40,83 @@ class BaseTaskRepository:
             lambda: psycopg.connect(database_url)
         )
         self._max_attempts = max_attempts
+        self._connection: Any | None = None
+        self._last_used_at: float | None = None
+        self._clock = clock
+        self._idle_check_seconds = idle_check_seconds
 
     def close(self) -> None:
-        return None
+        if self._connection is not None:
+            close_fn = getattr(self._connection, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+            self._connection = None
+            self._last_used_at = None
+
+    def _acquire_connection(self) -> Any:
+        if (
+            self._connection is None
+            or bool(getattr(self._connection, "closed", False))
+            or bool(getattr(self._connection, "broken", False))
+        ):
+            self.close()
+            self._connection = self._connection_factory()
+            return self._connection
+
+        if (
+            self._last_used_at is not None
+            and (self._clock() - self._last_used_at) >= self._idle_check_seconds
+            and callable(getattr(self._connection, "rollback", None))
+        ):
+            try:
+                with self._connection.cursor() as cursor:
+                    cursor.execute("SELECT 1")
+                self._connection.rollback()
+            except psycopg.Error:
+                self.close()
+                self._connection = self._connection_factory()
+
+        return self._connection
+
+    # This context manager handles acquiring a database connection, yielding it for use, and ensuring that transactions are properly committed or rolled back. It also manages connection state, closing the connection if it becomes invalid or encounters errors.
+    @contextmanager
+    def _transaction(self) -> Iterator[Any]:
+        connection = self._acquire_connection()
+        try:
+            yield connection
+            commit_fn = getattr(connection, "commit", None)
+            if callable(commit_fn):
+                commit_fn()
+        except psycopg.OperationalError:
+            self.close()
+            raise
+        except Exception:
+            rollback_failed = False
+            rollback_fn = getattr(connection, "rollback", None)
+            if callable(rollback_fn):
+                try:
+                    rollback_fn()
+                except psycopg.Error:
+                    rollback_failed = True
+            if (
+                rollback_failed
+                or bool(getattr(connection, "closed", False))
+                or bool(getattr(connection, "broken", False))
+            ):
+                self.close()
+            else:
+                self._last_used_at = self._clock()
+            raise
+        else:
+            if bool(getattr(connection, "closed", False)) or bool(
+                getattr(connection, "broken", False)
+            ):
+                self.close()
+            else:
+                self._last_used_at = self._clock()
 
     @staticmethod
     def _requeue_processing_task(cursor: Any, event: Any, message: str) -> None:
@@ -134,7 +214,7 @@ class BaseTaskRepository:
         mark_failed_fn: Callable[[Any, Any, str], None],
     ) -> None:
         bounded_message = message[:MAX_ERROR_MESSAGE_LENGTH]
-        with self._connection_factory() as connection:
+        with self._transaction() as connection:
             with connection.cursor() as cursor:
                 task = lock_fn(cursor, event)
                 if task is None:
@@ -160,7 +240,7 @@ class BaseTaskRepository:
             raise ValueError("max_attempts must be positive")
 
         bounded_message = message[:MAX_ERROR_MESSAGE_LENGTH]
-        with self._connection_factory() as connection:
+        with self._transaction() as connection:
             with connection.cursor() as cursor:
                 task = lock_fn(cursor, event)
                 if task is None:

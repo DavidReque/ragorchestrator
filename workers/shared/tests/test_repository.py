@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
+import psycopg
 import pytest
 
 from rag_worker_shared.events import TaskEvent, build_task_event
@@ -168,3 +169,228 @@ def test_fail_task_with_and_retry_or_fail_with():
         is False
     )
     assert marked[-1] == "final"
+
+
+class _StatefulCursor:
+    def __init__(self, connection):
+        self._connection = connection
+
+    def execute(self, sql, params=None):
+        self._connection.queries.append((sql, params))
+        if self._connection.execute_error is not None:
+            if callable(self._connection.execute_error):
+                self._connection.execute_error(sql, params)
+            else:
+                raise self._connection.execute_error
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class StatefulFakeConnection:
+    def __init__(
+        self,
+        *,
+        execute_error=None,
+        rollback_error=None,
+        commit_error=None,
+    ):
+        self.commits = 0
+        self.rollbacks = 0
+        self.closed = False
+        self.broken = False
+        self.close_calls = 0
+        self.queries = []
+        self.execute_error = execute_error
+        self.rollback_error = rollback_error
+        self.commit_error = commit_error
+
+    def cursor(self):
+        return _StatefulCursor(self)
+
+    def commit(self):
+        if self.commit_error is not None:
+            raise self.commit_error
+        self.commits += 1
+
+    def rollback(self):
+        if self.rollback_error is not None:
+            raise self.rollback_error
+        self.rollbacks += 1
+
+    def close(self):
+        self.closed = True
+        self.close_calls += 1
+
+
+def test_transaction_reuses_single_connection_and_commits_each_block():
+    connections = []
+
+    def factory():
+        conn = StatefulFakeConnection()
+        connections.append(conn)
+        return conn
+
+    repo = BaseTaskRepository("postgres://db/rag", connection_factory=factory)
+
+    with repo._transaction() as first_conn:
+        assert first_conn is connections[0]
+
+    with repo._transaction() as second_conn:
+        assert second_conn is connections[0]
+
+    assert len(connections) == 1
+    assert connections[0].commits == 2
+    assert connections[0].rollbacks == 0
+    assert connections[0].closed is False
+
+    repo.close()
+    assert connections[0].closed is True
+    assert connections[0].close_calls == 1
+
+    repo.close()
+    assert connections[0].close_calls == 1
+
+
+def test_transaction_rolls_back_on_application_error_and_keeps_connection():
+    connections = []
+
+    def factory():
+        conn = StatefulFakeConnection()
+        connections.append(conn)
+        return conn
+
+    repo = BaseTaskRepository("postgres://db/rag", connection_factory=factory)
+
+    with pytest.raises(ValueError, match="bad input"):
+        with repo._transaction():
+            raise ValueError("bad input")
+
+    assert len(connections) == 1
+    assert connections[0].rollbacks == 1
+    assert connections[0].commits == 0
+    assert connections[0].closed is False
+
+    with repo._transaction() as reused:
+        assert reused is connections[0]
+
+    assert len(connections) == 1
+    assert connections[0].commits == 1
+
+
+def test_transaction_discards_connection_on_operational_error_and_reconnects():
+    connections = []
+
+    def factory():
+        conn = StatefulFakeConnection()
+        connections.append(conn)
+        return conn
+
+    repo = BaseTaskRepository("postgres://db/rag", connection_factory=factory)
+
+    with pytest.raises(psycopg.OperationalError, match="server closed connection"):
+        with repo._transaction():
+            raise psycopg.OperationalError("server closed connection")
+
+    assert len(connections) == 1
+    assert connections[0].closed is True
+
+    with repo._transaction() as second_conn:
+        assert second_conn is connections[1]
+
+    assert len(connections) == 2
+    assert connections[1].closed is False
+    assert connections[1].commits == 1
+
+
+def test_transaction_discards_connection_when_rollback_fails_and_preserves_original_error():
+    connections = [
+        StatefulFakeConnection(
+            rollback_error=psycopg.OperationalError("socket dead")
+        ),
+        StatefulFakeConnection(),
+    ]
+    created = []
+
+    def factory():
+        conn = connections[len(created)]
+        created.append(conn)
+        return conn
+
+    repo = BaseTaskRepository("postgres://db/rag", connection_factory=factory)
+
+    with pytest.raises(ValueError, match="domain failure"):
+        with repo._transaction():
+            raise ValueError("domain failure")
+
+    assert len(created) == 1
+    assert created[0].closed is True
+
+    with repo._transaction() as fresh_conn:
+        assert fresh_conn is connections[1]
+
+    assert len(created) == 2
+    assert connections[1].commits == 1
+
+
+def test_transaction_probes_idle_connection_after_threshold_and_reconnects_if_dead():
+    now = [100.0]
+    healthy_connections = []
+
+    def healthy_factory():
+        conn = StatefulFakeConnection()
+        healthy_connections.append(conn)
+        return conn
+
+    repo = BaseTaskRepository(
+        "postgres://db/rag",
+        connection_factory=healthy_factory,
+        clock=lambda: now[0],
+    )
+
+    with repo._transaction():
+        pass
+
+    now[0] += 31.0
+    with repo._transaction() as reused:
+        assert reused is healthy_connections[0]
+
+    assert len(healthy_connections) == 1
+    assert healthy_connections[0].queries == [("SELECT 1", None)]
+    assert healthy_connections[0].rollbacks == 1
+    assert healthy_connections[0].commits == 2
+
+    dead_conn = StatefulFakeConnection(
+        execute_error=psycopg.OperationalError("idle connection lost")
+    )
+    fresh_conn = StatefulFakeConnection()
+    pool = [dead_conn, fresh_conn]
+    created = []
+
+    def replace_factory():
+        conn = pool[len(created)]
+        created.append(conn)
+        return conn
+
+    repo_dead = BaseTaskRepository(
+        "postgres://db/rag",
+        connection_factory=replace_factory,
+        clock=lambda: now[0],
+    )
+
+    # First transaction does not trigger SELECT 1 (no prior _last_used_at)
+    with repo_dead._transaction() as first_conn:
+        assert first_conn is dead_conn
+
+    now[0] += 31.0
+    with repo_dead._transaction() as second_conn:
+        assert second_conn is fresh_conn
+
+    assert len(created) == 2
+    assert dead_conn.closed is True
+    assert dead_conn.queries == [("SELECT 1", None)]
+    assert fresh_conn.closed is False
+    assert fresh_conn.commits == 1

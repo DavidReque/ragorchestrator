@@ -9,7 +9,7 @@ __all__ = ["ChunkingRepository", "ClaimResult"]
 
 class ChunkingRepository(BaseTaskRepository):
     def claim_task(self, event: ChunkEvent) -> ClaimResult:
-        with self._connection_factory() as connection:
+        with self._transaction() as connection:
             with connection.cursor() as cursor:
                 task = self._locked_task(cursor, event)
                 if task is None:
@@ -38,7 +38,7 @@ class ChunkingRepository(BaseTaskRepository):
                 return ClaimResult(True, False, claimed[0], payload)
 
     def fetch_pages(self, event: ChunkEvent) -> tuple[PageInput, ...]:
-        with self._connection_factory() as connection:
+        with self._transaction() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
                     """
@@ -88,7 +88,7 @@ class ChunkingRepository(BaseTaskRepository):
         chunks: tuple[ChunkResult, ...],
         embedding: EmbeddingConfig,
     ) -> None:
-        with self._connection_factory() as connection:
+        with self._transaction() as connection:
             with connection.cursor() as cursor:
                 task = self._locked_task(cursor, event)
                 if task is None:

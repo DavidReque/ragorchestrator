@@ -16,6 +16,9 @@ SETTING_NAMES = (
     "LLM_API_KEY",
     "LLM_TIMEOUT",
     "ANSWER_CONTEXT_CHUNKS",
+    "DB_POOL_MIN_SIZE", # Minimum number of connections in the database connection pool
+    "DB_POOL_MAX_SIZE",
+    "DB_POOL_TIMEOUT", # Maximum time to wait for a connection from the database connection pool
 )
 
 
@@ -173,7 +176,7 @@ def test_invalid_or_credential_bearing_url_is_rejected(monkeypatch, url):
         Settings.from_env()
 
 
-@pytest.mark.parametrize("value", ["0", "-1", "not-a-number"])
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "-inf", "not-a-number"])
 def test_invalid_llm_timeout_is_rejected(monkeypatch, value):
     monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
     monkeypatch.setenv("LLM_BACKEND", "local")
@@ -213,3 +216,58 @@ def test_context_chunks_accepts_valid_value(monkeypatch):
     settings = Settings.from_env()
 
     assert settings.answer_context_chunks == 10
+
+
+def test_db_pool_uses_defaults(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+
+    settings = Settings.from_env()
+
+    assert settings.db_pool.min_size == 1
+    assert settings.db_pool.max_size == 10
+    assert settings.db_pool.timeout_seconds == 5.0
+
+
+def test_db_pool_accepts_custom_values_and_timeout_suffix(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("DB_POOL_MIN_SIZE", "2")
+    monkeypatch.setenv("DB_POOL_MAX_SIZE", "25")
+    monkeypatch.setenv("DB_POOL_TIMEOUT", "7.5s")
+
+    settings = Settings.from_env()
+
+    assert settings.db_pool.min_size == 2
+    assert settings.db_pool.max_size == 25
+    assert settings.db_pool.timeout_seconds == 7.5
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "101", "abc"])
+def test_invalid_db_pool_min_size_is_rejected(monkeypatch, value):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("DB_POOL_MIN_SIZE", value)
+
+    with pytest.raises(ValueError, match="DB_POOL_MIN_SIZE"):
+        Settings.from_env()
+
+
+@pytest.mark.parametrize(
+    ("min_size", "max_size"),
+    [("1", "0"), ("5", "4"), ("20", None), ("1", "101"), ("1", "abc")],
+)
+def test_invalid_db_pool_max_size_is_rejected(monkeypatch, min_size, max_size):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("DB_POOL_MIN_SIZE", min_size)
+    if max_size is not None:
+        monkeypatch.setenv("DB_POOL_MAX_SIZE", max_size)
+
+    with pytest.raises(ValueError, match="DB_POOL_MAX_SIZE"):
+        Settings.from_env()
+
+
+@pytest.mark.parametrize("value", ["0", "-2", "nan", "inf", "-inf", "abc"])
+def test_invalid_db_pool_timeout_is_rejected(monkeypatch, value):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("DB_POOL_TIMEOUT", value)
+
+    with pytest.raises(ValueError, match="DB_POOL_TIMEOUT"):
+        Settings.from_env()

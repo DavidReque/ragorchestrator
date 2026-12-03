@@ -20,7 +20,7 @@ class ClaimResult:
 
 class ProcessingRepository(BaseTaskRepository):
     def claim_task(self, event: ProcessEvent) -> ClaimResult:
-        with self._connection_factory() as connection:
+        with self._transaction() as connection:
             with connection.cursor() as cursor:
                 task = self._locked_task(cursor, event)
                 if task is None:
@@ -120,7 +120,7 @@ class ProcessingRepository(BaseTaskRepository):
         parser_version: str,
         chunking: ChunkingConfig,
     ) -> None:
-        with self._connection_factory() as connection:
+        with self._transaction() as connection:
             with connection.cursor() as cursor:
                 task = self._locked_task(cursor, event)
                 if task is None:

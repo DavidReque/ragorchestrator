@@ -154,10 +154,21 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        yield
-        close = getattr(chat_provider, "close", None)
-        if close is not None:
-            close()
+        # Open the repository and chat provider if they have an "open" method, and ensure they are closed properly at the end of the lifespan.
+        open_repo = getattr(repository, "open", None)
+        if open_repo is not None:
+            open_repo()
+        try:
+            yield
+        finally:
+            try:
+                close_chat = getattr(chat_provider, "close", None)
+                if close_chat is not None:
+                    close_chat()
+            finally:
+                close_repo = getattr(repository, "close", None)
+                if close_repo is not None:
+                    close_repo()
 
     app = FastAPI(
         docs_url=None,
