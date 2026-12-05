@@ -229,3 +229,84 @@ def test_search_filters_by_min_score_in_postgres(repository, search_fixture):
         (search_fixture.document_main, 0, 1, 1),
         (search_fixture.document_main, 1, 2, 3),
     ]
+
+
+def test_hybrid_search_promotes_exact_lexical_match_and_respects_tenant_and_document_filters(
+    repository, search_fixture
+):
+    promoted = repository.search_hybrid(
+        search_fixture.tenant_active,
+        "ortogonal",
+        query_vector(),
+        10,
+        MODEL,
+        VERSION,
+    )
+    assert [(r.document_id, r.chunk_index) for r in promoted] == [
+        (search_fixture.document_orthogonal, 0),
+        (search_fixture.document_main, 0),
+        (search_fixture.document_main, 1),
+    ]
+    assert promoted[0].score > 0.5
+    assert promoted[1].score == pytest.approx(0.5)
+
+    # Tenant, readiness, model, and embedder version filters apply to both branches.
+    lexical_common = repository.search_hybrid(
+        search_fixture.tenant_active,
+        "chunk",
+        query_vector(),
+        10,
+        MODEL,
+        VERSION,
+    )
+    assert {r.document_id for r in lexical_common} == {
+        search_fixture.document_main,
+        search_fixture.document_orthogonal,
+    }
+
+    # document_ids filters both branches and ignores documents from other tenants.
+    scoped = repository.search_hybrid(
+        search_fixture.tenant_active,
+        "chunk",
+        query_vector(),
+        10,
+        MODEL,
+        VERSION,
+        document_ids=(
+            search_fixture.document_orthogonal,
+            search_fixture.document_other_tenant,
+        ),
+    )
+    assert [(r.document_id, r.chunk_index) for r in scoped] == [
+        (search_fixture.document_orthogonal, 0),
+    ]
+
+    # Empty tsquery degrades cleanly to vector-only normalized RRF scores.
+    punctuation_only = repository.search_hybrid(
+        search_fixture.tenant_active,
+        "???",
+        query_vector(),
+        10,
+        MODEL,
+        VERSION,
+    )
+    assert [(r.document_id, r.chunk_index) for r in punctuation_only] == [
+        (search_fixture.document_main, 0),
+        (search_fixture.document_main, 1),
+        (search_fixture.document_orthogonal, 0),
+    ]
+    assert all(0.0 < r.score <= 0.5 for r in punctuation_only)
+
+    # min_score filters against normalized RRF scores.
+    thresholded = repository.search_hybrid(
+        search_fixture.tenant_active,
+        "ortogonal",
+        query_vector(),
+        10,
+        MODEL,
+        VERSION,
+        min_score=0.51,
+    )
+    assert [(r.document_id, r.chunk_index) for r in thresholded] == [
+        (search_fixture.document_orthogonal, 0),
+    ]

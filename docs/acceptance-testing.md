@@ -139,7 +139,7 @@ The Compose environment is not inherited by host commands.
 
     If a document is failed, `POST /documents/$document_id/retry` re-queues the failed stage. Query the document after retrying to confirm `pipeline_status` returns to `processing` and the failed stage shows `status = queued` with `attempts = 0`.
 
-9. Verify semantic search after the embedding task is completed:
+9. Verify semantic and hybrid search after the embedding task is completed:
 
    ```text
    curl -i -X POST http://localhost:8080/search \
@@ -151,9 +151,14 @@ The Compose environment is not inherited by host commands.
      -H "Authorization: Bearer $tenant_api_key" \
      -H "Content-Type: application/json" \
      -d "{\"query\":\"frase conocida del PDF\",\"limit\":5,\"document_ids\":[\"$document_id\"],\"min_score\":0.1}"
+
+   curl -i -X POST http://localhost:8080/search \
+     -H "Authorization: Bearer $tenant_api_key" \
+     -H "Content-Type: application/json" \
+     -d '{"query":"frase conocida del PDF","limit":5,"mode":"hybrid"}'
    ```
 
-   Expected: `200` with a `results` array. Each item contains `document_id`, `filename`, `chunk_index`, `page_start`, `page_end`, `content`, and `score` (`1 - cosine distance`, higher is closer). The best match should contain text from the uploaded PDF. `limit` defaults to `10`; values outside `1..50` return `400`. The optional `document_ids` array (`1..50` UUIDs) restricts retrieval to those tenant documents, and the optional `min_score` float (`0.0..1.0`, inclusive) filters out chunks scoring below the threshold.
+   Expected: `200` with a `results` array. Each item contains `document_id`, `filename`, `chunk_index`, `page_start`, `page_end`, `content`, and `score` (`1 - cosine distance` in `"semantic"` mode, or normalized RRF in `[0, 1]` in `"hybrid"` mode; higher is closer). The best match should contain text from the uploaded PDF. `limit` defaults to `10`; values outside `1..50` return `400`. The optional `mode` field accepts `"semantic"` (default when omitted or `null`) or `"hybrid"`; any other value returns `400 {"error":"bad_request"}`. The optional `document_ids` array (`1..50` UUIDs) restricts retrieval to those tenant documents, and the optional `min_score` float (`0.0..1.0`, inclusive) filters out chunks scoring below the threshold.
 
    Before embeddings complete, a valid request returns `200` with `{"results":[]}`. An invalid `X-Tenant-ID` or body returns `400` with `{"error":"bad_request"}`. HNSW ranking is approximate, so do not assert an exact global ordering for a large corpus.
 
@@ -168,10 +173,10 @@ The Compose environment is not inherited by host commands.
    curl -i -X POST http://localhost:8080/answer \
      -H "Authorization: Bearer $tenant_api_key" \
      -H "Content-Type: application/json" \
-     -d "{\"query\":\"frase conocida del PDF\",\"limit\":5,\"document_ids\":[\"$document_id\"],\"min_score\":0.1}"
+     -d "{\"query\":\"frase conocida del PDF\",\"limit\":5,\"document_ids\":[\"$document_id\"],\"min_score\":0.1,\"mode\":\"hybrid\"}"
    ```
 
-   Expected: `200` with a non-null `answer` containing `[n]` markers and a `citations` array whose `id`, `document_id`, `filename`, `chunk_index`, `page_start`, `page_end`, and `content` match chunks of this tenant (filtered by `document_ids` and `min_score` when provided). `limit` defaults to `5`; values outside `1..10` return `400`. If no provider is configured, expect `503` with `{"error":"service_unavailable"}`; if the tenant has no completed embeddings matching the filters, expect `200` with `{"answer":null,"citations":[]}`. Configure a compatible endpoint through the variables in [Configuration](configuration.md) before expecting a generated answer, and never commit a real key.
+   Expected: `200` with a non-null `answer` containing `[n]` markers and a `citations` array whose `id`, `document_id`, `filename`, `chunk_index`, `page_start`, `page_end`, and `content` match chunks of this tenant (filtered by `mode`, `document_ids`, and `min_score` when provided). `limit` defaults to `5`; values outside `1..10` return `400`. If no provider is configured, expect `503` with `{"error":"service_unavailable"}`; if the tenant has no completed embeddings matching the filters, expect `200` with `{"answer":null,"citations":[]}`. Configure a compatible endpoint through the variables in [Configuration](configuration.md) before expecting a generated answer, and never commit a real key.
 
 11. (Optional) Delete the terminal document and verify it is gone:
 
@@ -249,6 +254,8 @@ curl.exe -s http://localhost:8080/documents/$documentId -H "Authorization: Beare
 curl.exe -s "http://localhost:8080/documents?limit=10" -H "Authorization: Bearer $tenantApiKey"
 $searchBody = '{"query":"known phrase from the PDF","limit":5}'
 curl.exe -i -X POST http://localhost:8080/search -H "Authorization: Bearer $tenantApiKey" -H "Content-Type: application/json" -d $searchBody
+$hybridSearchBody = '{"query":"known phrase from the PDF","limit":5,"mode":"hybrid"}'
+curl.exe -i -X POST http://localhost:8080/search -H "Authorization: Bearer $tenantApiKey" -H "Content-Type: application/json" -d $hybridSearchBody
 $answerBody = '{"query":"known phrase from the PDF","limit":5}'
 curl.exe -i -X POST http://localhost:8080/answer -H "Authorization: Bearer $tenantApiKey" -H "Content-Type: application/json" -d $answerBody
 # Optional: delete the document and verify 404, then revoke the key and verify 401

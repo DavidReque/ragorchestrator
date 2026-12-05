@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 import logging
 import sys
 import time
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import FastAPI, Request
@@ -37,6 +37,14 @@ class _TenantQueryRequest(BaseModel):
     min_score: float | None = Field(
         default=None, ge=0.0, le=1.0, allow_inf_nan=False
     )
+    mode: Literal["semantic", "hybrid"] = "semantic"
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def default_mode_when_none(cls, value: Any) -> Any:
+        if value is None:
+            return "semantic"
+        return value
 
     @field_validator("tenant_id", mode="before")
     @classmethod
@@ -222,6 +230,7 @@ def create_app(
                 request.limit,
                 request.document_ids,
                 request.min_score,
+                request.mode,
             ),
             lambda results: {"results": results},
         )
@@ -236,6 +245,7 @@ def create_app(
                 request.limit,
                 request.document_ids,
                 request.min_score,
+                request.mode,
             ),
             lambda result: {
                 "answer": result.answer,

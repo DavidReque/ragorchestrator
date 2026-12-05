@@ -19,7 +19,15 @@ class _FakeSearch:
     def __init__(self, results):
         self._results = tuple(results)
 
-    def search(self, tenant_id, query, limit, document_ids=None, min_score=None):
+    def search(
+        self,
+        tenant_id,
+        query,
+        limit,
+        document_ids=None,
+        min_score=None,
+        mode="semantic",
+    ):
         return self._results
 
 

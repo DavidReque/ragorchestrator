@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"ragorchestrator/internal/auth"
+	"ragorchestrator/internal/query"
 )
 
 type fakeAnswerer struct {
@@ -24,15 +25,17 @@ type fakeAnswerer struct {
 	limit       int
 	documentIDs []uuid.UUID
 	minScore    *float64
+	mode        string
 }
 
-func (f *fakeAnswerer) Answer(_ context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID, minScore *float64) (Response, error) {
+func (f *fakeAnswerer) Answer(_ context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID, minScore *float64, mode string) (Response, error) {
 	f.calls++
 	f.tenantID = tenantID
 	f.query = query
 	f.limit = limit
 	f.documentIDs = documentIDs
 	f.minScore = minScore
+	f.mode = mode
 	return f.response, f.err
 }
 
@@ -80,6 +83,7 @@ func TestAnswerReturnsGroundedResponseAndPassesArguments(t *testing.T) {
 	require.Equal(t, 5, answerer.limit)
 	require.Nil(t, answerer.documentIDs)
 	require.Nil(t, answerer.minScore)
+	require.Equal(t, query.ModeSemantic, answerer.mode)
 }
 
 func TestAnswerAcceptsAndDeduplicatesDocumentIDs(t *testing.T) {
@@ -154,6 +158,30 @@ func TestAnswerAcceptsMinScoreRange(t *testing.T) {
 	}
 }
 
+func TestAnswerAcceptsMode(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{name: "omitted", body: `{"query":"consulta"}`, want: query.ModeSemantic},
+		{name: "null", body: `{"query":"consulta","mode":null}`, want: query.ModeSemantic},
+		{name: "semantic", body: `{"query":"consulta","mode":"semantic"}`, want: query.ModeSemantic},
+		{name: "hybrid", body: `{"query":"consulta","mode":"hybrid"}`, want: query.ModeHybrid},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			answerer := &fakeAnswerer{}
+			response := serveAnswer(answerer, newAnswerRequest(testTenantID, test.body))
+
+			require.Equal(t, http.StatusOK, response.Code)
+			require.Equal(t, 1, answerer.calls)
+			require.Equal(t, test.want, answerer.mode)
+		})
+	}
+}
+
 func TestAnswerRejectsInvalidRequests(t *testing.T) {
 	over50Identical := make([]string, 51)
 	for i := range over50Identical {
@@ -173,6 +201,12 @@ func TestAnswerRejectsInvalidRequests(t *testing.T) {
 		{name: "negative min_score", body: `{"query":"consulta","min_score":-0.01}`},
 		{name: "min_score over 1", body: `{"query":"consulta","min_score":1.01}`},
 		{name: "string min_score", body: `{"query":"consulta","min_score":"0.5"}`},
+		{name: "empty mode", body: `{"query":"consulta","mode":""}`},
+		{name: "uppercase mode", body: `{"query":"consulta","mode":"HYBRID"}`},
+		{name: "padded mode", body: `{"query":"consulta","mode":" hybrid "}`},
+		{name: "unknown mode", body: `{"query":"consulta","mode":"lexical"}`},
+		{name: "numeric mode", body: `{"query":"consulta","mode":123}`},
+		{name: "boolean mode", body: `{"query":"consulta","mode":true}`},
 		{name: "empty document_ids", body: `{"query":"consulta","document_ids":[]}`},
 		{name: "invalid document_id uuid", body: `{"query":"consulta","document_ids":["not-a-uuid"]}`},
 		{name: "blank document_id", body: `{"query":"consulta","document_ids":["   "]}`},

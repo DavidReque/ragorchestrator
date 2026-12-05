@@ -90,6 +90,32 @@ func TestValidateMinScore(t *testing.T) {
 	}
 }
 
+func TestParseMode(t *testing.T) {
+	t.Run("nil returns ModeSemantic true", func(t *testing.T) {
+		got, ok := ParseMode(nil)
+		require.True(t, ok)
+		require.Equal(t, ModeSemantic, got)
+	})
+
+	t.Run("valid modes are accepted with exact match", func(t *testing.T) {
+		for _, mode := range []string{ModeSemantic, ModeHybrid} {
+			raw := mode
+			got, ok := ParseMode(&raw)
+			require.True(t, ok, "expected mode %q to be valid", mode)
+			require.Equal(t, mode, got)
+		}
+	})
+
+	t.Run("invalid modes are rejected", func(t *testing.T) {
+		for _, invalid := range []string{"", "HYBRID", " hybrid ", "lexical"} {
+			raw := invalid
+			got, ok := ParseMode(&raw)
+			require.False(t, ok, "expected mode %q to be invalid", invalid)
+			require.Empty(t, got)
+		}
+	})
+}
+
 func TestParseHTTPURL(t *testing.T) {
 	got, err := ParseHTTPURL("  http://search:8090/  ")
 	require.NoError(t, err)

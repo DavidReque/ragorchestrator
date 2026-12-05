@@ -30,8 +30,16 @@ class FakeSearch:
         self.error = error
         self.calls = []
 
-    def search(self, tenant_id, query, limit, document_ids=None, min_score=None):
-        self.calls.append((tenant_id, query, limit, document_ids, min_score))
+    def search(
+        self,
+        tenant_id,
+        query,
+        limit,
+        document_ids=None,
+        min_score=None,
+        mode="semantic",
+    ):
+        self.calls.append((tenant_id, query, limit, document_ids, min_score, mode))
         if self.error is not None:
             raise self.error
         return self.results
@@ -62,7 +70,7 @@ def test_answer_passes_tenant_query_and_min_of_limit_and_cap(requested, cap, exp
 
     service.answer(TENANT_ID, "consulta", requested)
 
-    assert search.calls == [(TENANT_ID, "consulta", expected, None, None)]
+    assert search.calls == [(TENANT_ID, "consulta", expected, None, None, "semantic")]
 
 
 def test_answer_forwards_document_ids_to_search():
@@ -72,7 +80,7 @@ def test_answer_forwards_document_ids_to_search():
 
     service.answer(TENANT_ID, "consulta", 4, doc_ids)
 
-    assert search.calls == [(TENANT_ID, "consulta", 4, doc_ids, None)]
+    assert search.calls == [(TENANT_ID, "consulta", 4, doc_ids, None, "semantic")]
 
 
 def test_answer_forwards_min_score_to_search():
@@ -82,7 +90,7 @@ def test_answer_forwards_min_score_to_search():
 
     service.answer(TENANT_ID, "consulta", 4, doc_ids, 0.8)
 
-    assert search.calls == [(TENANT_ID, "consulta", 4, doc_ids, 0.8)]
+    assert search.calls == [(TENANT_ID, "consulta", 4, doc_ids, 0.8, "semantic")]
 
 
 def test_answer_returns_grounded_text_with_mapped_citations():
@@ -221,3 +229,16 @@ def test_llm_error_propagates():
 
     with pytest.raises(LLMProviderError, match="provider down"):
         service.answer(TENANT_ID, "consulta", 5)
+
+
+def test_answer_service_forwards_mode_and_skips_llm_when_hybrid_min_score_filters_all():
+    search = FakeSearch(results=())
+    llm = FakeLLM()
+    service = AnswerService(search, llm, 5)
+
+    result = service.answer(TENANT_ID, "consulta", 4, None, 0.8, mode="hybrid")
+
+    assert result == AnswerResult(answer=None, citations=())
+    assert search.calls == [(TENANT_ID, "consulta", 4, None, 0.8, "hybrid")]
+    assert llm.system_prompts == []
+    assert llm.user_prompts == []

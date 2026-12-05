@@ -57,8 +57,13 @@ func handleSearch(w http.ResponseWriter, r *http.Request, searcher Searcher) {
 		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
+	mode, ok := query.ParseMode(request.Mode)
+	if !ok {
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
+		return
+	}
 
-	results, err := searcher.Search(r.Context(), tenantID, q, limit, documentIDs, minScore)
+	results, err := searcher.Search(r.Context(), tenantID, q, limit, documentIDs, minScore, mode)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrInvalidQuery):

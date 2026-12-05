@@ -1,6 +1,6 @@
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from uuid import UUID
 
@@ -23,8 +23,19 @@ class SearchResult:
     score: float # Similarity score between the query vector and the chunk's embedding
 
 
-# SQL query for searching documents
-def _build_search_sql(*, filter_by_documents: bool) -> str:
+RRF_K = 60 # Reciprocal Rank Fusion parameter for combining search results
+HYBRID_MIN_CANDIDATES = 20 # Minimum number of candidates to consider for hybrid search
+HYBRID_MAX_CANDIDATES = 100 # Maximum number of candidates to consider for hybrid search
+HYBRID_CANDIDATE_MULTIPLIER = 4 # Multiplier for determining candidate limit in hybrid search
+
+
+def _build_chunk_query_sql(
+    score_expr: str,
+    order_by: str,
+    *,
+    extra_where: str = "",
+    filter_by_documents: bool,
+) -> str:
     document_filter = (
         "  AND d.id = ANY(%(document_ids)s)\n" if filter_by_documents else ""
     )
@@ -36,7 +47,7 @@ SELECT
     c.page_start,
     c.page_end,
     c.text_content,
-    1 - (e.embedding <=> %(query_vector)s) AS score
+    {score_expr} AS score
 FROM document_embeddings AS e
 JOIN document_chunks AS c
   ON c.document_id = e.document_id
@@ -50,7 +61,7 @@ WHERE d.tenant_id = %(tenant_id)s
   AND d.status = 'completed'
   AND e.model_name = %(model_name)s
   AND e.embedder_version = %(embedder_version)s
-  AND EXISTS (
+{extra_where}  AND EXISTS (
       SELECT 1
       FROM tasks AS t
       WHERE t.document_id = d.id
@@ -58,13 +69,106 @@ WHERE d.tenant_id = %(tenant_id)s
         AND t.task_type = 'document.embed'
         AND t.status = 'completed'
   )
-ORDER BY e.embedding <=> %(query_vector)s
+ORDER BY {order_by}
 LIMIT %(limit)s
 """
 
 
+# SQL query for searching documents
+def _build_search_sql(*, filter_by_documents: bool) -> str:
+    return _build_chunk_query_sql(
+        "1 - (e.embedding <=> %(query_vector)s)",
+        "e.embedding <=> %(query_vector)s",
+        filter_by_documents=filter_by_documents,
+    )
+
+
+def _build_lexical_search_sql(*, filter_by_documents: bool) -> str:
+    ts_query = "websearch_to_tsquery('simple', %(query_text)s)"
+    return _build_chunk_query_sql(
+        f"ts_rank_cd(c.search_vector, {ts_query})",
+        "score DESC, d.id, c.chunk_index",
+        extra_where=f"  AND c.search_vector @@ {ts_query}\n",
+        filter_by_documents=filter_by_documents,
+    )
+
+
 SEARCH_SQL = _build_search_sql(filter_by_documents=False)
 SEARCH_BY_DOCUMENTS_SQL = _build_search_sql(filter_by_documents=True)
+LEXICAL_SEARCH_SQL = _build_lexical_search_sql(filter_by_documents=False)
+LEXICAL_SEARCH_BY_DOCUMENTS_SQL = _build_lexical_search_sql(
+    filter_by_documents=True
+)
+
+
+def _hybrid_candidate_limit(limit: int) -> int:
+    return min(
+        max(limit * HYBRID_CANDIDATE_MULTIPLIER, HYBRID_MIN_CANDIDATES),
+        HYBRID_MAX_CANDIDATES,
+    )
+
+
+def _filter_min_score(
+    results: tuple[SearchResult, ...],
+    min_score: float | None,
+) -> tuple[SearchResult, ...]:
+    if min_score is None:
+        return results
+    return tuple(result for result in results if result.score >= min_score)
+
+
+def _rows_to_search_results(rows: list[tuple[Any, ...]]) -> tuple[SearchResult, ...]:
+    return tuple(
+        SearchResult(
+            document_id=row[0],
+            filename=row[1],
+            chunk_index=row[2],
+            page_start=row[3],
+            page_end=row[4],
+            content=row[5],
+            score=float(row[6]),
+        )
+        for row in rows
+    )
+
+# Function to fuse semantic and lexical search results using Reciprocal Rank Fusion (RRF)
+def _fuse_rrf(
+    semantic_results: tuple[SearchResult, ...],
+    lexical_results: tuple[SearchResult, ...],
+    limit: int,
+    min_score: float | None = None,
+) -> tuple[SearchResult, ...]:
+    if limit <= 0 or (not semantic_results and not lexical_results):
+        return ()
+
+    entries: dict[tuple[UUID, int], list[Any]] = {}
+    for branch in (semantic_results, lexical_results):
+        for rank, item in enumerate(branch, start=1):
+            key = (item.document_id, item.chunk_index)
+            contribution = 1.0 / (RRF_K + rank)
+            existing = entries.get(key)
+            if existing is None:
+                entries[key] = [item, contribution, rank]
+            else:
+                existing[1] += contribution
+                if rank < existing[2]:
+                    existing[2] = rank
+
+    max_rrf = 2.0 / (RRF_K + 1)
+    ranked = sorted(
+        (
+            (replace(item, score=raw_rrf / max_rrf), best_rank)
+            for item, raw_rrf, best_rank in entries.values()
+        ),
+        key=lambda pair: (
+            -pair[0].score,
+            pair[1],
+            str(pair[0].document_id),
+            pair[0].chunk_index,
+        ),
+    )
+    top_results = tuple(item for item, _ in ranked[:limit])
+    return _filter_min_score(top_results, min_score)
 
 # Function to create a connection pool for the search repository
 def create_search_pool(settings: Settings) -> ConnectionPool:
@@ -159,21 +263,52 @@ class SearchRepository:
             with connection.cursor() as cursor:
                 cursor.execute(sql, parameters)
                 rows = cursor.fetchall()
-        results = tuple(
-            SearchResult(
-                document_id=row[0],
-                filename=row[1],
-                chunk_index=row[2],
-                page_start=row[3],
-                page_end=row[4],
-                content=row[5],
-                score=float(row[6]),
-            )
-            for row in rows
+        results = _rows_to_search_results(rows)
+        return _filter_min_score(results, min_score)
+
+    def search_hybrid(
+        self,
+        tenant_id: UUID,
+        query_text: str,
+        vector: tuple[float, ...],
+        limit: int,
+        model_name: str,
+        embedder_version: str,
+        document_ids: tuple[UUID, ...] | None = None,
+        min_score: float | None = None,
+    ) -> tuple[SearchResult, ...]:
+        """Run semantic and lexical queries on one connection and fuse with RRF."""
+        candidate_limit = _hybrid_candidate_limit(limit)
+        common = {
+            "tenant_id": tenant_id,
+            "model_name": model_name,
+            "embedder_version": embedder_version,
+            "limit": candidate_limit,
+        }
+        if document_ids is not None:
+            common["document_ids"] = list(document_ids)
+            semantic_sql = SEARCH_BY_DOCUMENTS_SQL
+            lexical_sql = LEXICAL_SEARCH_BY_DOCUMENTS_SQL
+        else:
+            semantic_sql = SEARCH_SQL
+            lexical_sql = LEXICAL_SEARCH_SQL
+
+        semantic_params = {**common, "query_vector": Vector(list(vector))}
+        lexical_params = {**common, "query_text": query_text}
+
+        with self._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(semantic_sql, semantic_params)
+                semantic_rows = cursor.fetchall()
+                cursor.execute(lexical_sql, lexical_params)
+                lexical_rows = cursor.fetchall()
+
+        return _fuse_rrf(
+            _rows_to_search_results(semantic_rows),
+            _rows_to_search_results(lexical_rows),
+            limit,
+            min_score,
         )
-        if min_score is not None:
-            return tuple(result for result in results if result.score >= min_score)
-        return results
 
     def _open(self) -> psycopg.Connection:
         assert self._connection_factory is not None

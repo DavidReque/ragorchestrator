@@ -41,7 +41,7 @@ func NewClient(baseURL string, timeout time.Duration) (*Client, error) {
 	}, nil
 }
 
-func (c *Client) Search(ctx context.Context, tenantID uuid.UUID, queryText string, limit int, documentIDs []uuid.UUID, minScore *float64) ([]Result, error) {
+func (c *Client) Search(ctx context.Context, tenantID uuid.UUID, queryText string, limit int, documentIDs []uuid.UUID, minScore *float64, mode string) ([]Result, error) {
 	var payload searchResponse
 	err := query.PostInternal(
 		ctx,
@@ -53,6 +53,7 @@ func (c *Client) Search(ctx context.Context, tenantID uuid.UUID, queryText strin
 			Limit:       limit,
 			DocumentIDs: documentIDs,
 			MinScore:    minScore,
+			Mode:        mode,
 		},
 		&payload,
 		ErrInvalidQuery,

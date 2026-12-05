@@ -49,6 +49,7 @@ class FakeRepository:
         self.search_error = search_error
         self.results = results
         self.search_calls = []
+        self.hybrid_calls = []
 
     def tenant_is_active(self, tenant_id):
         return self.active
@@ -66,6 +67,33 @@ class FakeRepository:
         self.search_calls.append(
             (
                 tenant_id,
+                vector,
+                limit,
+                model_name,
+                embedder_version,
+                document_ids,
+                min_score,
+            )
+        )
+        if self.search_error is not None:
+            raise self.search_error
+        return self.results
+
+    def search_hybrid(
+        self,
+        tenant_id,
+        query_text,
+        vector,
+        limit,
+        model_name,
+        embedder_version,
+        document_ids=None,
+        min_score=None,
+    ):
+        self.hybrid_calls.append(
+            (
+                tenant_id,
+                query_text,
                 vector,
                 limit,
                 model_name,
@@ -616,3 +644,91 @@ def test_pool_timeout_maps_to_service_unavailable_and_not_ready():
     assert ready_resp.status_code == 503
     assert ready_resp.json() == {"error": "not_ready"}
     assert "pool exhausted" not in ready_resp.text
+
+
+def test_internal_search_and_answer_accept_mode_omitted_null_semantic_hybrid():
+    for raw_mode, expect_hybrid in (
+        (None, False),
+        ("semantic", False),
+        ("hybrid", True),
+    ):
+        repository = FakeRepository()
+        client = client_for(
+            repository=repository,
+            chat_provider=FakeChatProvider(response="respuesta [1]"),
+            settings=ANSWER_SETTINGS,
+        )
+        search_payload = {"tenant_id": str(TENANT_ID), "query": "consulta"}
+        answer_payload = answer_body()
+        if raw_mode is not None:
+            search_payload["mode"] = raw_mode
+            answer_payload["mode"] = raw_mode
+
+        search_resp = client.post("/internal/search", json=search_payload)
+        answer_resp = client.post("/internal/answer", json=answer_payload)
+
+        assert search_resp.status_code == 200
+        assert answer_resp.status_code == 200
+        if expect_hybrid:
+            assert len(repository.hybrid_calls) == 2
+            assert repository.search_calls == []
+        else:
+            assert len(repository.search_calls) == 2
+            assert repository.hybrid_calls == []
+
+    # Also verify explicit JSON null normalizes to semantic.
+    repository = FakeRepository()
+    client = client_for(
+        repository=repository,
+        chat_provider=FakeChatProvider(response="respuesta [1]"),
+        settings=ANSWER_SETTINGS,
+    )
+    assert (
+        client.post(
+            "/internal/search",
+            json={"tenant_id": str(TENANT_ID), "query": "consulta", "mode": None},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/internal/answer",
+            json=answer_body(mode=None),
+        ).status_code
+        == 200
+    )
+    assert len(repository.search_calls) == 2
+    assert repository.hybrid_calls == []
+
+
+@pytest.mark.parametrize(
+    "invalid_mode",
+    ["", "HYBRID", " hybrid ", "lexical", 123, True],
+)
+def test_internal_search_and_answer_reject_invalid_mode(invalid_mode):
+    repository = FakeRepository()
+    client = client_for(
+        repository=repository,
+        chat_provider=FakeChatProvider(),
+        settings=ANSWER_SETTINGS,
+    )
+
+    search_resp = client.post(
+        "/internal/search",
+        json={
+            "tenant_id": str(TENANT_ID),
+            "query": "consulta",
+            "mode": invalid_mode,
+        },
+    )
+    answer_resp = client.post(
+        "/internal/answer",
+        json=answer_body(mode=invalid_mode),
+    )
+
+    assert search_resp.status_code == 400
+    assert search_resp.json() == {"error": "bad_request"}
+    assert answer_resp.status_code == 400
+    assert answer_resp.json() == {"error": "bad_request"}
+    assert repository.search_calls == []
+    assert repository.hybrid_calls == []

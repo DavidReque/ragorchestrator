@@ -12,6 +12,13 @@ import (
 // MaxDocumentIDs is the maximum number of document IDs allowed in a single search or answer request.
 const MaxDocumentIDs = 50
 
+const (
+	// ModeSemantic selects dense vector similarity search.
+	ModeSemantic = "semantic"
+	// ModeHybrid selects combined dense vector and keyword search.
+	ModeHybrid = "hybrid"
+)
+
 // ErrInvalidHTTPURL indicates a URL is not an absolute HTTP(S) URL with a non-empty host.
 var ErrInvalidHTTPURL = errors.New("must be an absolute HTTP(S) URL")
 
@@ -21,6 +28,7 @@ type Request struct {
 	Limit       *int      `json:"limit"`
 	DocumentIDs *[]string `json:"document_ids"`
 	MinScore    *float64  `json:"min_score"`
+	Mode        *string   `json:"mode"`
 }
 
 // InternalRequest represents the shared JSON payload sent to internal search and answer endpoints.
@@ -30,6 +38,7 @@ type InternalRequest struct {
 	Limit       int         `json:"limit"`
 	DocumentIDs []uuid.UUID `json:"document_ids,omitempty"`
 	MinScore    *float64    `json:"min_score,omitempty"`
+	Mode        string      `json:"mode,omitempty"`
 }
 
 // ParseDocumentIDs parses and deduplicates a slice of UUID strings, preserving order.
@@ -66,6 +75,20 @@ func ValidateMinScore(raw *float64) (*float64, bool) {
 		return nil, false
 	}
 	return raw, true
+}
+
+// ParseMode validates an optional query mode using exact match semantics.
+// Returns (ModeSemantic, true) when raw is nil, and ("", false) for unsupported values.
+func ParseMode(raw *string) (string, bool) {
+	if raw == nil {
+		return ModeSemantic, true
+	}
+	switch *raw {
+	case ModeSemantic, ModeHybrid:
+		return *raw, true
+	default:
+		return "", false
+	}
 }
 
 // ParseHTTPURL validates that raw is an absolute http:// or https:// URL with a non-empty host.

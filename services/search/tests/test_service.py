@@ -22,6 +22,7 @@ class FakeRepository:
         self.error = error
         self.events = events if events is not None else []
         self.search_calls = []
+        self.hybrid_calls = []
 
     def tenant_is_active(self, tenant_id):
         self.events.append("tenant_is_active")
@@ -41,6 +42,34 @@ class FakeRepository:
         self.search_calls.append(
             (
                 tenant_id,
+                vector,
+                limit,
+                model_name,
+                embedder_version,
+                document_ids,
+                min_score,
+            )
+        )
+        if self.error is not None:
+            raise self.error
+        return self.results
+
+    def search_hybrid(
+        self,
+        tenant_id,
+        query_text,
+        vector,
+        limit,
+        model_name,
+        embedder_version,
+        document_ids=None,
+        min_score=None,
+    ):
+        self.events.append("search_hybrid")
+        self.hybrid_calls.append(
+            (
+                tenant_id,
+                query_text,
                 vector,
                 limit,
                 model_name,
@@ -202,3 +231,44 @@ def test_repository_failure_propagates():
 
     with pytest.raises(RuntimeError, match="database down"):
         service.search(uuid4(), "consulta", 10)
+
+
+def test_search_service_routes_hybrid_mode_to_search_hybrid():
+    events = []
+    tenant_id = uuid4()
+    doc_ids = (uuid4(),)
+    vector = (0.25,) * 384
+    expected = (sample_result(),)
+    repository = FakeRepository(results=expected, events=events)
+    provider = FakeProvider(vector=vector, events=events)
+    service = SearchService(repository, provider, CONFIG)
+
+    results = service.search(
+        tenant_id, "error E-402", 5, doc_ids, 0.4, mode="hybrid"
+    )
+
+    assert results == expected
+    assert events == ["tenant_is_active", "embed_query", "search_hybrid"]
+    assert repository.search_calls == []
+    assert repository.hybrid_calls == [
+        (
+            tenant_id,
+            "error E-402",
+            vector,
+            5,
+            "sentence-transformers/all-MiniLM-L6-v2",
+            "sentence-transformers-v1",
+            doc_ids,
+            0.4,
+        )
+    ]
+
+
+def test_search_service_defaults_to_semantic_search():
+    repository = FakeRepository(results=(sample_result(),))
+    service = SearchService(repository, FakeProvider(), CONFIG)
+
+    service.search(uuid4(), "consulta", 5, mode="semantic")
+
+    assert len(repository.search_calls) == 1
+    assert repository.hybrid_calls == []

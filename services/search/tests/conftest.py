@@ -21,7 +21,10 @@ BASE_MIGRATIONS = (
     "000005_embedding.up.sql",
 )
 
-SEARCH_MIGRATIONS = BASE_MIGRATIONS + ("000006_search.up.sql",)
+SEARCH_MIGRATIONS = BASE_MIGRATIONS + (
+    "000006_search.up.sql",
+    "000010_hybrid_search.up.sql",
+)
 
 EMBEDDING_DIMENSIONS = 384
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"

@@ -5,7 +5,18 @@ import pytest
 
 import app.repository as repository_module
 from app.config import EmbeddingConfig, PoolConfig, Settings
-from app.repository import SearchRepository, create_search_pool
+from app.repository import (
+    HYBRID_CANDIDATE_MULTIPLIER,
+    HYBRID_MAX_CANDIDATES,
+    HYBRID_MIN_CANDIDATES,
+    LEXICAL_SEARCH_BY_DOCUMENTS_SQL,
+    RRF_K,
+    SEARCH_BY_DOCUMENTS_SQL,
+    SearchRepository,
+    SearchResult,
+    _fuse_rrf,
+    create_search_pool,
+)
 
 
 class _FakeCursor:
@@ -154,3 +165,131 @@ def test_connection_factory_mode_preserves_open_hook():
 
     assert results == ()
     assert fake_conn.close_calls == 1
+
+
+def _make_result(doc_id, chunk_index: int, score: float, content: str = "texto") -> SearchResult:
+    return SearchResult(
+        document_id=doc_id,
+        filename=f"{chunk_index}.pdf",
+        chunk_index=chunk_index,
+        page_start=1,
+        page_end=1,
+        content=content,
+        score=score,
+    )
+
+
+def test_fuse_rrf_boosts_chunks_in_both_branches_and_normalizes_to_unit_interval():
+    doc_a = uuid4()
+    doc_b = uuid4()
+    low_uuid, high_uuid = sorted((doc_a, doc_b), key=str)
+
+    both_first = _make_result(high_uuid, 0, 0.9)
+    semantic_only_first = _make_result(low_uuid, 1, 0.95)
+    tie_low = _make_result(low_uuid, 2, 0.5)
+    tie_high = _make_result(high_uuid, 2, 0.5)
+
+    fused = _fuse_rrf(
+        semantic_results=(both_first, tie_high),
+        lexical_results=(both_first, tie_low),
+        limit=10,
+    )
+
+    assert RRF_K == 60
+    assert [(r.document_id, r.chunk_index) for r in fused] == [
+        (high_uuid, 0),
+        (low_uuid, 2),
+        (high_uuid, 2),
+    ]
+    assert fused[0].score == pytest.approx(1.0)
+    expected_rank_2_score = (1.0 / (RRF_K + 2)) / (2.0 / (RRF_K + 1))
+    assert fused[1].score == pytest.approx(expected_rank_2_score)
+    assert fused[2].score == pytest.approx(expected_rank_2_score)
+
+    single_branch = _fuse_rrf(
+        semantic_results=(semantic_only_first,),
+        lexical_results=(),
+        limit=10,
+    )
+    assert single_branch[0].score == pytest.approx(0.5)
+
+
+def test_fuse_rrf_handles_empty_lexical_branch_and_applies_min_score():
+    doc_id = uuid4()
+    first = _make_result(doc_id, 0, 0.99)
+    second = _make_result(doc_id, 1, 0.80)
+
+    fused = _fuse_rrf(
+        semantic_results=(first, second),
+        lexical_results=(),
+        limit=10,
+    )
+
+    assert len(fused) == 2
+    assert all(0.0 < item.score <= 0.5 for item in fused)
+    assert fused[0].score == pytest.approx(0.5)
+    assert fused[1].score == pytest.approx((1.0 / (RRF_K + 2)) / (2.0 / (RRF_K + 1)))
+
+    filtered = _fuse_rrf(
+        semantic_results=(first, second),
+        lexical_results=(),
+        limit=10,
+        min_score=0.495,
+    )
+    assert [(r.document_id, r.chunk_index) for r in filtered] == [(doc_id, 0)]
+
+
+def test_search_hybrid_uses_single_pooled_connection_and_document_ids_filter():
+    executed = []
+
+    class _RecordingCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params=None):
+            executed.append((sql, params))
+
+        def fetchall(self):
+            return []
+
+    class _RecordingConnection:
+        def cursor(self):
+            return _RecordingCursor()
+
+        def close(self):
+            pass
+
+    fake_pool = _FakePool(_RecordingConnection())
+    repo = SearchRepository(pool=fake_pool)
+    tenant_id = uuid4()
+    doc_ids = (uuid4(), uuid4())
+
+    results = repo.search_hybrid(
+        tenant_id=tenant_id,
+        query_text="error E-402",
+        vector=(0.1, 0.2),
+        limit=8,
+        model_name="model",
+        embedder_version="v1",
+        document_ids=doc_ids,
+    )
+
+    expected_candidate_limit = min(
+        max(8 * HYBRID_CANDIDATE_MULTIPLIER, HYBRID_MIN_CANDIDATES),
+        HYBRID_MAX_CANDIDATES,
+    )
+    assert expected_candidate_limit == 32
+    assert results == ()
+    assert fake_pool.enter_calls == 1
+    assert fake_pool.exit_calls == 1
+    assert len(executed) == 2
+    assert executed[0][0] == SEARCH_BY_DOCUMENTS_SQL
+    assert executed[0][1]["limit"] == expected_candidate_limit
+    assert executed[0][1]["document_ids"] == list(doc_ids)
+    assert executed[1][0] == LEXICAL_SEARCH_BY_DOCUMENTS_SQL
+    assert executed[1][1]["query_text"] == "error E-402"
+    assert executed[1][1]["limit"] == expected_candidate_limit
+    assert executed[1][1]["document_ids"] == list(doc_ids)

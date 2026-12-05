@@ -45,8 +45,8 @@ The system separates responsibilities into a Go API, a PDF parser worker, an ind
 - **PDF page extraction**: the parser persists page content and metadata using PyMuPDF.
 - **Independent chunking**: the chunker reads persisted pages from PostgreSQL and writes `document_chunks` without mounting the upload volume.
 - **Local embedding**: the embedder reads chunks from PostgreSQL, generates vectors with a local `sentence-transformers/all-MiniLM-L6-v2` model, and writes `document_embeddings` without mounting the upload volume.
-- **Semantic search**: `POST /search` returns the closest chunks (including `page_start` and `page_end`) for a tenant using cosine similarity over completed embeddings, with optional `document_ids` (`1..50` UUIDs) and `min_score` (`0.0..1.0`) filters; the query embedding runs in a private Python service.
-- **Grounded answers**: `POST /answer` retrieves tenant chunks (optionally filtered by `document_ids` and `min_score` in `0.0..1.0`) and asks the deployment's configured local or external LLM for an answer with verifiable source citations including `page_start` and `page_end`.
+- **Semantic and hybrid search**: `POST /search` returns the closest chunks (including `page_start` and `page_end`) for a tenant using cosine similarity (`mode: "semantic"`, default) or combined vector + PostgreSQL full-text search via normalized RRF (`mode: "hybrid"`), with optional `document_ids` (`1..50` UUIDs) and `min_score` (`0.0..1.0`) filters; the query embedding runs in a private Python service.
+- **Grounded answers**: `POST /answer` retrieves tenant chunks (with optional `mode`, `document_ids`, and `min_score` in `0.0..1.0`) and asks the deployment's configured local or external LLM for an answer with verifiable source citations including `page_start` and `page_end`.
 - **At-least-once delivery**: the outbox dispatcher leases, publishes, retries, and reschedules events with exponential backoff.
 - **Idempotent retries**: duplicate process and chunk events do not create duplicate terminal work.
 - **Document status, retry, and lifecycle management**: `GET /documents` and `GET /documents/{document_id}` expose per-tenant pipeline status (`processing`, `ready`, `failed`) derived from the document and its `document.parse`, `document.chunk`, and `document.embed` tasks. `POST /documents/{document_id}/retry` re-queues the failed stage (parse, chunk, or embed) for a failed document. `DELETE /documents/{document_id}` removes terminal documents and their stored file; active documents return `409 document_processing`.
@@ -84,8 +84,8 @@ flowchart TB
 4. The parser extracts pages, persists them, completes the process task, and creates one `document.chunk` task and outbox event in the same transaction.
 5. The chunker reads pages from PostgreSQL, persists chunks, completes the chunk task, creates one `document.embed` task and outbox event in the same transaction, and acknowledges the event.
 6. The embedder reads chunks from PostgreSQL, generates vectors with a local model, persists `document_embeddings`, completes the embed task, and acknowledges the event.
-7. The client calls `POST /search` with `Authorization: Bearer <tenant_api_key>`; the API delegates to the private search service, which embeds the query and ranks the tenant's completed embeddings by cosine similarity.
-8. The client calls `POST /answer` with `Authorization: Bearer <tenant_api_key>`; the API delegates to the same private service, which retrieves tenant chunks and asks the deployment's configured local or external LLM for an answer with source citations.
+7. The client calls `POST /search` with `Authorization: Bearer <tenant_api_key>`; the API delegates to the private search service, which embeds the query and ranks the tenant's completed chunks by cosine similarity (`mode: "semantic"`, default) or normalized RRF over vector + full-text matches (`mode: "hybrid"`).
+8. The client calls `POST /answer` with `Authorization: Bearer <tenant_api_key>`; the API delegates to the same private service, which retrieves tenant chunks using the requested `mode` and asks the deployment's configured local or external LLM for an answer with source citations.
 
 The upload responds with `201` after the database commit. It does not wait for RabbitMQ, parsing, chunking, or embedding. See [Architecture](docs/architecture.md) for state semantics and failure behavior.
 
@@ -141,7 +141,7 @@ All public endpoints (`/upload`, `/documents/*`, `/search`, `/answer`) require `
 
 Per-tenant request limits for `POST /upload`, `POST /search`, and `POST /answer` are configured with `RATE_LIMIT_UPLOAD_PER_MINUTE`, `RATE_LIMIT_SEARCH_PER_MINUTE`, and `RATE_LIMIT_ANSWER_PER_MINUTE`; see [Configuration](docs/configuration.md).
 
-### Semantic Search
+### Semantic and Hybrid Search
 
 Once a document's `document.embed` task is `completed`, query its chunks through the public API:
 
@@ -149,10 +149,10 @@ Once a document's `document.embed` task is `completed`, query its chunks through
 curl -X POST http://localhost:8080/search \
   -H "Authorization: Bearer $tenant_api_key" \
   -H "Content-Type: application/json" \
-  -d '{"query":"how is the document processed?","limit":5,"document_ids":["'$document_id'"],"min_score":0.5}'
+  -d '{"query":"how is the document processed?","limit":5,"document_ids":["'$document_id'"],"min_score":0.5,"mode":"hybrid"}'
 ```
 
-`results` contains `document_id`, `filename`, `chunk_index`, `page_start`, `page_end`, `content`, and `score` (`1 - cosine distance`). `limit` defaults to `10` and must be between `1` and `50`. The optional `document_ids` array (`1..50` UUIDs, deduplicated in first-seen order) restricts retrieval to those tenant documents; omitting `document_ids` or passing `null` searches across all ready documents of the tenant, while an empty array `[]` or invalid UUID returns `400 {"error":"bad_request"}`. The optional `min_score` float (`0.0..1.0`, inclusive; `null` or omitted disables the threshold) filters out retrieved chunks whose similarity score is lower than `min_score`. Results only include completed embeddings for the requested tenant with the configured model and version. Ranking uses an HNSW cosine index, so it is approximate rather than an exhaustive exact search.
+`results` contains `document_id`, `filename`, `chunk_index`, `page_start`, `page_end`, `content`, and `score` (in `[0.0, 1.0]`: `1 - cosine distance` in `"semantic"` mode, or normalized RRF in `"hybrid"` mode). `limit` defaults to `10` and must be between `1` and `50`. The optional `mode` field selects `"semantic"` (default when omitted or `null`) or `"hybrid"`; any other value or non-string type returns `400 {"error":"bad_request"}`. The optional `document_ids` array (`1..50` UUIDs, deduplicated in first-seen order) restricts retrieval to those tenant documents; omitting `document_ids` or passing `null` searches across all ready documents of the tenant, while an empty array `[]` or invalid UUID returns `400 {"error":"bad_request"}`. The optional `min_score` float (`0.0..1.0`, inclusive; `null` or omitted disables the threshold) filters out retrieved chunks whose score is lower than `min_score`. Results only include completed embeddings for the requested tenant with the configured model and version. Vector ranking uses an HNSW cosine index, so it is approximate rather than an exhaustive exact search.
 
 The Python search service is internal: only the Go API exposes `/search`, and the Python service publishes no host port.
 
@@ -164,10 +164,10 @@ Once a document's `document.embed` task is `completed`, ask for a synthesized an
 curl -X POST http://localhost:8080/answer \
   -H "Authorization: Bearer $tenant_api_key" \
   -H "Content-Type: application/json" \
-  -d '{"query":"what does the manual say about maintenance?","limit":5,"document_ids":["'$document_id'"],"min_score":0.5}'
+  -d '{"query":"what does the manual say about maintenance?","limit":5,"document_ids":["'$document_id'"],"min_score":0.5,"mode":"hybrid"}'
 ```
 
-The response contains an `answer` string with `[n]` citation markers and a `citations` array whose entries include `id`, `document_id`, `filename`, `chunk_index`, `page_start`, `page_end`, `content`, and `score`. `limit` defaults to `5` and must be between `1` and `10`; the deployment can reduce the context further with `ANSWER_CONTEXT_CHUNKS`. You can also pass an optional `document_ids` array (`1..50` UUIDs) to restrict retrieval and answer synthesis to specific tenant documents, and an optional `min_score` (`0.0..1.0`, inclusive) to drop retrieved chunks below the score threshold before calling the model. If no completed embeddings pass the filters, or the model returns no valid citations, the response is `200` with `{"answer":null,"citations":[]}`.
+The response contains an `answer` string with `[n]` citation markers and a `citations` array whose entries include `id`, `document_id`, `filename`, `chunk_index`, `page_start`, `page_end`, `content`, and `score`. `limit` defaults to `5` and must be between `1` and `10`; the deployment can reduce the context further with `ANSWER_CONTEXT_CHUNKS`. You can also pass an optional `mode` (`"semantic"` default when omitted or `null`, or `"hybrid"`; invalid values return `400 {"error":"bad_request"}`), an optional `document_ids` array (`1..50` UUIDs) to restrict retrieval and answer synthesis to specific tenant documents, and an optional `min_score` (`0.0..1.0`, inclusive) to drop retrieved chunks below the score threshold before calling the model. If no completed embeddings pass the filters, or the model returns no valid citations, the response is `200` with `{"answer":null,"citations":[]}`.
 
 ```json
 {
