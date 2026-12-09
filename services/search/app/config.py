@@ -12,6 +12,7 @@ DEFAULT_LLM_TIMEOUT_SECONDS = 50.0
 DEFAULT_DB_POOL_MIN_SIZE = 1
 DEFAULT_DB_POOL_MAX_SIZE = 10
 DEFAULT_DB_POOL_TIMEOUT_SECONDS = 5.0
+DEFAULT_RERANK_MAX_CANDIDATES = 50
 VALID_BACKENDS = ("local", "external")
 
 
@@ -39,6 +40,12 @@ class PoolConfig:
 
 
 @dataclass(frozen=True)
+class RerankConfig:
+    model_name: str
+    max_candidates: int = DEFAULT_RERANK_MAX_CANDIDATES
+
+
+@dataclass(frozen=True)
 class Settings:
     database_url: str
     http_addr: str
@@ -47,6 +54,7 @@ class Settings:
     llm: LLMConfig | None = None
     answer_context_chunks: int = DEFAULT_CONTEXT_CHUNKS
     db_pool: PoolConfig = PoolConfig()
+    rerank: RerankConfig | None = None
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -67,6 +75,7 @@ class Settings:
             llm=_llm_config(),
             answer_context_chunks=_context_chunks(),
             db_pool=_pool_config(),
+            rerank=_rerank_config(),
         )
 
 
@@ -190,4 +199,22 @@ def _pool_config() -> PoolConfig:
         min_size=min_size,
         max_size=max_size,
         timeout_seconds=timeout_seconds,
+    )
+
+
+def _rerank_config() -> RerankConfig | None:
+    # Validate candidate bounds even when reranking is disabled so invalid env config fails fast.
+    max_candidates = _bounded_int(
+        "RERANK_MAX_CANDIDATES",
+        DEFAULT_RERANK_MAX_CANDIDATES,
+        1,
+        100,
+        "RERANK_MAX_CANDIDATES must be an integer between 1 and 100",
+    )
+    model_name = _optional_text("RERANK_MODEL")
+    if model_name is None:
+        return None
+    return RerankConfig(
+        model_name=model_name,
+        max_candidates=max_candidates,
     )

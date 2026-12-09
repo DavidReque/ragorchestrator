@@ -43,6 +43,8 @@ class SearchMetrics:
         self._http_durations: dict[tuple[str, str], _HistogramSeries] = {}
         self._llm_requests: dict[str, int] = {}
         self._llm_duration = _HistogramSeries()
+        self._rerank_requests: dict[str, int] = {}
+        self._rerank_duration = _HistogramSeries()
 
     def observe_http_request(
         self, method: str, path: str, status: int, duration_seconds: float
@@ -62,6 +64,11 @@ class SearchMetrics:
         with self._lock:
             self._llm_requests[outcome] = self._llm_requests.get(outcome, 0) + 1
             self._llm_duration.observe(duration_seconds)
+
+    def observe_rerank_request(self, outcome: str, duration_seconds: float) -> None:
+        with self._lock:
+            self._rerank_requests[outcome] = self._rerank_requests.get(outcome, 0) + 1
+            self._rerank_duration.observe(duration_seconds)
 
     def render(self) -> str:
         with self._lock:
@@ -104,41 +111,60 @@ class SearchMetrics:
                     f'path="{p_esc}"}} {series.count}'
                 )
 
-            lines.extend(
-                [
-                    "# HELP rag_search_llm_requests_total Total number of LLM completion calls by outcome.",
-                    "# TYPE rag_search_llm_requests_total counter",
-                ]
+            _append_outcome_operation_metrics(
+                lines,
+                metric_prefix="rag_search_llm",
+                requests_help="Total number of LLM completion calls by outcome.",
+                duration_help="LLM completion latency in seconds.",
+                requests=self._llm_requests,
+                duration=self._llm_duration,
             )
-            for outcome in sorted(self._llm_requests):
-                lines.append(
-                    f'rag_search_llm_requests_total{{outcome="{_escape_label(outcome)}"}} '
-                    f"{self._llm_requests[outcome]}"
-                )
-
-            lines.extend(
-                [
-                    "# HELP rag_search_llm_duration_seconds LLM completion latency in seconds.",
-                    "# TYPE rag_search_llm_duration_seconds histogram",
-                ]
-            )
-            for idx, bound in enumerate(DEFAULT_DURATION_BUCKETS):
-                lines.append(
-                    f'rag_search_llm_duration_seconds_bucket{{le="{_format_float(bound)}"}} '
-                    f"{self._llm_duration.buckets[idx]}"
-                )
-            lines.append(
-                f'rag_search_llm_duration_seconds_bucket{{le="+Inf"}} '
-                f"{self._llm_duration.count}"
-            )
-            lines.append(
-                f"rag_search_llm_duration_seconds_sum {_format_float(self._llm_duration.total_sum)}"
-            )
-            lines.append(
-                f"rag_search_llm_duration_seconds_count {self._llm_duration.count}"
+            _append_outcome_operation_metrics(
+                lines,
+                metric_prefix="rag_search_rerank",
+                requests_help="Total number of reranker scoring calls by outcome.",
+                duration_help="Reranker scoring latency in seconds.",
+                requests=self._rerank_requests,
+                duration=self._rerank_duration,
             )
 
             return "\n".join(lines) + "\n"
+
+
+def _append_outcome_operation_metrics(
+    lines: list[str],
+    *,
+    metric_prefix: str,
+    requests_help: str,
+    duration_help: str,
+    requests: dict[str, int],
+    duration: _HistogramSeries,
+) -> None:
+    req_metric = f"{metric_prefix}_requests_total"
+    dur_metric = f"{metric_prefix}_duration_seconds"
+    lines.extend(
+        [
+            f"# HELP {req_metric} {requests_help}",
+            f"# TYPE {req_metric} counter",
+        ]
+    )
+    for outcome in sorted(requests):
+        lines.append(
+            f'{req_metric}{{outcome="{_escape_label(outcome)}"}} {requests[outcome]}'
+        )
+    lines.extend(
+        [
+            f"# HELP {dur_metric} {duration_help}",
+            f"# TYPE {dur_metric} histogram",
+        ]
+    )
+    for idx, bound in enumerate(DEFAULT_DURATION_BUCKETS):
+        lines.append(
+            f'{dur_metric}_bucket{{le="{_format_float(bound)}"}} {duration.buckets[idx]}'
+        )
+    lines.append(f'{dur_metric}_bucket{{le="+Inf"}} {duration.count}')
+    lines.append(f"{dur_metric}_sum {_format_float(duration.total_sum)}")
+    lines.append(f"{dur_metric}_count {duration.count}")
 
 
 def _escape_label(value: str) -> str:

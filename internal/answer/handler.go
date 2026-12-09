@@ -58,8 +58,9 @@ func handleAnswer(w http.ResponseWriter, r *http.Request, answerer Answerer) {
 		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
+	rerank := query.ParseRerank(request.Rerank)
 
-	result, err := answerer.Answer(r.Context(), tenantID, q, limit, documentIDs, minScore, mode)
+	result, err := answerer.Answer(r.Context(), tenantID, q, limit, documentIDs, minScore, mode, rerank)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrInvalidQuery):

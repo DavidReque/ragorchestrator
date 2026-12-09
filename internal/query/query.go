@@ -29,6 +29,7 @@ type Request struct {
 	DocumentIDs *[]string `json:"document_ids"`
 	MinScore    *float64  `json:"min_score"`
 	Mode        *string   `json:"mode"`
+	Rerank      *bool     `json:"rerank"`
 }
 
 // InternalRequest represents the shared JSON payload sent to internal search and answer endpoints.
@@ -39,6 +40,7 @@ type InternalRequest struct {
 	DocumentIDs []uuid.UUID `json:"document_ids,omitempty"`
 	MinScore    *float64    `json:"min_score,omitempty"`
 	Mode        string      `json:"mode,omitempty"`
+	Rerank      bool        `json:"rerank,omitempty"`
 }
 
 // ParseDocumentIDs parses and deduplicates a slice of UUID strings, preserving order.
@@ -89,6 +91,14 @@ func ParseMode(raw *string) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+// ParseRerank normalizes an optional rerank flag, defaulting nil to false.
+func ParseRerank(raw *bool) bool {
+	if raw == nil {
+		return false
+	}
+	return *raw
 }
 
 // ParseHTTPURL validates that raw is an absolute http:// or https:// URL with a non-empty host.

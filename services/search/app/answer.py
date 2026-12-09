@@ -62,6 +62,7 @@ class AnswerService:
         document_ids: tuple[UUID, ...] | None = None,
         min_score: float | None = None,
         mode: str = "semantic",
+        rerank: bool = False,
     ) -> AnswerResult:
         results = self._search.search(
             tenant_id,
@@ -70,6 +71,7 @@ class AnswerService:
             document_ids,
             min_score,
             mode,
+            rerank,
         )
         if not results:
             return AnswerResult(answer=None, citations=())

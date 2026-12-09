@@ -27,6 +27,7 @@ class _FakeSearch:
         document_ids=None,
         min_score=None,
         mode="semantic",
+        rerank=False,
     ):
         return self._results
 

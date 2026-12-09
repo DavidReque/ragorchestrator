@@ -3,8 +3,10 @@ from uuid import uuid4
 import pytest
 
 from app.config import EmbeddingConfig
+from app.metrics import SearchMetrics
 from app.provider import ProviderError, QueryTooLongError
 from app.repository import SearchResult
+from app.reranker import RerankerError, RerankerUnavailableError
 from app.service import SearchService, TenantInactiveError
 
 
@@ -98,8 +100,8 @@ class FakeProvider:
         return self.vector
 
 
-def sample_result():
-    return SearchResult(
+def sample_result(**overrides):
+    values = dict(
         document_id=uuid4(),
         filename="manual.pdf",
         chunk_index=0,
@@ -108,6 +110,23 @@ def sample_result():
         content="contenido",
         score=0.9,
     )
+    values.update(overrides)
+    return SearchResult(**values)
+
+
+class FakeReranker:
+    def __init__(self, scores=(), error=None, events=None):
+        self.scores = tuple(scores)
+        self.error = error
+        self.events = events if events is not None else []
+        self.calls = []
+
+    def score(self, query, documents):
+        self.events.append("rerank")
+        self.calls.append((query, tuple(documents)))
+        if self.error is not None:
+            raise self.error
+        return self.scores
 
 
 def test_inactive_tenant_is_rejected_before_embedding_or_searching():
@@ -272,3 +291,132 @@ def test_search_service_defaults_to_semantic_search():
 
     assert len(repository.search_calls) == 1
     assert repository.hybrid_calls == []
+
+
+def test_rerank_without_configured_reranker_raises_unavailable_before_repo_or_embed():
+    events = []
+    repository = FakeRepository(events=events)
+    provider = FakeProvider(events=events)
+    service = SearchService(repository, provider, CONFIG, reranker=None)
+
+    with pytest.raises(RerankerUnavailableError):
+        service.search(uuid4(), "consulta", 5, rerank=True)
+
+    assert events == []
+    assert provider.queries == []
+    assert repository.search_calls == []
+
+
+@pytest.mark.parametrize("mode", ["semantic", "hybrid"])
+def test_rerank_expands_candidates_reorders_breaks_ties_slices_and_filters_min_score(mode):
+    events = []
+    tenant_id = uuid4()
+    doc_ids = (uuid4(),)
+    vector = (0.25,) * 384
+    # First-stage scores are all below min_score=0.75, ensuring min_score runs post-rerank.
+    c0 = sample_result(chunk_index=0, content="chunk zero", score=0.20)
+    c1 = sample_result(chunk_index=1, content="chunk one", score=0.15)
+    c2 = sample_result(chunk_index=2, content="chunk two", score=0.10)
+    c3 = sample_result(chunk_index=3, content="chunk three", score=0.05)
+
+    repository = FakeRepository(results=(c0, c1, c2, c3), events=events)
+    provider = FakeProvider(vector=vector, events=events)
+    reranker = FakeReranker(scores=(0.80, 0.90, 0.90, 0.60), events=events)
+    metrics = SearchMetrics()
+    service = SearchService(
+        repository,
+        provider,
+        CONFIG,
+        reranker=reranker,
+        rerank_max_candidates=30,
+        metrics=metrics,
+    )
+
+    results = service.search(
+        tenant_id,
+        "consulta rerank",
+        limit=2,
+        document_ids=doc_ids,
+        min_score=0.75,
+        mode=mode,
+        rerank=True,
+    )
+
+    # limit=2 -> max(2, min(max(2*4, 20), 30)) = 20, with min_score=None in stage 1
+    if mode == "hybrid":
+        assert repository.hybrid_calls == [
+            (
+                tenant_id,
+                "consulta rerank",
+                vector,
+                20,
+                "sentence-transformers/all-MiniLM-L6-v2",
+                "sentence-transformers-v1",
+                doc_ids,
+                None,
+            )
+        ]
+    else:
+        assert repository.search_calls == [
+            (
+                tenant_id,
+                vector,
+                20,
+                "sentence-transformers/all-MiniLM-L6-v2",
+                "sentence-transformers-v1",
+                doc_ids,
+                None,
+            )
+        ]
+
+    assert reranker.calls == [
+        ("consulta rerank", ("chunk zero", "chunk one", "chunk two", "chunk three"))
+    ]
+    # c1 and c2 tied at 0.90 -> original_index breaks tie (c1 before c2); c0 (0.80) sliced out by limit=2.
+    assert [(r.chunk_index, r.score) for r in results] == [(1, 0.90), (2, 0.90)]
+    rendered = metrics.render()
+    assert 'rag_search_rerank_requests_total{outcome="ok"} 1' in rendered
+    assert "rag_search_rerank_duration_seconds_count 1" in rendered
+
+
+def test_rerank_with_min_score_filters_low_reranked_scores_after_slicing():
+    c0 = sample_result(chunk_index=0, content="low", score=0.95)
+    c1 = sample_result(chunk_index=1, content="high", score=0.10)
+    repository = FakeRepository(results=(c0, c1))
+    reranker = FakeReranker(scores=(0.40, 0.85))
+    service = SearchService(repository, FakeProvider(), CONFIG, reranker=reranker)
+
+    results = service.search(uuid4(), "consulta", limit=2, min_score=0.75, rerank=True)
+
+    assert [(r.chunk_index, r.score) for r in results] == [(1, 0.85)]
+
+
+def test_rerank_empty_candidates_skips_reranker_and_metrics():
+    repository = FakeRepository(results=())
+    reranker = FakeReranker()
+    metrics = SearchMetrics()
+    service = SearchService(
+        repository, FakeProvider(), CONFIG, reranker=reranker, metrics=metrics
+    )
+
+    results = service.search(uuid4(), "consulta", limit=5, rerank=True)
+
+    assert results == ()
+    assert reranker.calls == []
+    assert "rag_search_rerank_duration_seconds_count 0" in metrics.render()
+
+
+def test_rerank_error_records_metric_and_propagates():
+    repository = FakeRepository(results=(sample_result(),))
+    reranker = FakeReranker(error=RerankerError("rerank failed"))
+    metrics = SearchMetrics()
+    service = SearchService(
+        repository, FakeProvider(), CONFIG, reranker=reranker, metrics=metrics
+    )
+
+    with pytest.raises(RerankerError, match="rerank failed"):
+        service.search(uuid4(), "consulta", limit=5, rerank=True)
+
+    rendered = metrics.render()
+    assert 'rag_search_rerank_requests_total{outcome="error"} 1' in rendered
+    assert "rag_search_rerank_duration_seconds_count 1" in rendered

@@ -190,6 +190,8 @@ services:
       LLM_API_KEY: "${LLM_API_KEY:-}"
       LLM_TIMEOUT: 50s
       ANSWER_CONTEXT_CHUNKS: "5"
+      RERANK_MODEL: "${RERANK_MODEL:-}"
+      RERANK_MAX_CANDIDATES: "${RERANK_MAX_CANDIDATES:-50}"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8090/readyz')"]
       interval: 10s

@@ -116,6 +116,22 @@ func TestParseMode(t *testing.T) {
 	})
 }
 
+func TestParseRerank(t *testing.T) {
+	t.Run("nil returns false", func(t *testing.T) {
+		require.False(t, ParseRerank(nil))
+	})
+
+	t.Run("false returns false", func(t *testing.T) {
+		raw := false
+		require.False(t, ParseRerank(&raw))
+	})
+
+	t.Run("true returns true", func(t *testing.T) {
+		raw := true
+		require.True(t, ParseRerank(&raw))
+	})
+}
+
 func TestParseHTTPURL(t *testing.T) {
 	got, err := ParseHTTPURL("  http://search:8090/  ")
 	require.NoError(t, err)

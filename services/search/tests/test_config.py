@@ -19,6 +19,8 @@ SETTING_NAMES = (
     "DB_POOL_MIN_SIZE", # Minimum number of connections in the database connection pool
     "DB_POOL_MAX_SIZE",
     "DB_POOL_TIMEOUT", # Maximum time to wait for a connection from the database connection pool
+    "RERANK_MODEL",
+    "RERANK_MAX_CANDIDATES",
 )
 
 
@@ -270,4 +272,46 @@ def test_invalid_db_pool_timeout_is_rejected(monkeypatch, value):
     monkeypatch.setenv("DB_POOL_TIMEOUT", value)
 
     with pytest.raises(ValueError, match="DB_POOL_TIMEOUT"):
+        Settings.from_env()
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_rerank_defaults_to_none_when_unset_or_blank(monkeypatch, value):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    if value is not None:
+        monkeypatch.setenv("RERANK_MODEL", value)
+
+    settings = Settings.from_env()
+
+    assert settings.rerank is None
+
+
+def test_rerank_uses_default_max_candidates_when_model_is_set(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("RERANK_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
+
+    settings = Settings.from_env()
+
+    assert settings.rerank is not None
+    assert settings.rerank.model_name == "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    assert settings.rerank.max_candidates == 50
+
+
+def test_rerank_accepts_custom_max_candidates(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("RERANK_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
+    monkeypatch.setenv("RERANK_MAX_CANDIDATES", "30")
+
+    settings = Settings.from_env()
+
+    assert settings.rerank is not None
+    assert settings.rerank.max_candidates == 30
+
+
+@pytest.mark.parametrize("value", ["0", "101", "abc"])
+def test_invalid_rerank_max_candidates_is_rejected_even_without_model(monkeypatch, value):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("RERANK_MAX_CANDIDATES", value)
+
+    with pytest.raises(ValueError, match="RERANK_MAX_CANDIDATES"):
         Settings.from_env()

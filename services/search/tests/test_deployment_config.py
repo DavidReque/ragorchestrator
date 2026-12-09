@@ -65,6 +65,8 @@ def test_compose_search_receives_model_and_database_configuration():
         "LLM_API_KEY": "${LLM_API_KEY:-}",
         "LLM_TIMEOUT": "50s",
         "ANSWER_CONTEXT_CHUNKS": "5",
+        "RERANK_MODEL": "${RERANK_MODEL:-}",
+        "RERANK_MAX_CANDIDATES": "${RERANK_MAX_CANDIDATES:-50}",
     }
 
 
@@ -162,6 +164,8 @@ def test_kubernetes_config_supplies_answer_runtime_values():
     assert config["data"]["LLM_TIMEOUT"] == "50s"
     assert config["data"]["ANSWER_CONTEXT_CHUNKS"] == "5"
     assert config["data"]["ANSWER_SERVICE_TIMEOUT"] == "60s"
+    assert config["data"]["RERANK_MODEL"] == ""
+    assert config["data"]["RERANK_MAX_CANDIDATES"] == "50"
 
 
 def test_kubernetes_api_reads_optional_admin_api_key_from_secret():
@@ -204,6 +208,7 @@ def test_search_image_preloads_the_model_and_runs_unprivileged():
 
     assert "FROM python:3.12-slim" in dockerfile
     assert "sentence-transformers/all-MiniLM-L6-v2" in dockerfile
+    assert "cross-encoder/ms-marco-MiniLM-L-6-v2" in dockerfile
     assert "HF_HOME=/opt/model-cache" in dockerfile
     assert "SENTENCE_TRANSFORMERS_HOME=/opt/model-cache" in dockerfile
     assert "HF_HUB_OFFLINE=1" in dockerfile

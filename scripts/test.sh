@@ -42,6 +42,8 @@ run_unit_python() {
     "${PYTHON_CMD[@]}" -m pytest \
         services/search/tests/test_config.py \
         services/search/tests/test_provider.py \
+        services/search/tests/test_reranker.py \
+        services/search/tests/test_metrics.py \
         services/search/tests/test_llm.py \
         services/search/tests/test_service.py \
         services/search/tests/test_answer.py \

@@ -49,7 +49,7 @@ func TestClientAnswerSendsTenantQueryAndLimit(t *testing.T) {
 	client, err := NewClient(server.URL, time.Second)
 	require.NoError(t, err)
 
-	response, err := client.Answer(context.Background(), tenantID, "consulta", 5, nil, nil, "")
+	response, err := client.Answer(context.Background(), tenantID, "consulta", 5, nil, nil, "", false)
 
 	require.NoError(t, err)
 	require.Equal(t, http.MethodPost, gotMethod)
@@ -57,6 +57,7 @@ func TestClientAnswerSendsTenantQueryAndLimit(t *testing.T) {
 	require.NotContains(t, gotRawBody, `"document_ids"`)
 	require.NotContains(t, gotRawBody, `"min_score"`)
 	require.NotContains(t, gotRawBody, `"mode"`)
+	require.NotContains(t, gotRawBody, `"rerank"`)
 	require.Equal(t, query.InternalRequest{TenantID: tenantID, Query: "consulta", Limit: 5}, gotBody)
 	require.NotNil(t, response.Answer)
 	require.Equal(t, "respuesta [1]", *response.Answer)
@@ -91,7 +92,7 @@ func TestClientAnswerSendsDocumentIDsWhenProvided(t *testing.T) {
 	client, err := NewClient(server.URL, time.Second)
 	require.NoError(t, err)
 
-	_, err = client.Answer(context.Background(), tenantID, "consulta", 5, []uuid.UUID{docID1, docID2}, nil, query.ModeSemantic)
+	_, err = client.Answer(context.Background(), tenantID, "consulta", 5, []uuid.UUID{docID1, docID2}, nil, query.ModeSemantic, false)
 
 	require.NoError(t, err)
 	require.Contains(t, gotRawBody, `"document_ids"`)
@@ -116,7 +117,7 @@ func TestClientAnswerSendsMinScoreIncludingZeroWhenProvided(t *testing.T) {
 		client, err := NewClient(server.URL, time.Second)
 		require.NoError(t, err)
 
-		_, err = client.Answer(context.Background(), tenantID, "consulta", 5, nil, &minScore, query.ModeSemantic)
+		_, err = client.Answer(context.Background(), tenantID, "consulta", 5, nil, &minScore, query.ModeSemantic, false)
 		server.Close()
 
 		require.NoError(t, err)
@@ -159,7 +160,7 @@ func TestClientAnswerSerializesModeWhenSetAndOmitsWhenEmpty(t *testing.T) {
 			client, err := NewClient(server.URL, time.Second)
 			require.NoError(t, err)
 
-			_, err = client.Answer(context.Background(), tenantID, "consulta", 5, nil, nil, test.mode)
+			_, err = client.Answer(context.Background(), tenantID, "consulta", 5, nil, nil, test.mode, false)
 
 			require.NoError(t, err)
 			if test.wantField == "" {
@@ -168,6 +169,42 @@ func TestClientAnswerSerializesModeWhenSetAndOmitsWhenEmpty(t *testing.T) {
 				require.Contains(t, gotRawBody, test.wantField)
 			}
 			require.Equal(t, test.mode, gotBody.Mode)
+		})
+	}
+}
+
+func TestClientAnswerSerializesRerankWhenTrueAndOmitsWhenFalse(t *testing.T) {
+	for _, rerank := range []bool{false, true} {
+		name := "false omitted"
+		if rerank {
+			name = "true serialized"
+		}
+		t.Run(name, func(t *testing.T) {
+			tenantID := uuid.New()
+			var gotRawBody string
+			var gotBody query.InternalRequest
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				gotRawBody = string(raw)
+				require.NoError(t, json.Unmarshal(raw, &gotBody))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"answer":null,"citations":[]}`))
+			}))
+			defer server.Close()
+
+			client, err := NewClient(server.URL, time.Second)
+			require.NoError(t, err)
+
+			_, err = client.Answer(context.Background(), tenantID, "consulta", 5, nil, nil, query.ModeSemantic, rerank)
+
+			require.NoError(t, err)
+			if rerank {
+				require.Contains(t, gotRawBody, `"rerank":true`)
+			} else {
+				require.NotContains(t, gotRawBody, `"rerank"`)
+			}
+			require.Equal(t, rerank, gotBody.Rerank)
 		})
 	}
 }
@@ -192,7 +229,7 @@ func TestClientAnswerMapsUpstreamErrors(t *testing.T) {
 			client, err := NewClient(server.URL, time.Second)
 			require.NoError(t, err)
 
-			_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5, nil, nil, query.ModeSemantic)
+			_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5, nil, nil, query.ModeSemantic, false)
 
 			require.ErrorIs(t, err, test.wantErr)
 		})
@@ -207,7 +244,7 @@ func TestClientAnswerRejectsMalformedResponse(t *testing.T) {
 	client, err := NewClient(server.URL, time.Second)
 	require.NoError(t, err)
 
-	_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5, nil, nil, query.ModeSemantic)
+	_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5, nil, nil, query.ModeSemantic, false)
 
 	require.ErrorIs(t, err, ErrUnavailable)
 }
@@ -221,7 +258,7 @@ func TestClientAnswerRejectsOversizedResponse(t *testing.T) {
 	client, err := NewClient(server.URL, time.Second)
 	require.NoError(t, err)
 
-	_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5, nil, nil, query.ModeSemantic)
+	_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5, nil, nil, query.ModeSemantic, false)
 
 	require.ErrorIs(t, err, ErrUnavailable)
 }
@@ -232,7 +269,7 @@ func TestClientAnswerReportsNetworkFailureAndTimeout(t *testing.T) {
 	offline.Close()
 	client, err := NewClient(offlineURL, time.Second)
 	require.NoError(t, err)
-	_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5, nil, nil, query.ModeSemantic)
+	_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5, nil, nil, query.ModeSemantic, false)
 	require.ErrorIs(t, err, ErrUnavailable)
 
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -242,7 +279,7 @@ func TestClientAnswerReportsNetworkFailureAndTimeout(t *testing.T) {
 	defer slow.Close()
 	client, err = NewClient(slow.URL, 10*time.Millisecond)
 	require.NoError(t, err)
-	_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5, nil, nil, query.ModeSemantic)
+	_, err = client.Answer(context.Background(), uuid.New(), "consulta", 5, nil, nil, query.ModeSemantic, false)
 	require.ErrorIs(t, err, ErrUnavailable)
 }
 
@@ -254,7 +291,7 @@ func TestClientAnswerNormalizesNullCitations(t *testing.T) {
 	client, err := NewClient(server.URL, time.Second)
 	require.NoError(t, err)
 
-	response, err := client.Answer(context.Background(), uuid.New(), "consulta", 5, nil, nil, query.ModeSemantic)
+	response, err := client.Answer(context.Background(), uuid.New(), "consulta", 5, nil, nil, query.ModeSemantic, false)
 
 	require.NoError(t, err)
 	require.Nil(t, response.Answer)
@@ -275,7 +312,7 @@ func TestClientAnswerPropagatesRequestID(t *testing.T) {
 	require.NoError(t, err)
 
 	ctx := observability.WithRequestID(context.Background(), "req-answer-1")
-	_, err = client.Answer(ctx, uuid.New(), "consulta", 5, nil, nil, query.ModeSemantic)
+	_, err = client.Answer(ctx, uuid.New(), "consulta", 5, nil, nil, query.ModeSemantic, false)
 
 	require.NoError(t, err)
 	require.Equal(t, "req-answer-1", gotRequestID)

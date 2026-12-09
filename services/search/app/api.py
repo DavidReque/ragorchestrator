@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .answer import AnswerService
-from .config import Settings
+from .config import DEFAULT_RERANK_MAX_CANDIDATES, Settings
 from .llm import ChatCompletionProvider
 from .logging_utils import (
     HEADER_REQUEST_ID,
@@ -22,6 +22,7 @@ from .logging_utils import (
 from .metrics import SearchMetrics
 from .provider import QueryEmbeddingProvider, QueryTooLongError
 from .repository import SearchRepository
+from .reranker import RerankerProvider
 from .service import SearchService, TenantInactiveError
 
 
@@ -38,12 +39,20 @@ class _TenantQueryRequest(BaseModel):
         default=None, ge=0.0, le=1.0, allow_inf_nan=False
     )
     mode: Literal["semantic", "hybrid"] = "semantic"
+    rerank: bool = False
 
     @field_validator("mode", mode="before")
     @classmethod
     def default_mode_when_none(cls, value: Any) -> Any:
         if value is None:
             return "semantic"
+        return value
+
+    @field_validator("rerank", mode="before")
+    @classmethod
+    def default_rerank_when_none(cls, value: Any) -> Any:
+        if value is None:
+            return False
         return value
 
     @field_validator("tenant_id", mode="before")
@@ -140,12 +149,25 @@ def create_app(
     chat_provider: ChatCompletionProvider | None = None,
     metrics: SearchMetrics | None = None,
     logger: logging.Logger | None = None,
+    reranker: RerankerProvider | None = None,
 ) -> FastAPI:
     active_metrics = metrics if metrics is not None else SearchMetrics()
     active_logger = logger if logger is not None else _default_logger()
+    rerank_max_candidates = (
+        settings.rerank.max_candidates
+        if settings.rerank is not None
+        else DEFAULT_RERANK_MAX_CANDIDATES
+    )
 
     search_service = (
-        SearchService(repository, provider, settings.embedding)
+        SearchService(
+            repository,
+            provider,
+            settings.embedding,
+            reranker=reranker,
+            rerank_max_candidates=rerank_max_candidates,
+            metrics=active_metrics,
+        )
         if provider is not None
         else None
     )
@@ -231,6 +253,7 @@ def create_app(
                 request.document_ids,
                 request.min_score,
                 request.mode,
+                request.rerank,
             ),
             lambda results: {"results": results},
         )
@@ -246,6 +269,7 @@ def create_app(
                 request.document_ids,
                 request.min_score,
                 request.mode,
+                request.rerank,
             ),
             lambda result: {
                 "answer": result.answer,

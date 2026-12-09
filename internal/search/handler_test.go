@@ -26,9 +26,10 @@ type fakeSearcher struct {
 	documentIDs []uuid.UUID
 	minScore    *float64
 	mode        string
+	rerank      bool
 }
 
-func (f *fakeSearcher) Search(_ context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID, minScore *float64, mode string) ([]Result, error) {
+func (f *fakeSearcher) Search(_ context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID, minScore *float64, mode string, rerank bool) ([]Result, error) {
 	f.calls++
 	f.tenantID = tenantID
 	f.query = query
@@ -36,6 +37,7 @@ func (f *fakeSearcher) Search(_ context.Context, tenantID uuid.UUID, query strin
 	f.documentIDs = documentIDs
 	f.minScore = minScore
 	f.mode = mode
+	f.rerank = rerank
 	return f.results, f.err
 }
 
@@ -79,6 +81,7 @@ func TestSearchReturnsResultsAndPassesArguments(t *testing.T) {
 	require.Nil(t, searcher.documentIDs)
 	require.Nil(t, searcher.minScore)
 	require.Equal(t, query.ModeSemantic, searcher.mode)
+	require.False(t, searcher.rerank)
 }
 
 func TestSearchAcceptsAndDeduplicatesDocumentIDs(t *testing.T) {
@@ -177,6 +180,30 @@ func TestSearchAcceptsMode(t *testing.T) {
 	}
 }
 
+func TestSearchAcceptsRerank(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{name: "omitted", body: `{"query":"consulta"}`, want: false},
+		{name: "null", body: `{"query":"consulta","rerank":null}`, want: false},
+		{name: "false", body: `{"query":"consulta","rerank":false}`, want: false},
+		{name: "true", body: `{"query":"consulta","rerank":true}`, want: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			searcher := &fakeSearcher{}
+			response := serveSearch(searcher, newSearchRequest(testTenantID, test.body))
+
+			require.Equal(t, http.StatusOK, response.Code)
+			require.Equal(t, 1, searcher.calls)
+			require.Equal(t, test.want, searcher.rerank)
+		})
+	}
+}
+
 func TestSearchRejectsInvalidRequests(t *testing.T) {
 	over50Distinct := make([]string, 51)
 	over50Identical := make([]string, 51)
@@ -204,6 +231,8 @@ func TestSearchRejectsInvalidRequests(t *testing.T) {
 		{name: "unknown mode", body: `{"query":"consulta","mode":"lexical"}`},
 		{name: "numeric mode", body: `{"query":"consulta","mode":123}`},
 		{name: "boolean mode", body: `{"query":"consulta","mode":true}`},
+		{name: "string rerank", body: `{"query":"consulta","rerank":"true"}`},
+		{name: "numeric rerank", body: `{"query":"consulta","rerank":1}`},
 		{name: "empty document_ids", body: `{"query":"consulta","document_ids":[]}`},
 		{name: "invalid document_id uuid", body: `{"query":"consulta","document_ids":["not-a-uuid"]}`},
 		{name: "blank document_id", body: `{"query":"consulta","document_ids":[" "]}`},

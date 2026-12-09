@@ -156,9 +156,15 @@ The Compose environment is not inherited by host commands.
      -H "Authorization: Bearer $tenant_api_key" \
      -H "Content-Type: application/json" \
      -d '{"query":"frase conocida del PDF","limit":5,"mode":"hybrid"}'
+
+   # When RERANK_MODEL is configured (e.g., RERANK_MODEL=cross-encoder/ms-marco-MiniLM-L-6-v2):
+   curl -i -X POST http://localhost:8080/search \
+     -H "Authorization: Bearer $tenant_api_key" \
+     -H "Content-Type: application/json" \
+     -d '{"query":"frase conocida del PDF","limit":5,"mode":"hybrid","rerank":true}'
    ```
 
-   Expected: `200` with a `results` array. Each item contains `document_id`, `filename`, `chunk_index`, `page_start`, `page_end`, `content`, and `score` (`1 - cosine distance` in `"semantic"` mode, or normalized RRF in `[0, 1]` in `"hybrid"` mode; higher is closer). The best match should contain text from the uploaded PDF. `limit` defaults to `10`; values outside `1..50` return `400`. The optional `mode` field accepts `"semantic"` (default when omitted or `null`) or `"hybrid"`; any other value returns `400 {"error":"bad_request"}`. The optional `document_ids` array (`1..50` UUIDs) restricts retrieval to those tenant documents, and the optional `min_score` float (`0.0..1.0`, inclusive) filters out chunks scoring below the threshold.
+   Expected: `200` with a `results` array. Each item contains `document_id`, `filename`, `chunk_index`, `page_start`, `page_end`, `content`, and `score` (`1 - cosine distance` in `"semantic"` mode, normalized RRF in `[0, 1]` in `"hybrid"` mode, or sigmoid-normalized cross-encoder score in `(0, 1)` when `rerank: true`; higher is closer). The best match should contain text from the uploaded PDF. `limit` defaults to `10`; values outside `1..50` return `400`. The optional `mode` field accepts `"semantic"` (default when omitted or `null`) or `"hybrid"`; any other value returns `400 {"error":"bad_request"}`. The optional `rerank` boolean defaults to `false` (returns `503 {"error":"service_unavailable"}` when `true` without `RERANK_MODEL` configured). The optional `document_ids` array (`1..50` UUIDs) restricts retrieval to those tenant documents, and the optional `min_score` float (`0.0..1.0`, inclusive) filters out chunks scoring below the threshold.
 
    Before embeddings complete, a valid request returns `200` with `{"results":[]}`. An invalid `X-Tenant-ID` or body returns `400` with `{"error":"bad_request"}`. HNSW ranking is approximate, so do not assert an exact global ordering for a large corpus.
 
@@ -256,6 +262,9 @@ $searchBody = '{"query":"known phrase from the PDF","limit":5}'
 curl.exe -i -X POST http://localhost:8080/search -H "Authorization: Bearer $tenantApiKey" -H "Content-Type: application/json" -d $searchBody
 $hybridSearchBody = '{"query":"known phrase from the PDF","limit":5,"mode":"hybrid"}'
 curl.exe -i -X POST http://localhost:8080/search -H "Authorization: Bearer $tenantApiKey" -H "Content-Type: application/json" -d $hybridSearchBody
+# Optional when RERANK_MODEL is configured:
+# $rerankSearchBody = '{"query":"known phrase from the PDF","limit":5,"mode":"hybrid","rerank":true}'
+# curl.exe -i -X POST http://localhost:8080/search -H "Authorization: Bearer $tenantApiKey" -H "Content-Type: application/json" -d $rerankSearchBody
 $answerBody = '{"query":"known phrase from the PDF","limit":5}'
 curl.exe -i -X POST http://localhost:8080/answer -H "Authorization: Bearer $tenantApiKey" -H "Content-Type: application/json" -d $answerBody
 # Optional: delete the document and verify 404, then revoke the key and verify 401

@@ -70,10 +70,14 @@ The internal Python search service loads the query embedding model before servin
 | `LLM_API_KEY` | empty | Optional bearer token; required when `LLM_BACKEND=external`. |
 | `LLM_TIMEOUT` | `50s` | Provider request timeout; accepts seconds with an optional `s` suffix. |
 | `ANSWER_CONTEXT_CHUNKS` | `5` | Deployment cap on retrieved chunks, valid `1..10`. |
+| `RERANK_MODEL` | empty | Optional `CrossEncoder` model name to enable `rerank: true` (for example `cross-encoder/ms-marco-MiniLM-L-6-v2`). |
+| `RERANK_MAX_CANDIDATES` | `50` | Maximum first-stage candidates passed to the cross-encoder (`1..100`). |
 
 Set `LLM_BACKEND`, `LLM_BASE_URL`, and `LLM_MODEL` together to enable `POST /answer`; leave them empty to keep search only. `LLM_BACKEND=local` calls a local OpenAI-compatible server and does not require a key. `LLM_BACKEND=external` requires `LLM_API_KEY`. The service calls `<LLM_BASE_URL>/chat/completions`, so include any provider path such as `/v1` in the base URL.
 
 The provider is chosen per deployment, not per tenant or request. External mode sends the query and retrieved chunks to that provider; local mode keeps them in the deployment network. There is no silent fallback: if the provider is unavailable, `POST /answer` returns `503 service_unavailable`. Do not commit `LLM_API_KEY`; supply it through the environment or a Kubernetes Secret.
+
+Set `RERANK_MODEL` (for example `cross-encoder/ms-marco-MiniLM-L-6-v2`) to load the local `CrossEncoder` model at startup and serve requests with `"rerank": true`. When `RERANK_MODEL` is empty, the cross-encoder is not loaded into memory, `/readyz` remains unaffected, and requests sending `"rerank": true` return `503 service_unavailable`. `RERANK_MAX_CANDIDATES` (`1..100`, default `50`) caps the expanded first-stage candidate pool before reranking and is validated on startup even when `RERANK_MODEL` is empty. The Docker image pre-caches `cross-encoder/ms-marco-MiniLM-L-6-v2` in `SENTENCE_TRANSFORMERS_HOME` (`/opt/model-cache`) so reranking works offline (`HF_HUB_OFFLINE=1`).
 
 Local example:
 

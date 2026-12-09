@@ -5,7 +5,7 @@ import psycopg_pool
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import EmbeddingConfig, LLMConfig, Settings
+from app.config import EmbeddingConfig, LLMConfig, RerankConfig, Settings
 from app.provider import QueryTooLongError
 from app.repository import SearchResult
 from app.api import create_app
@@ -141,11 +141,40 @@ class FakeChatProvider:
         pass
 
 
-def client_for(repository=None, provider=DEFAULT_PROVIDER, chat_provider=None, settings=SETTINGS):
+class FakeReranker:
+    def __init__(self, scores=None, error=None):
+        self.scores = scores
+        self.error = error
+        self.calls = []
+
+    def score(self, query, documents):
+        self.calls.append((query, tuple(documents)))
+        if self.error is not None:
+            raise self.error
+        if self.scores is not None:
+            return self.scores
+        return tuple(0.9 - (idx * 0.1) for idx in range(len(documents)))
+
+
+def client_for(
+    repository=None,
+    provider=DEFAULT_PROVIDER,
+    chat_provider=None,
+    settings=SETTINGS,
+    reranker=None,
+):
     repository = repository or FakeRepository()
     if provider is DEFAULT_PROVIDER:
         provider = FakeProvider()
-    return TestClient(create_app(settings, repository, provider, chat_provider))
+    return TestClient(
+        create_app(
+            settings,
+            repository,
+            provider,
+            chat_provider,
+            reranker=reranker,
+        )
+    )
 
 
 def test_search_returns_results_with_expected_fields():
@@ -732,3 +761,107 @@ def test_internal_search_and_answer_reject_invalid_mode(invalid_mode):
     assert answer_resp.json() == {"error": "bad_request"}
     assert repository.search_calls == []
     assert repository.hybrid_calls == []
+
+
+def test_internal_search_and_answer_accept_rerank_omitted_null_false_true():
+    rerank_settings = replace(
+        ANSWER_SETTINGS,
+        rerank=RerankConfig(model_name="cross-encoder/ms-marco-MiniLM-L-6-v2", max_candidates=40),
+    )
+    for raw_rerank, expect_rerank in (
+        ("omitted", False),
+        (None, False),
+        (False, False),
+        (True, True),
+    ):
+        repository = FakeRepository()
+        reranker = FakeReranker(scores=(0.95,))
+        client = client_for(
+            repository=repository,
+            chat_provider=FakeChatProvider(response="respuesta [1]"),
+            settings=rerank_settings,
+            reranker=reranker,
+        )
+        search_payload = {"tenant_id": str(TENANT_ID), "query": "consulta", "limit": 5}
+        answer_payload = answer_body()
+        if raw_rerank != "omitted":
+            search_payload["rerank"] = raw_rerank
+            answer_payload["rerank"] = raw_rerank
+
+        search_resp = client.post("/internal/search", json=search_payload)
+        answer_resp = client.post("/internal/answer", json=answer_payload)
+
+        assert search_resp.status_code == 200
+        assert answer_resp.status_code == 200
+        if expect_rerank:
+            assert len(reranker.calls) == 2
+            assert search_resp.json()["results"][0]["score"] == 0.95
+            assert answer_resp.json()["citations"][0]["score"] == 0.95
+            assert repository.search_calls[0][2] == 20
+        else:
+            assert reranker.calls == []
+            assert repository.search_calls[0][2] == 5
+
+
+@pytest.mark.parametrize("invalid_rerank", ["true", "false", 1, 0, [], {}])
+def test_internal_search_and_answer_reject_invalid_rerank(invalid_rerank):
+    reranker = FakeReranker()
+    client = client_for(
+        chat_provider=FakeChatProvider(),
+        settings=ANSWER_SETTINGS,
+        reranker=reranker,
+    )
+
+    search_resp = client.post(
+        "/internal/search",
+        json={
+            "tenant_id": str(TENANT_ID),
+            "query": "consulta",
+            "rerank": invalid_rerank,
+        },
+    )
+    answer_resp = client.post(
+        "/internal/answer",
+        json=answer_body(rerank=invalid_rerank),
+    )
+
+    assert search_resp.status_code == 400
+    assert search_resp.json() == {"error": "bad_request"}
+    assert answer_resp.status_code == 400
+    assert answer_resp.json() == {"error": "bad_request"}
+    assert reranker.calls == []
+
+
+def test_rerank_true_without_configured_reranker_returns_503_while_default_and_readyz_succeed():
+    client = client_for(
+        chat_provider=FakeChatProvider(response="respuesta [1]"),
+        settings=ANSWER_SETTINGS,
+        reranker=None,
+    )
+
+    search_rerank = client.post(
+        "/internal/search",
+        json={"tenant_id": str(TENANT_ID), "query": "consulta", "rerank": True},
+    )
+    answer_rerank = client.post(
+        "/internal/answer",
+        json=answer_body(rerank=True),
+    )
+    search_default = client.post(
+        "/internal/search",
+        json={"tenant_id": str(TENANT_ID), "query": "consulta"},
+    )
+    search_false = client.post(
+        "/internal/search",
+        json={"tenant_id": str(TENANT_ID), "query": "consulta", "rerank": False},
+    )
+    ready_resp = client.get("/readyz")
+
+    assert search_rerank.status_code == 503
+    assert search_rerank.json() == {"error": "service_unavailable"}
+    assert answer_rerank.status_code == 503
+    assert answer_rerank.json() == {"error": "service_unavailable"}
+    assert search_default.status_code == 200
+    assert search_false.status_code == 200
+    assert ready_resp.status_code == 200
+    assert ready_resp.json() == {"status": "ready"}
