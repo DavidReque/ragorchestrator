@@ -1,9 +1,11 @@
+import json
 from uuid import uuid4
 
 import pytest
 
 from app.answer import AnswerResult, AnswerService, Citation
 from app.llm import LLMProviderError
+from app.metrics import SearchMetrics
 from app.repository import SearchResult
 
 
@@ -49,9 +51,21 @@ class FakeSearch:
 
 
 class FakeLLM:
-    def __init__(self, response="respuesta [1]", error=None):
+    def __init__(
+        self,
+        response="respuesta [1]",
+        error=None,
+        stream_chunks=None,
+        stream_error=None,
+        stream_error_after=0,
+    ):
         self.response = response
         self.error = error
+        self.stream_chunks = (
+            tuple(stream_chunks) if stream_chunks is not None else (response,)
+        )
+        self.stream_error = stream_error
+        self.stream_error_after = stream_error_after
         self.system_prompts = []
         self.user_prompts = []
 
@@ -61,6 +75,25 @@ class FakeLLM:
         if self.error is not None:
             raise self.error
         return self.response
+
+    def stream_complete(self, system_prompt, user_prompt):
+        self.system_prompts.append(system_prompt)
+        self.user_prompts.append(user_prompt)
+        if self.error is not None:
+            raise self.error
+
+        def _gen():
+            for idx, chunk in enumerate(self.stream_chunks):
+                if self.stream_error is not None and idx == self.stream_error_after:
+                    raise self.stream_error
+                yield chunk
+            if (
+                self.stream_error is not None
+                and self.stream_error_after >= len(self.stream_chunks)
+            ):
+                raise self.stream_error
+
+        return _gen()
 
 
 @pytest.mark.parametrize(
@@ -255,3 +288,169 @@ def test_answer_service_forwards_rerank_to_search():
 
     assert result.answer == "respuesta [1]"
     assert search.calls == [(TENANT_ID, "consulta", 4, None, None, "semantic", True)]
+
+
+def _parse_sse_frames(frames):
+    parsed = []
+    for frame in frames:
+        assert frame.endswith("\n\n")
+        lines = frame[:-2].split("\n")
+        assert len(lines) == 2
+        assert lines[0].startswith("event: ")
+        assert lines[1].startswith("data: ")
+        parsed.append((lines[0][7:], json.loads(lines[1][6:])))
+    return parsed
+
+
+def test_answer_stream_yields_deltas_then_done_with_citations_and_ok_metric():
+    doc_id = uuid4()
+    first = sample_result(
+        document_id=doc_id,
+        filename="manual.pdf",
+        chunk_index=2,
+        page_start=3,
+        page_end=4,
+        content="texto uno",
+        score=0.9,
+    )
+    metrics = SearchMetrics()
+    llm = FakeLLM(stream_chunks=("Revisa ", "el filtro [1]."))
+    service = AnswerService(FakeSearch(results=(first,)), llm, 5, metrics=metrics)
+
+    frames = list(service.answer_stream(TENANT_ID, "mantenimiento", 5))
+
+    assert _parse_sse_frames(frames) == [
+        ("delta", {"delta": "Revisa "}),
+        ("delta", {"delta": "el filtro [1]."}),
+        (
+            "done",
+            {
+                "answer": "Revisa el filtro [1].",
+                "citations": [
+                    {
+                        "id": 1,
+                        "document_id": str(doc_id),
+                        "filename": "manual.pdf",
+                        "chunk_index": 2,
+                        "page_start": 3,
+                        "page_end": 4,
+                        "content": "texto uno",
+                        "score": 0.9,
+                    }
+                ],
+            },
+        ),
+    ]
+    rendered = metrics.render()
+    assert 'rag_search_llm_requests_total{outcome="ok"} 1' in rendered
+    assert "rag_search_llm_duration_seconds_count 1" in rendered
+
+
+def test_answer_stream_returns_only_done_when_no_search_results():
+    llm = FakeLLM()
+    service = AnswerService(FakeSearch(results=()), llm, 5)
+
+    frames = list(service.answer_stream(TENANT_ID, "consulta", 5))
+
+    assert _parse_sse_frames(frames) == [
+        ("done", {"answer": None, "citations": []}),
+    ]
+    assert llm.system_prompts == []
+    assert llm.user_prompts == []
+
+
+def test_answer_stream_emits_null_done_and_invalid_citations_metric_when_citations_invalid():
+    metrics = SearchMetrics()
+    llm = FakeLLM(stream_chunks=("respuesta ", "sin cita"))
+    service = AnswerService(
+        FakeSearch(results=(sample_result(),)), llm, 5, metrics=metrics
+    )
+
+    frames = list(service.answer_stream(TENANT_ID, "consulta", 5))
+
+    assert _parse_sse_frames(frames) == [
+        ("delta", {"delta": "respuesta "}),
+        ("delta", {"delta": "sin cita"}),
+        ("done", {"answer": None, "citations": []}),
+    ]
+    assert (
+        'rag_search_llm_requests_total{outcome="invalid_citations"} 1'
+        in metrics.render()
+    )
+
+
+def test_answer_stream_emits_null_done_when_llm_streams_no_tokens():
+    metrics = SearchMetrics()
+    llm = FakeLLM(stream_chunks=())
+    service = AnswerService(
+        FakeSearch(results=(sample_result(),)), llm, 5, metrics=metrics
+    )
+
+    frames = list(service.answer_stream(TENANT_ID, "consulta", 5))
+
+    assert _parse_sse_frames(frames) == [
+        ("done", {"answer": None, "citations": []}),
+    ]
+    assert (
+        'rag_search_llm_requests_total{outcome="invalid_citations"} 1'
+        in metrics.render()
+    )
+
+
+def test_answer_stream_raises_before_yielding_on_pre_stream_llm_error():
+    metrics = SearchMetrics()
+    llm = FakeLLM(
+        stream_chunks=("hola",),
+        stream_error=LLMProviderError("provider down"),
+        stream_error_after=0,
+    )
+    service = AnswerService(
+        FakeSearch(results=(sample_result(),)), llm, 5, metrics=metrics
+    )
+
+    with pytest.raises(LLMProviderError, match="provider down"):
+        service.answer_stream(TENANT_ID, "consulta", 5)
+
+    assert 'rag_search_llm_requests_total{outcome="error"} 1' in metrics.render()
+
+
+def test_answer_stream_emits_error_event_on_mid_stream_llm_error():
+    metrics = SearchMetrics()
+    llm = FakeLLM(
+        stream_chunks=("primer fragmento ", "segundo"),
+        stream_error=LLMProviderError("stream broke"),
+        stream_error_after=1,
+    )
+    service = AnswerService(
+        FakeSearch(results=(sample_result(),)), llm, 5, metrics=metrics
+    )
+
+    frames = list(service.answer_stream(TENANT_ID, "consulta", 5))
+
+    assert _parse_sse_frames(frames) == [
+        ("delta", {"delta": "primer fragmento "}),
+        ("error", {"error": "service_unavailable"}),
+    ]
+    assert 'rag_search_llm_requests_total{outcome="error"} 1' in metrics.render()
+
+
+def test_answer_stream_forwards_filters_mode_and_rerank_to_search():
+    doc_ids = (uuid4(),)
+    search = FakeSearch(results=(sample_result(),))
+    service = AnswerService(search, FakeLLM(stream_chunks=("ok [1]",)), 3)
+
+    list(
+        service.answer_stream(
+            TENANT_ID,
+            "consulta",
+            5,
+            document_ids=doc_ids,
+            min_score=0.6,
+            mode="hybrid",
+            rerank=True,
+        )
+    )
+
+    assert search.calls == [
+        (TENANT_ID, "consulta", 3, doc_ids, 0.6, "hybrid", True)
+    ]

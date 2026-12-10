@@ -1,6 +1,9 @@
+from collections.abc import Iterator
+import json
 import re
 import time
 from dataclasses import dataclass
+from typing import Any
 from uuid import UUID
 
 from .llm import ChatCompletionProvider
@@ -21,6 +24,7 @@ SYSTEM_PROMPT = (
 )
 
 _CITATION_PATTERN = re.compile(r"\[(\d+)\]")
+_STREAM_END = object()
 
 
 @dataclass(frozen=True)
@@ -54,6 +58,47 @@ class AnswerService:
         self._answer_context_chunks = answer_context_chunks
         self._metrics = metrics
 
+    def _retrieve(
+        self,
+        tenant_id: UUID,
+        query: str,
+        limit: int,
+        document_ids: tuple[UUID, ...] | None,
+        min_score: float | None,
+        mode: str,
+        rerank: bool,
+    ) -> tuple[SearchResult, ...]:
+        return self._search.search(
+            tenant_id,
+            query,
+            min(limit, self._answer_context_chunks),
+            document_ids,
+            min_score,
+            mode,
+            rerank,
+        )
+
+    def _observe_llm(self, outcome: str, started: float) -> None:
+        if self._metrics is not None:
+            self._metrics.observe_llm_request(outcome, time.perf_counter() - started)
+
+    def _finalize_answer(
+        self, text: str, results: tuple[SearchResult, ...], started: float
+    ) -> AnswerResult:
+        citation_ids = _citation_ids(text, len(results))
+        if citation_ids is None:
+            self._observe_llm("invalid_citations", started)
+            return AnswerResult(answer=None, citations=())
+
+        self._observe_llm("ok", started)
+        return AnswerResult(
+            answer=text,
+            citations=tuple(
+                _citation(citation_id, results[citation_id - 1])
+                for citation_id in citation_ids
+            ),
+        )
+
     def answer(
         self,
         tenant_id: UUID,
@@ -64,14 +109,8 @@ class AnswerService:
         mode: str = "semantic",
         rerank: bool = False,
     ) -> AnswerResult:
-        results = self._search.search(
-            tenant_id,
-            query,
-            min(limit, self._answer_context_chunks),
-            document_ids,
-            min_score,
-            mode,
-            rerank,
+        results = self._retrieve(
+            tenant_id, query, limit, document_ids, min_score, mode, rerank
         )
         if not results:
             return AnswerResult(answer=None, citations=())
@@ -80,29 +119,84 @@ class AnswerService:
         try:
             text = self._llm.complete(SYSTEM_PROMPT, _user_prompt(query, results))
         except Exception:
-            if self._metrics is not None:
-                self._metrics.observe_llm_request(
-                    "error", time.perf_counter() - started
-                )
+            self._observe_llm("error", started)
             raise
 
-        elapsed = time.perf_counter() - started
-        citation_ids = _citation_ids(text, len(results))
-        if citation_ids is None:
-            if self._metrics is not None:
-                self._metrics.observe_llm_request("invalid_citations", elapsed)
-            return AnswerResult(answer=None, citations=())
+        return self._finalize_answer(text, results, started)
 
-        if self._metrics is not None:
-            self._metrics.observe_llm_request("ok", elapsed)
-
-        return AnswerResult(
-            answer=text,
-            citations=tuple(
-                _citation(citation_id, results[citation_id - 1])
-                for citation_id in citation_ids
-            ),
+    def answer_stream(
+        self,
+        tenant_id: UUID,
+        query: str,
+        limit: int,
+        document_ids: tuple[UUID, ...] | None = None,
+        min_score: float | None = None,
+        mode: str = "semantic",
+        rerank: bool = False,
+    ) -> Iterator[str]:
+        results = self._retrieve(
+            tenant_id, query, limit, document_ids, min_score, mode, rerank
         )
+        if not results:
+            return iter((_sse_event("done", {"answer": None, "citations": []}),))
+
+        started = time.perf_counter()
+        try:
+            token_iter = iter(
+                self._llm.stream_complete(SYSTEM_PROMPT, _user_prompt(query, results))
+            )
+            first = next(token_iter, _STREAM_END)
+        except Exception:
+            self._observe_llm("error", started)
+            raise
+
+        def _generate() -> Iterator[str]:
+            parts: list[str] = []
+            try:
+                if first is not _STREAM_END:
+                    assert isinstance(first, str)
+                    parts.append(first)
+                    yield _sse_event("delta", {"delta": first})
+
+                for chunk in token_iter:
+                    parts.append(chunk)
+                    yield _sse_event("delta", {"delta": chunk})
+            except Exception:
+                self._observe_llm("error", started)
+                yield _sse_event("error", {"error": "service_unavailable"})
+                return
+            finally:
+                close_iter = getattr(token_iter, "close", None)
+                if close_iter is not None:
+                    close_iter()
+
+            finalized = self._finalize_answer("".join(parts), results, started)
+            yield _sse_event(
+                "done",
+                {
+                    "answer": finalized.answer,
+                    "citations": [_citation_dict(c) for c in finalized.citations],
+                },
+            )
+
+        return _generate()
+
+
+def _sse_event(event: str, payload: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _citation_dict(citation: Citation) -> dict[str, Any]:
+    return {
+        "id": citation.id,
+        "document_id": str(citation.document_id),
+        "filename": citation.filename,
+        "chunk_index": citation.chunk_index,
+        "page_start": citation.page_start,
+        "page_end": citation.page_end,
+        "content": citation.content,
+        "score": citation.score,
+    }
 
 
 def _user_prompt(query: str, results: tuple[SearchResult, ...]) -> str:

@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 from uuid import UUID, uuid4
 
@@ -6,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import EmbeddingConfig, LLMConfig, RerankConfig, Settings
+from app.llm import LLMProviderError
 from app.provider import QueryTooLongError
 from app.repository import SearchResult
 from app.api import create_app
@@ -124,9 +126,12 @@ class FakeProvider:
 
 
 class FakeChatProvider:
-    def __init__(self, *, response="respuesta [1]", error=None):
+    def __init__(self, *, response="respuesta [1]", error=None, stream_chunks=None):
         self.response = response
         self.error = error
+        self.stream_chunks = (
+            tuple(stream_chunks) if stream_chunks is not None else (response,)
+        )
         self.system_prompts = []
         self.user_prompts = []
 
@@ -136,6 +141,13 @@ class FakeChatProvider:
         if self.error is not None:
             raise self.error
         return self.response
+
+    def stream_complete(self, system_prompt, user_prompt):
+        self.system_prompts.append(system_prompt)
+        self.user_prompts.append(user_prompt)
+        if self.error is not None:
+            raise self.error
+        return iter(self.stream_chunks)
 
     def close(self):
         pass
@@ -865,3 +877,128 @@ def test_rerank_true_without_configured_reranker_returns_503_while_default_and_r
     assert search_false.status_code == 200
     assert ready_resp.status_code == 200
     assert ready_resp.json() == {"status": "ready"}
+
+
+def _parse_sse_body(text):
+    events = []
+    for block in text.strip().split("\n\n"):
+        if not block:
+            continue
+        lines = block.split("\n")
+        assert len(lines) == 2
+        assert lines[0].startswith("event: ")
+        assert lines[1].startswith("data: ")
+        events.append((lines[0][7:], json.loads(lines[1][6:])))
+    return events
+
+
+def test_internal_answer_stream_true_returns_sse_events():
+    client = client_for(
+        chat_provider=FakeChatProvider(stream_chunks=("hola ", "mundo [1]")),
+        settings=ANSWER_SETTINGS,
+    )
+
+    response = client.post(
+        "/internal/answer",
+        headers={"X-Request-ID": "req-stream-123"},
+        json=answer_body(stream=True),
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.headers["cache-control"] == "no-cache"
+    assert response.headers["x-accel-buffering"] == "no"
+    assert response.headers["x-request-id"] == "req-stream-123"
+    assert _parse_sse_body(response.text) == [
+        ("delta", {"delta": "hola "}),
+        ("delta", {"delta": "mundo [1]"}),
+        (
+            "done",
+            {
+                "answer": "hola mundo [1]",
+                "citations": [
+                    {
+                        "id": 1,
+                        "document_id": str(RESULT.document_id),
+                        "filename": "manual.pdf",
+                        "chunk_index": 2,
+                        "page_start": 3,
+                        "page_end": 4,
+                        "content": "texto del chunk",
+                        "score": 0.82,
+                    }
+                ],
+            },
+        ),
+    ]
+
+
+@pytest.mark.parametrize("stream_value", ["omitted", False, None])
+def test_internal_answer_stream_false_or_null_returns_json(stream_value):
+    client = client_for(
+        chat_provider=FakeChatProvider(response="respuesta [1]"),
+        settings=ANSWER_SETTINGS,
+    )
+    payload = answer_body()
+    if stream_value != "omitted":
+        payload["stream"] = stream_value
+
+    response = client.post("/internal/answer", json=payload)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json()["answer"] == "respuesta [1]"
+
+
+@pytest.mark.parametrize("invalid_stream", ["true", 1])
+def test_internal_answer_rejects_non_boolean_stream(invalid_stream):
+    client = client_for(
+        chat_provider=FakeChatProvider(),
+        settings=ANSWER_SETTINGS,
+    )
+
+    response = client.post(
+        "/internal/answer",
+        json=answer_body(stream=invalid_stream),
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {"error": "bad_request"}
+
+
+def test_internal_answer_stream_pre_stream_errors_return_json():
+    inactive_resp = client_for(
+        repository=FakeRepository(active=False),
+        chat_provider=FakeChatProvider(),
+        settings=ANSWER_SETTINGS,
+    ).post("/internal/answer", json=answer_body(stream=True))
+    llm_error_resp = client_for(
+        chat_provider=FakeChatProvider(error=LLMProviderError("down")),
+        settings=ANSWER_SETTINGS,
+    ).post("/internal/answer", json=answer_body(stream=True))
+    unconfigured_resp = client_for(
+        chat_provider=None,
+        settings=SETTINGS,
+    ).post("/internal/answer", json=answer_body(stream=True))
+
+    assert inactive_resp.status_code == 404
+    assert inactive_resp.json() == {"error": "tenant_inactive"}
+    assert llm_error_resp.status_code == 503
+    assert llm_error_resp.json() == {"error": "service_unavailable"}
+    assert unconfigured_resp.status_code == 503
+    assert unconfigured_resp.json() == {"error": "service_unavailable"}
+
+
+def test_internal_search_rejects_stream_field():
+    client = client_for(
+        chat_provider=FakeChatProvider(),
+        settings=ANSWER_SETTINGS,
+    )
+
+    response = client.post(
+        "/internal/search",
+        json={"tenant_id": str(TENANT_ID), "query": "consulta", "stream": True},
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {"error": "bad_request"}

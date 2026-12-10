@@ -3,6 +3,7 @@ package answer
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -16,10 +17,27 @@ import (
 	"ragorchestrator/internal/query"
 )
 
+type trackingReadCloser struct {
+	reader io.Reader
+	closed bool
+}
+
+func (t *trackingReadCloser) Read(p []byte) (int, error) {
+	return t.reader.Read(p)
+}
+
+func (t *trackingReadCloser) Close() error {
+	t.closed = true
+	return nil
+}
+
 type fakeAnswerer struct {
 	response    Response
 	err         error
 	calls       int
+	streamBody  *trackingReadCloser
+	streamErr   error
+	streamCalls int
 	tenantID    uuid.UUID
 	query       string
 	limit       int
@@ -39,6 +57,24 @@ func (f *fakeAnswerer) Answer(_ context.Context, tenantID uuid.UUID, query strin
 	f.mode = mode
 	f.rerank = rerank
 	return f.response, f.err
+}
+
+func (f *fakeAnswerer) AnswerStream(_ context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID, minScore *float64, mode string, rerank bool) (io.ReadCloser, error) {
+	f.streamCalls++
+	f.tenantID = tenantID
+	f.query = query
+	f.limit = limit
+	f.documentIDs = documentIDs
+	f.minScore = minScore
+	f.mode = mode
+	f.rerank = rerank
+	if f.streamErr != nil {
+		return nil, f.streamErr
+	}
+	if f.streamBody == nil {
+		f.streamBody = &trackingReadCloser{reader: strings.NewReader("")}
+	}
+	return f.streamBody, nil
 }
 
 var testTenantID = uuid.MustParse("11111111-1111-1111-1111-111111111111")
@@ -283,6 +319,86 @@ func TestAnswerMapsAnswererErrors(t *testing.T) {
 			require.Equal(t, test.wantStatus, response.Code)
 			require.JSONEq(t, `{"error":"`+test.wantError+`"}`, response.Body.String())
 			require.NotContains(t, response.Body.String(), "secret detail")
+		})
+	}
+}
+
+func TestAnswerStreamTrueProxiesSSEAndClosesUpstream(t *testing.T) {
+	wantSSE := "event: delta\ndata: {\"delta\":\"hola \"}\n\nevent: done\ndata: {\"answer\":\"hola [1]\",\"citations\":[]}\n\n"
+	upstream := &trackingReadCloser{reader: strings.NewReader(wantSSE)}
+	answerer := &fakeAnswerer{streamBody: upstream}
+
+	response := serveAnswer(answerer, newAnswerRequest(testTenantID, `{"query":"consulta","limit":3,"mode":"hybrid","rerank":true,"stream":true}`))
+
+	require.Equal(t, http.StatusOK, response.Code)
+	require.Equal(t, "text/event-stream; charset=utf-8", response.Header().Get("Content-Type"))
+	require.Equal(t, "no-cache", response.Header().Get("Cache-Control"))
+	require.Equal(t, "no", response.Header().Get("X-Accel-Buffering"))
+	require.Equal(t, wantSSE, response.Body.String())
+	require.True(t, response.Flushed)
+	require.True(t, upstream.closed)
+	require.Equal(t, 1, answerer.streamCalls)
+	require.Zero(t, answerer.calls)
+	require.Equal(t, testTenantID, answerer.tenantID)
+	require.Equal(t, "consulta", answerer.query)
+	require.Equal(t, 3, answerer.limit)
+	require.Equal(t, query.ModeHybrid, answerer.mode)
+	require.True(t, answerer.rerank)
+}
+
+func TestAnswerStreamFalseAndNullReturnJSON(t *testing.T) {
+	for _, body := range []string{
+		`{"query":"consulta","stream":false}`,
+		`{"query":"consulta","stream":null}`,
+	} {
+		text := "respuesta [1]"
+		answerer := &fakeAnswerer{response: Response{Answer: &text}}
+
+		response := serveAnswer(answerer, newAnswerRequest(testTenantID, body))
+
+		require.Equal(t, http.StatusOK, response.Code)
+		require.Contains(t, response.Header().Get("Content-Type"), "application/json")
+		require.JSONEq(t, `{"answer":"respuesta [1]","citations":[]}`, response.Body.String())
+		require.Equal(t, 1, answerer.calls)
+		require.Zero(t, answerer.streamCalls)
+	}
+}
+
+func TestAnswerRejectsInvalidStreamTypes(t *testing.T) {
+	for _, body := range []string{
+		`{"query":"consulta","stream":"true"}`,
+		`{"query":"consulta","stream":1}`,
+	} {
+		answerer := &fakeAnswerer{}
+
+		response := serveAnswer(answerer, newAnswerRequest(testTenantID, body))
+
+		require.Equal(t, http.StatusBadRequest, response.Code)
+		require.JSONEq(t, `{"error":"bad_request"}`, response.Body.String())
+		require.Zero(t, answerer.calls)
+		require.Zero(t, answerer.streamCalls)
+	}
+}
+
+func TestAnswerStreamMapsErrorsToJSON(t *testing.T) {
+	tests := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantError  string
+	}{
+		{name: "invalid query", err: ErrInvalidQuery, wantStatus: http.StatusBadRequest, wantError: "bad_request"},
+		{name: "inactive tenant", err: ErrInactiveTenant, wantStatus: http.StatusNotFound, wantError: "tenant_inactive"},
+		{name: "unavailable", err: ErrUnavailable, wantStatus: http.StatusServiceUnavailable, wantError: "service_unavailable"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			response := serveAnswer(&fakeAnswerer{streamErr: test.err}, newAnswerRequest(testTenantID, `{"query":"consulta","stream":true}`))
+
+			require.Equal(t, test.wantStatus, response.Code)
+			require.Contains(t, response.Header().Get("Content-Type"), "application/json")
+			require.JSONEq(t, `{"error":"`+test.wantError+`"}`, response.Body.String())
 		})
 	}
 }

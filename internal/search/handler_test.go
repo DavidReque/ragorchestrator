@@ -233,6 +233,7 @@ func TestSearchRejectsInvalidRequests(t *testing.T) {
 		{name: "boolean mode", body: `{"query":"consulta","mode":true}`},
 		{name: "string rerank", body: `{"query":"consulta","rerank":"true"}`},
 		{name: "numeric rerank", body: `{"query":"consulta","rerank":1}`},
+		{name: "stream field", body: `{"query":"consulta","stream":true}`},
 		{name: "empty document_ids", body: `{"query":"consulta","document_ids":[]}`},
 		{name: "invalid document_id uuid", body: `{"query":"consulta","document_ids":["not-a-uuid"]}`},
 		{name: "blank document_id", body: `{"query":"consulta","document_ids":[" "]}`},

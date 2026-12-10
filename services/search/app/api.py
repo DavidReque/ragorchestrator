@@ -7,7 +7,7 @@ from uuid import UUID
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .answer import AnswerService
@@ -99,6 +99,14 @@ class SearchRequest(_TenantQueryRequest):
 
 class AnswerRequest(_TenantQueryRequest):
     limit: int = Field(default=5, ge=1, le=10)
+    stream: bool = False
+
+    @field_validator("stream", mode="before")
+    @classmethod
+    def default_stream_when_none(cls, value: Any) -> Any:
+        if value is None:
+            return False
+        return value
 
 
 def _default_logger() -> logging.Logger:
@@ -260,6 +268,27 @@ def create_app(
 
     @app.post("/internal/answer")
     def answer(request: AnswerRequest) -> Any:
+        if request.stream:
+            return _handle_query_endpoint(
+                answer_service,
+                lambda svc: svc.answer_stream(
+                    request.tenant_id,
+                    request.query,
+                    request.limit,
+                    request.document_ids,
+                    request.min_score,
+                    request.mode,
+                    request.rerank,
+                ),
+                lambda events: StreamingResponse(
+                    events,
+                    media_type="text/event-stream",
+                    headers={
+                        "Cache-Control": "no-cache",
+                        "X-Accel-Buffering": "no",
+                    },
+                ),
+            )
         return _handle_query_endpoint(
             answer_service,
             lambda svc: svc.answer(

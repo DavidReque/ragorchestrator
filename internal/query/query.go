@@ -41,6 +41,7 @@ type InternalRequest struct {
 	MinScore    *float64    `json:"min_score,omitempty"`
 	Mode        string      `json:"mode,omitempty"`
 	Rerank      bool        `json:"rerank,omitempty"`
+	Stream      bool        `json:"stream,omitempty"`
 }
 
 // ParseDocumentIDs parses and deduplicates a slice of UUID strings, preserving order.

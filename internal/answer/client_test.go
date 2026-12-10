@@ -58,6 +58,7 @@ func TestClientAnswerSendsTenantQueryAndLimit(t *testing.T) {
 	require.NotContains(t, gotRawBody, `"min_score"`)
 	require.NotContains(t, gotRawBody, `"mode"`)
 	require.NotContains(t, gotRawBody, `"rerank"`)
+	require.NotContains(t, gotRawBody, `"stream"`)
 	require.Equal(t, query.InternalRequest{TenantID: tenantID, Query: "consulta", Limit: 5}, gotBody)
 	require.NotNil(t, response.Answer)
 	require.Equal(t, "respuesta [1]", *response.Answer)
@@ -316,4 +317,70 @@ func TestClientAnswerPropagatesRequestID(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, "req-answer-1", gotRequestID)
+}
+
+func TestClientAnswerStreamSendsStreamTrueAndReturnsBody(t *testing.T) {
+	tenantID := uuid.New()
+	docID := uuid.New()
+	minScore := 0.65
+	var gotMethod, gotPath, gotRequestID, gotRawBody string
+	var gotBody query.InternalRequest
+	wantSSE := "event: delta\ndata: {\"delta\":\"hola [1]\"}\n\nevent: done\ndata: {\"answer\":\"hola [1]\",\"citations\":[]}\n\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotRequestID = r.Header.Get(observability.HeaderRequestID)
+		raw, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		gotRawBody = string(raw)
+		require.NoError(t, json.Unmarshal(raw, &gotBody))
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(wantSSE))
+	}))
+	defer server.Close()
+
+	client, err := NewClient(server.URL, time.Second)
+	require.NoError(t, err)
+
+	ctx := observability.WithRequestID(context.Background(), "req-stream-1")
+	stream, err := client.AnswerStream(ctx, tenantID, "consulta", 4, []uuid.UUID{docID}, &minScore, query.ModeHybrid, true)
+	require.NoError(t, err)
+	defer stream.Close()
+
+	gotSSE, err := io.ReadAll(stream)
+	require.NoError(t, err)
+	require.Equal(t, http.MethodPost, gotMethod)
+	require.Equal(t, "/internal/answer", gotPath)
+	require.Equal(t, "req-stream-1", gotRequestID)
+	require.Contains(t, gotRawBody, `"stream":true`)
+	require.True(t, gotBody.Stream)
+	require.Equal(t, wantSSE, string(gotSSE))
+}
+
+func TestClientAnswerStreamMapsErrorStatuses(t *testing.T) {
+	tests := []struct {
+		name       string
+		statusCode int
+		wantErr    error
+	}{
+		{name: "invalid query", statusCode: http.StatusBadRequest, wantErr: ErrInvalidQuery},
+		{name: "inactive tenant", statusCode: http.StatusNotFound, wantErr: ErrInactiveTenant},
+		{name: "internal error", statusCode: http.StatusInternalServerError, wantErr: ErrUnavailable},
+		{name: "unavailable", statusCode: http.StatusServiceUnavailable, wantErr: ErrUnavailable},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(test.statusCode)
+			}))
+			defer server.Close()
+			client, err := NewClient(server.URL, time.Second)
+			require.NoError(t, err)
+
+			stream, err := client.AnswerStream(context.Background(), uuid.New(), "consulta", 5, nil, nil, query.ModeSemantic, false)
+
+			require.Nil(t, stream)
+			require.ErrorIs(t, err, test.wantErr)
+		})
+	}
 }

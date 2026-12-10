@@ -46,7 +46,7 @@ The system separates responsibilities into a Go API, a PDF parser worker, an ind
 - **Independent chunking**: the chunker reads persisted pages from PostgreSQL and writes `document_chunks` without mounting the upload volume.
 - **Local embedding**: the embedder reads chunks from PostgreSQL, generates vectors with a local `sentence-transformers/all-MiniLM-L6-v2` model, and writes `document_embeddings` without mounting the upload volume.
 - **Semantic and hybrid search**: `POST /search` returns the closest chunks (including `page_start` and `page_end`) for a tenant using cosine similarity (`mode: "semantic"`, default) or combined vector + PostgreSQL full-text search via normalized RRF (`mode: "hybrid"`), with optional `document_ids` (`1..50` UUIDs), `min_score` (`0.0..1.0`), and `rerank` (`true`/`false`, default `false`) cross-encoder reranking; query embedding and optional reranking run in the private Python service.
-- **Grounded answers**: `POST /answer` retrieves tenant chunks (with optional `mode`, `document_ids`, `min_score` in `0.0..1.0`, and `rerank`) and asks the deployment's configured local or external LLM for an answer with verifiable source citations including `page_start` and `page_end`.
+- **Grounded answers**: `POST /answer` retrieves tenant chunks (with optional `mode`, `document_ids`, `min_score` in `0.0..1.0`, and `rerank`) and asks the deployment's configured local or external LLM for an answer with verifiable source citations including `page_start` and `page_end`, supporting optional SSE token streaming (`stream: true`).
 - **At-least-once delivery**: the outbox dispatcher leases, publishes, retries, and reschedules events with exponential backoff.
 - **Idempotent retries**: duplicate process and chunk events do not create duplicate terminal work.
 - **Document status, retry, and lifecycle management**: `GET /documents` and `GET /documents/{document_id}` expose per-tenant pipeline status (`processing`, `ready`, `failed`) derived from the document and its `document.parse`, `document.chunk`, and `document.embed` tasks. `POST /documents/{document_id}/retry` re-queues the failed stage (parse, chunk, or embed) for a failed document. `DELETE /documents/{document_id}` removes terminal documents and their stored file; active documents return `409 document_processing`.
@@ -167,7 +167,7 @@ curl -X POST http://localhost:8080/answer \
   -d '{"query":"what does the manual say about maintenance?","limit":5,"document_ids":["'$document_id'"],"min_score":0.5,"mode":"hybrid","rerank":true}'
 ```
 
-The response contains an `answer` string with `[n]` citation markers and a `citations` array whose entries include `id`, `document_id`, `filename`, `chunk_index`, `page_start`, `page_end`, `content`, and `score`. `limit` defaults to `5` and must be between `1` and `10`; the deployment can reduce the context further with `ANSWER_CONTEXT_CHUNKS`. You can also pass an optional `mode` (`"semantic"` default when omitted or `null`, or `"hybrid"`; invalid values return `400 {"error":"bad_request"}`), an optional `rerank` boolean (`false` by default; `true` re-scores candidates with `RERANK_MODEL` or returns `503` if unconfigured), an optional `document_ids` array (`1..50` UUIDs) to restrict retrieval and answer synthesis to specific tenant documents, and an optional `min_score` (`0.0..1.0`, inclusive) to drop retrieved chunks below the score threshold before calling the model. If no completed embeddings pass the filters, or the model returns no valid citations, the response is `200` with `{"answer":null,"citations":[]}`.
+The response contains an `answer` string with `[n]` citation markers and a `citations` array whose entries include `id`, `document_id`, `filename`, `chunk_index`, `page_start`, `page_end`, `content`, and `score`. `limit` defaults to `5` and must be between `1` and `10`; the deployment can reduce the context further with `ANSWER_CONTEXT_CHUNKS`. You can also pass an optional `mode` (`"semantic"` default when omitted or `null`, or `"hybrid"`; invalid values return `400 {"error":"bad_request"}`), an optional `rerank` boolean (`false` by default; `true` re-scores candidates with `RERANK_MODEL` or returns `503` if unconfigured), an optional `document_ids` array (`1..50` UUIDs) to restrict retrieval and answer synthesis to specific tenant documents, an optional `min_score` (`0.0..1.0`, inclusive) to drop retrieved chunks below the score threshold before calling the model, and an optional `stream` boolean (`false` when omitted or `null`; non-booleans return `400 {"error":"bad_request"}`) to receive Server-Sent Events (`POST /search` rejects `stream` with `400`). If no completed embeddings pass the filters, or the model returns no valid citations, the response is `200` with `{"answer":null,"citations":[]}`.
 
 ```json
 {
@@ -186,6 +186,28 @@ The response contains an `answer` string with `[n]` citation markers and a `cita
   ]
 }
 ```
+
+To stream tokens as Server-Sent Events (`Content-Type: text/event-stream; charset=utf-8`):
+
+```bash
+curl -N -X POST http://localhost:8080/answer \
+  -H "Authorization: Bearer $tenant_api_key" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"what does the manual say about maintenance?","limit":5,"stream":true}'
+```
+
+```text
+event: delta
+data: {"delta":"Maintenance is described "}
+
+event: delta
+data: {"delta":"in section 2. [1]"}
+
+event: done
+data: {"answer":"Maintenance is described in section 2. [1]","citations":[...]}
+```
+
+Each `delta` event carries a non-empty text chunk, `done` carries the final citation-validated payload (`{"answer":null,"citations":[]}` when no chunks match or citations fail validation), and `error` (`{"error":"service_unavailable"}`) is emitted if the upstream LLM stream fails mid-response (pre-stream errors still return standard JSON `400`/`404`/`503`).
 
 Answers remain tenant-scoped, and `/search` is unchanged. Generation uses the provider configured for the whole deployment: an OpenAI-compatible local server or an external API. See [Configuration](docs/configuration.md) for the provider variables and their privacy implications. The Python service still publishes no host port.
 

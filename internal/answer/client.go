@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -43,15 +44,7 @@ func (c *Client) Answer(ctx context.Context, tenantID uuid.UUID, queryText strin
 		ctx,
 		c.http,
 		c.baseURL+"/internal/answer",
-		query.InternalRequest{
-			TenantID:    tenantID,
-			Query:       queryText,
-			Limit:       limit,
-			DocumentIDs: documentIDs,
-			MinScore:    minScore,
-			Mode:        mode,
-			Rerank:      rerank,
-		},
+		internalRequest(tenantID, queryText, limit, documentIDs, minScore, mode, rerank, false),
 		&payload,
 		ErrInvalidQuery,
 		ErrInactiveTenant,
@@ -64,4 +57,29 @@ func (c *Client) Answer(ctx context.Context, tenantID uuid.UUID, queryText strin
 		payload.Citations = []Citation{}
 	}
 	return payload, nil
+}
+
+func (c *Client) AnswerStream(ctx context.Context, tenantID uuid.UUID, queryText string, limit int, documentIDs []uuid.UUID, minScore *float64, mode string, rerank bool) (io.ReadCloser, error) {
+	return query.PostInternalStream(
+		ctx,
+		c.http,
+		c.baseURL+"/internal/answer",
+		internalRequest(tenantID, queryText, limit, documentIDs, minScore, mode, rerank, true),
+		ErrInvalidQuery,
+		ErrInactiveTenant,
+		ErrUnavailable,
+	)
+}
+
+func internalRequest(tenantID uuid.UUID, queryText string, limit int, documentIDs []uuid.UUID, minScore *float64, mode string, rerank, stream bool) query.InternalRequest {
+	return query.InternalRequest{
+		TenantID:    tenantID,
+		Query:       queryText,
+		Limit:       limit,
+		DocumentIDs: documentIDs,
+		MinScore:    minScore,
+		Mode:        mode,
+		Rerank:      rerank,
+		Stream:      stream,
+	}
 }

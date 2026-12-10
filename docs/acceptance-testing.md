@@ -180,9 +180,14 @@ The Compose environment is not inherited by host commands.
      -H "Authorization: Bearer $tenant_api_key" \
      -H "Content-Type: application/json" \
      -d "{\"query\":\"frase conocida del PDF\",\"limit\":5,\"document_ids\":[\"$document_id\"],\"min_score\":0.1,\"mode\":\"hybrid\"}"
+
+   curl -N -i -X POST http://localhost:8080/answer \
+     -H "Authorization: Bearer $tenant_api_key" \
+     -H "Content-Type: application/json" \
+     -d '{"query":"frase conocida del PDF","limit":5,"stream":true}'
    ```
 
-   Expected: `200` with a non-null `answer` containing `[n]` markers and a `citations` array whose `id`, `document_id`, `filename`, `chunk_index`, `page_start`, `page_end`, and `content` match chunks of this tenant (filtered by `mode`, `document_ids`, and `min_score` when provided). `limit` defaults to `5`; values outside `1..10` return `400`. If no provider is configured, expect `503` with `{"error":"service_unavailable"}`; if the tenant has no completed embeddings matching the filters, expect `200` with `{"answer":null,"citations":[]}`. Configure a compatible endpoint through the variables in [Configuration](configuration.md) before expecting a generated answer, and never commit a real key.
+   Expected: `200` with a non-null `answer` containing `[n]` markers and a `citations` array whose `id`, `document_id`, `filename`, `chunk_index`, `page_start`, `page_end`, and `content` match chunks of this tenant (filtered by `mode`, `document_ids`, and `min_score` when provided). With `"stream": true`, expect `200` with `Content-Type: text/event-stream; charset=utf-8`, incremental `event: delta` chunks (`{"delta":"..."}`), and a final `event: done` payload (`{"answer":...,"citations":[...]}` or `{"answer":null,"citations":[]}` when no chunks match or citations fail validation); mid-stream failures emit `event: error` (`{"error":"service_unavailable"}`). `limit` defaults to `5`; values outside `1..10` return `400`. If no provider is configured, expect `503` with `{"error":"service_unavailable"}`; if the tenant has no completed embeddings matching the filters, expect `200` with `{"answer":null,"citations":[]}` (or the single `done` SSE event when streaming). Configure a compatible endpoint through the variables in [Configuration](configuration.md) before expecting a generated answer, and never commit a real key.
 
 11. (Optional) Delete the terminal document and verify it is gone:
 
@@ -267,6 +272,8 @@ curl.exe -i -X POST http://localhost:8080/search -H "Authorization: Bearer $tena
 # curl.exe -i -X POST http://localhost:8080/search -H "Authorization: Bearer $tenantApiKey" -H "Content-Type: application/json" -d $rerankSearchBody
 $answerBody = '{"query":"known phrase from the PDF","limit":5}'
 curl.exe -i -X POST http://localhost:8080/answer -H "Authorization: Bearer $tenantApiKey" -H "Content-Type: application/json" -d $answerBody
+$answerStreamBody = '{"query":"known phrase from the PDF","limit":5,"stream":true}'
+curl.exe -N -i -X POST http://localhost:8080/answer -H "Authorization: Bearer $tenantApiKey" -H "Content-Type: application/json" -d $answerStreamBody
 # Optional: delete the document and verify 404, then revoke the key and verify 401
 # curl.exe -i -X DELETE "http://localhost:8080/documents/$documentId" -H "Authorization: Bearer $tenantApiKey"
 # curl.exe -s "http://localhost:8080/documents/$documentId" -H "Authorization: Bearer $tenantApiKey"

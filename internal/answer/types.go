@@ -3,6 +3,7 @@ package answer
 import (
 	"context"
 	"errors"
+	"io"
 
 	"github.com/google/uuid"
 )
@@ -31,4 +32,5 @@ type Response struct {
 
 type Answerer interface {
 	Answer(context.Context, uuid.UUID, string, int, []uuid.UUID, *float64, string, bool) (Response, error)
+	AnswerStream(context.Context, uuid.UUID, string, int, []uuid.UUID, *float64, string, bool) (io.ReadCloser, error)
 }

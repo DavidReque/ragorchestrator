@@ -2,6 +2,7 @@ package answer
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -9,6 +10,11 @@ import (
 	"ragorchestrator/internal/httpjson"
 	"ragorchestrator/internal/query"
 )
+
+type answerRequest struct {
+	query.Request
+	Stream *bool `json:"stream"`
+}
 
 func NewHandler(answerer Answerer) http.Handler {
 	mux := http.NewServeMux()
@@ -25,7 +31,7 @@ func handleAnswer(w http.ResponseWriter, r *http.Request, answerer Answerer) {
 		return
 	}
 
-	var request query.Request
+	var request answerRequest
 	if !httpjson.DecodeStrict(w, r, httpjson.DefaultMaxBodyBytes, &request) {
 		return
 	}
@@ -59,21 +65,62 @@ func handleAnswer(w http.ResponseWriter, r *http.Request, answerer Answerer) {
 		return
 	}
 	rerank := query.ParseRerank(request.Rerank)
+	if request.Stream != nil && *request.Stream {
+		stream, err := answerer.AnswerStream(r.Context(), tenantID, q, limit, documentIDs, minScore, mode, rerank)
+		if err != nil {
+			writeAnswerError(w, err)
+			return
+		}
+		defer stream.Close()
+
+		writeSSEStream(w, stream)
+		return
+	}
 
 	result, err := answerer.Answer(r.Context(), tenantID, q, limit, documentIDs, minScore, mode, rerank)
 	if err != nil {
-		switch {
-		case errors.Is(err, ErrInvalidQuery):
-			httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
-		case errors.Is(err, ErrInactiveTenant):
-			httpjson.WriteError(w, http.StatusNotFound, "tenant_inactive")
-		default:
-			httpjson.WriteError(w, http.StatusServiceUnavailable, "service_unavailable")
-		}
+		writeAnswerError(w, err)
 		return
 	}
 	if result.Citations == nil {
 		result.Citations = []Citation{}
 	}
 	httpjson.Write(w, http.StatusOK, result)
+}
+
+func writeAnswerError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrInvalidQuery):
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
+	case errors.Is(err, ErrInactiveTenant):
+		httpjson.WriteError(w, http.StatusNotFound, "tenant_inactive")
+	default:
+		httpjson.WriteError(w, http.StatusServiceUnavailable, "service_unavailable")
+	}
+}
+
+func writeSSEStream(w http.ResponseWriter, stream io.Reader) {
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	// Create a response controller to flush the response buffer
+	rc := http.NewResponseController(w)
+	_ = rc.Flush()
+
+	// Read from the stream and write to the response in chunks
+	buf := make([]byte, 4096)
+	for {
+		n, readErr := stream.Read(buf)
+		if n > 0 {
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				return
+			}
+			_ = rc.Flush()
+		}
+		if readErr != nil {
+			return
+		}
+	}
 }
