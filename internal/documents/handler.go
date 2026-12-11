@@ -13,6 +13,7 @@ import (
 
 	"ragorchestrator/internal/auth"
 	"ragorchestrator/internal/httpjson"
+	"ragorchestrator/internal/metadata"
 	"ragorchestrator/internal/storage"
 	"ragorchestrator/internal/store"
 )
@@ -35,6 +36,7 @@ func NewHandler(repo store.DocumentRepository, fileStorage storage.Storage) http
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /documents", h.handleListDocuments)
 	mux.HandleFunc("GET /documents/{document_id}", h.handleGetDocument)
+	mux.HandleFunc("PATCH /documents/{document_id}", h.handleUpdateDocumentMetadata)
 	mux.HandleFunc("DELETE /documents/{document_id}", h.handleDeleteDocument)
 	mux.HandleFunc("POST /documents/{document_id}/retry", h.handleRetryDocument)
 	return mux
@@ -47,13 +49,13 @@ func (h *handler) handleListDocuments(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	limit, ok := parseListLimit(r)
+	limit, metadataFilter, ok := parseListParams(r)
 	if !ok {
 		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
 
-	summaries, err := h.repo.ListDocuments(r.Context(), tenantID, limit)
+	summaries, err := h.repo.ListDocuments(r.Context(), tenantID, limit, metadataFilter)
 	if err != nil {
 		httpjson.WriteError(w, http.StatusServiceUnavailable, "service_unavailable")
 		return
@@ -67,6 +69,7 @@ func (h *handler) handleListDocuments(w http.ResponseWriter, r *http.Request) {
 			ContentType:    s.ContentType,
 			Status:         s.Status,
 			PipelineStatus: s.PipelineStatus,
+			Metadata:       normalizeMetadata(s.Metadata),
 			ErrorMessage:   s.ErrorMessage,
 			CreatedAt:      formatTime(s.CreatedAt),
 			UpdatedAt:      formatTime(s.UpdatedAt),
@@ -76,24 +79,33 @@ func (h *handler) handleListDocuments(w http.ResponseWriter, r *http.Request) {
 	httpjson.Write(w, http.StatusOK, resp)
 }
 
-func parseListLimit(r *http.Request) (int, bool) {
+func parseListParams(r *http.Request) (int, map[string]any, bool) {
 	query := r.URL.Query()
 	for key, values := range query {
-		if key != "limit" || len(values) != 1 {
-			return 0, false
+		if (key != "limit" && key != "metadata") || len(values) != 1 {
+			return 0, nil, false
 		}
 	}
 
-	values, ok := query["limit"]
-	if !ok {
-		return defaultListLimit, true
+	limit := defaultListLimit
+	if values, ok := query["limit"]; ok {
+		parsed, err := strconv.Atoi(values[0])
+		if err != nil || parsed < minListLimit || parsed > maxListLimit {
+			return 0, nil, false
+		}
+		limit = parsed
 	}
 
-	limit, err := strconv.Atoi(values[0])
-	if err != nil || limit < minListLimit || limit > maxListLimit {
-		return 0, false
+	var metadataFilter map[string]any
+	if values, ok := query["metadata"]; ok {
+		parsed, err := metadata.ParseJSON(values[0], false)
+		if err != nil {
+			return 0, nil, false
+		}
+		metadataFilter = parsed
 	}
-	return limit, true
+
+	return limit, metadataFilter, true
 }
 
 func (h *handler) handleGetDocument(w http.ResponseWriter, r *http.Request) {
@@ -132,6 +144,7 @@ func writeDocumentDetail(w http.ResponseWriter, status int, detail store.Documen
 		ChecksumSHA256: detail.ChecksumSHA256,
 		Status:         detail.Status,
 		PipelineStatus: detail.PipelineStatus,
+		Metadata:       normalizeMetadata(detail.Metadata),
 		PageCount:      detail.PageCount,
 		ChunkCount:     detail.ChunkCount,
 		EmbeddingCount: detail.EmbeddingCount,
@@ -234,4 +247,53 @@ func (h *handler) handleRetryDocument(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeDocumentDetail(w, http.StatusOK, detail)
+}
+
+func (h *handler) handleUpdateDocumentMetadata(w http.ResponseWriter, r *http.Request) {
+	tenantID, ok := auth.TenantIDFromContext(r.Context())
+	if !ok {
+		httpjson.WriteError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	documentID, err := uuid.Parse(r.PathValue("document_id"))
+	if err != nil {
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
+		return
+	}
+
+	var req updateDocumentMetadataRequest
+	if !httpjson.DecodeStrict(w, r, httpjson.DefaultMaxBodyBytes, &req) {
+		return
+	}
+	if req.Metadata == nil || *req.Metadata == nil {
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
+		return
+	}
+
+	validated, err := metadata.Validate(*req.Metadata)
+	if err != nil {
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
+		return
+	}
+
+	detail, err := h.repo.UpdateDocumentMetadata(r.Context(), tenantID, documentID, validated)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrDocumentNotFound):
+			httpjson.WriteError(w, http.StatusNotFound, "document_not_found")
+		default:
+			httpjson.WriteError(w, http.StatusServiceUnavailable, "service_unavailable")
+		}
+		return
+	}
+
+	writeDocumentDetail(w, http.StatusOK, detail)
+}
+
+func normalizeMetadata(raw map[string]any) map[string]any {
+	if raw == nil {
+		return map[string]any{}
+	}
+	return raw
 }

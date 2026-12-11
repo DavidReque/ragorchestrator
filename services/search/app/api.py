@@ -1,5 +1,8 @@
 from contextlib import asynccontextmanager
+import json
 import logging
+import math
+import re
 import sys
 import time
 from typing import Any, Literal
@@ -27,6 +30,10 @@ from .service import SearchService, TenantInactiveError
 
 
 MAX_DOCUMENT_IDS = 50
+MAX_METADATA_KEYS = 20
+MAX_METADATA_STRING_LEN = 256
+MAX_METADATA_JSON_BYTES = 4096
+_METADATA_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 
 class _TenantQueryRequest(BaseModel):
@@ -40,6 +47,33 @@ class _TenantQueryRequest(BaseModel):
     )
     mode: Literal["semantic", "hybrid"] = "semantic"
     rerank: bool = False
+    metadata_filter: dict[str, str | int | float | bool] | None = None
+
+    @field_validator("metadata_filter", mode="before")
+    @classmethod
+    def validate_metadata_filter(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, dict) or not (1 <= len(value) <= MAX_METADATA_KEYS):
+            raise ValueError("metadata_filter must be a non-empty object with at most 20 keys")
+        for key, item in value.items():
+            if not isinstance(key, str) or not _METADATA_KEY_RE.fullmatch(key):
+                raise ValueError("invalid metadata key")
+            if isinstance(item, bool):
+                continue
+            if isinstance(item, str):
+                if len(item) > MAX_METADATA_STRING_LEN:
+                    raise ValueError("metadata string exceeds max length")
+                continue
+            if isinstance(item, (int, float)):
+                if not math.isfinite(item):
+                    raise ValueError("metadata number must be finite")
+                continue
+            raise ValueError("metadata values must be scalar")
+        encoded = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        if len(encoded) > MAX_METADATA_JSON_BYTES:
+            raise ValueError("metadata_filter exceeds maximum size")
+        return value
 
     @field_validator("mode", mode="before")
     @classmethod
@@ -262,6 +296,7 @@ def create_app(
                 request.min_score,
                 request.mode,
                 request.rerank,
+                request.metadata_filter,
             ),
             lambda results: {"results": results},
         )
@@ -279,6 +314,7 @@ def create_app(
                     request.min_score,
                     request.mode,
                     request.rerank,
+                    request.metadata_filter,
                 ),
                 lambda events: StreamingResponse(
                     events,
@@ -299,6 +335,7 @@ def create_app(
                 request.min_score,
                 request.mode,
                 request.rerank,
+                request.metadata_filter,
             ),
             lambda result: {
                 "answer": result.answer,

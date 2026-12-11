@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+import json
 from typing import Any
 from uuid import UUID
 
@@ -34,10 +35,16 @@ def _build_chunk_query_sql(
     order_by: str,
     *,
     extra_where: str = "",
-    filter_by_documents: bool,
+    filter_by_documents: bool = False,
+    filter_by_metadata: bool = False,
 ) -> str:
     document_filter = (
         "  AND d.id = ANY(%(document_ids)s)\n" if filter_by_documents else ""
+    )
+    metadata_filter = (
+        "  AND d.metadata @> %(metadata_filter)s::jsonb\n"
+        if filter_by_metadata
+        else ""
     )
     return f"""
 SELECT
@@ -57,7 +64,7 @@ JOIN documents AS d
 JOIN tenants AS tn
   ON tn.id = d.tenant_id
 WHERE d.tenant_id = %(tenant_id)s
-{document_filter}  AND tn.is_active
+{document_filter}{metadata_filter}  AND tn.is_active
   AND d.status = 'completed'
   AND e.model_name = %(model_name)s
   AND e.embedder_version = %(embedder_version)s
@@ -75,21 +82,27 @@ LIMIT %(limit)s
 
 
 # SQL query for searching documents
-def _build_search_sql(*, filter_by_documents: bool) -> str:
+def _build_search_sql(
+    *, filter_by_documents: bool, filter_by_metadata: bool = False
+) -> str:
     return _build_chunk_query_sql(
         "1 - (e.embedding <=> %(query_vector)s)",
         "e.embedding <=> %(query_vector)s",
         filter_by_documents=filter_by_documents,
+        filter_by_metadata=filter_by_metadata,
     )
 
 
-def _build_lexical_search_sql(*, filter_by_documents: bool) -> str:
+def _build_lexical_search_sql(
+    *, filter_by_documents: bool, filter_by_metadata: bool = False
+) -> str:
     ts_query = "websearch_to_tsquery('simple', %(query_text)s)"
     return _build_chunk_query_sql(
         f"ts_rank_cd(c.search_vector, {ts_query})",
         "score DESC, d.id, c.chunk_index",
         extra_where=f"  AND c.search_vector @@ {ts_query}\n",
         filter_by_documents=filter_by_documents,
+        filter_by_metadata=filter_by_metadata,
     )
 
 
@@ -99,6 +112,27 @@ LEXICAL_SEARCH_SQL = _build_lexical_search_sql(filter_by_documents=False)
 LEXICAL_SEARCH_BY_DOCUMENTS_SQL = _build_lexical_search_sql(
     filter_by_documents=True
 )
+
+_SEARCH_SQL_BY_FILTERS = {
+    (False, False): SEARCH_SQL,
+    (True, False): SEARCH_BY_DOCUMENTS_SQL,
+    (False, True): _build_search_sql(
+        filter_by_documents=False, filter_by_metadata=True
+    ),
+    (True, True): _build_search_sql(
+        filter_by_documents=True, filter_by_metadata=True
+    ),
+}
+_LEXICAL_SEARCH_SQL_BY_FILTERS = {
+    (False, False): LEXICAL_SEARCH_SQL,
+    (True, False): LEXICAL_SEARCH_BY_DOCUMENTS_SQL,
+    (False, True): _build_lexical_search_sql(
+        filter_by_documents=False, filter_by_metadata=True
+    ),
+    (True, True): _build_lexical_search_sql(
+        filter_by_documents=True, filter_by_metadata=True
+    ),
+}
 
 
 def _hybrid_candidate_limit(limit: int) -> int:
@@ -247,18 +281,22 @@ class SearchRepository:
         embedder_version: str,
         document_ids: tuple[UUID, ...] | None = None,
         min_score: float | None = None,
+        metadata_filter: dict[str, Any] | None = None,
     ) -> tuple[SearchResult, ...]:
-        parameters = {
+        parameters: dict[str, Any] = {
             "query_vector": Vector(list(vector)),
             "tenant_id": tenant_id,
             "model_name": model_name,
             "embedder_version": embedder_version,
             "limit": limit,
         }
-        sql = SEARCH_SQL
         if document_ids is not None:
             parameters["document_ids"] = list(document_ids)
-            sql = SEARCH_BY_DOCUMENTS_SQL
+        if metadata_filter is not None:
+            parameters["metadata_filter"] = json.dumps(metadata_filter)
+        sql = _SEARCH_SQL_BY_FILTERS[
+            (document_ids is not None, metadata_filter is not None)
+        ]
         with self._connection() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(sql, parameters)
@@ -276,10 +314,11 @@ class SearchRepository:
         embedder_version: str,
         document_ids: tuple[UUID, ...] | None = None,
         min_score: float | None = None,
+        metadata_filter: dict[str, Any] | None = None,
     ) -> tuple[SearchResult, ...]:
         """Run semantic and lexical queries on one connection and fuse with RRF."""
         candidate_limit = _hybrid_candidate_limit(limit)
-        common = {
+        common: dict[str, Any] = {
             "tenant_id": tenant_id,
             "model_name": model_name,
             "embedder_version": embedder_version,
@@ -287,11 +326,11 @@ class SearchRepository:
         }
         if document_ids is not None:
             common["document_ids"] = list(document_ids)
-            semantic_sql = SEARCH_BY_DOCUMENTS_SQL
-            lexical_sql = LEXICAL_SEARCH_BY_DOCUMENTS_SQL
-        else:
-            semantic_sql = SEARCH_SQL
-            lexical_sql = LEXICAL_SEARCH_SQL
+        if metadata_filter is not None:
+            common["metadata_filter"] = json.dumps(metadata_filter)
+        filter_key = (document_ids is not None, metadata_filter is not None)
+        semantic_sql = _SEARCH_SQL_BY_FILTERS[filter_key]
+        lexical_sql = _LEXICAL_SEARCH_SQL_BY_FILTERS[filter_key]
 
         semantic_params = {**common, "query_vector": Vector(list(vector))}
         lexical_params = {**common, "query_text": query_text}

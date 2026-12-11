@@ -45,7 +45,7 @@ func NewService(repo store.Repository, fileStorage storage.Storage) *Service {
 	}
 }
 
-func (s *Service) Upload(ctx context.Context, tenantID uuid.UUID, src io.Reader, filename, contentType string) (UploadResult, error) {
+func (s *Service) Upload(ctx context.Context, tenantID uuid.UUID, src io.Reader, filename, contentType string, docMetadata map[string]any) (UploadResult, error) {
 	active, err := s.repo.TenantIsActive(ctx, tenantID)
 	if err != nil {
 		return UploadResult{}, fmt.Errorf("%w: check tenant activity: %w", ErrPersistence, err)
@@ -84,6 +84,7 @@ func (s *Service) Upload(ctx context.Context, tenantID uuid.UUID, src io.Reader,
 		SizeBytes:        stored.SizeBytes,
 		ChecksumSHA256:   stored.ChecksumSHA256,
 		Status:           store.DocumentStatusPending,
+		Metadata:         docMetadata,
 	}
 	task := store.Task{
 		ID:         taskID,

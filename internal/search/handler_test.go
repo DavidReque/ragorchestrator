@@ -17,19 +17,20 @@ import (
 )
 
 type fakeSearcher struct {
-	results     []Result
-	err         error
-	calls       int
-	tenantID    uuid.UUID
-	query       string
-	limit       int
-	documentIDs []uuid.UUID
-	minScore    *float64
-	mode        string
-	rerank      bool
+	results        []Result
+	err            error
+	calls          int
+	tenantID       uuid.UUID
+	query          string
+	limit          int
+	documentIDs    []uuid.UUID
+	minScore       *float64
+	mode           string
+	rerank         bool
+	metadataFilter map[string]any
 }
 
-func (f *fakeSearcher) Search(_ context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID, minScore *float64, mode string, rerank bool) ([]Result, error) {
+func (f *fakeSearcher) Search(_ context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID, minScore *float64, mode string, rerank bool, metadataFilter map[string]any) ([]Result, error) {
 	f.calls++
 	f.tenantID = tenantID
 	f.query = query
@@ -38,6 +39,7 @@ func (f *fakeSearcher) Search(_ context.Context, tenantID uuid.UUID, query strin
 	f.minScore = minScore
 	f.mode = mode
 	f.rerank = rerank
+	f.metadataFilter = metadataFilter
 	return f.results, f.err
 }
 
@@ -82,6 +84,7 @@ func TestSearchReturnsResultsAndPassesArguments(t *testing.T) {
 	require.Nil(t, searcher.minScore)
 	require.Equal(t, query.ModeSemantic, searcher.mode)
 	require.False(t, searcher.rerank)
+	require.Nil(t, searcher.metadataFilter)
 }
 
 func TestSearchAcceptsAndDeduplicatesDocumentIDs(t *testing.T) {
@@ -102,6 +105,31 @@ func TestSearchAcceptsAndDeduplicatesDocumentIDs(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, responseNull.Code)
 	require.Nil(t, searcherNull.documentIDs)
+}
+
+func TestSearchAcceptsMetadataFilter(t *testing.T) {
+	docID := uuid.MustParse("22222222-2222-2222-2222-222222222222")
+	searcher := &fakeSearcher{}
+	body := `{"query":"consulta","document_ids":["` + docID.String() + `"],"metadata_filter":{"department":"legal","year":2026,"active":true}}`
+	response := serveSearch(searcher, newSearchRequest(testTenantID, body))
+
+	require.Equal(t, http.StatusOK, response.Code)
+	require.Equal(t, []uuid.UUID{docID}, searcher.documentIDs)
+	require.Equal(t, map[string]any{
+		"department": "legal",
+		"year":       float64(2026),
+		"active":     true,
+	}, searcher.metadataFilter)
+
+	for _, nullBody := range []string{
+		`{"query":"consulta"}`,
+		`{"query":"consulta","metadata_filter":null}`,
+	} {
+		s := &fakeSearcher{}
+		resp := serveSearch(s, newSearchRequest(testTenantID, nullBody))
+		require.Equal(t, http.StatusOK, resp.Code)
+		require.Nil(t, s.metadataFilter)
+	}
 }
 
 func TestSearchRejectsUnauthenticatedContext(t *testing.T) {
@@ -239,6 +267,11 @@ func TestSearchRejectsInvalidRequests(t *testing.T) {
 		{name: "blank document_id", body: `{"query":"consulta","document_ids":[" "]}`},
 		{name: "over 50 distinct document_ids", body: `{"query":"consulta","document_ids":[` + strings.Join(over50Distinct, ",") + `]}`},
 		{name: "over 50 identical document_ids", body: `{"query":"consulta","document_ids":[` + strings.Join(over50Identical, ",") + `]}`},
+		{name: "empty metadata_filter", body: `{"query":"consulta","metadata_filter":{}}`},
+		{name: "null value in metadata_filter", body: `{"query":"consulta","metadata_filter":{"department":null}}`},
+		{name: "nested object in metadata_filter", body: `{"query":"consulta","metadata_filter":{"department":{"name":"legal"}}}`},
+		{name: "array in metadata_filter", body: `{"query":"consulta","metadata_filter":{"tags":["legal"]}}`},
+		{name: "non-object metadata_filter", body: `{"query":"consulta","metadata_filter":"legal"}`},
 		{name: "body over 16 KiB", body: `{"query":"` + strings.Repeat("a", 17*1024) + `"}`},
 	}
 

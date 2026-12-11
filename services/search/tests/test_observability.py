@@ -28,6 +28,7 @@ class _FakeSearch:
         min_score=None,
         mode="semantic",
         rerank=False,
+        metadata_filter=None,
     ):
         return self._results
 
@@ -156,6 +157,7 @@ class _FakeRepo:
         embedder_version,
         document_ids=None,
         min_score=None,
+        metadata_filter=None,
     ):
         return self._results
 

@@ -31,6 +31,6 @@ type Response struct {
 }
 
 type Answerer interface {
-	Answer(context.Context, uuid.UUID, string, int, []uuid.UUID, *float64, string, bool) (Response, error)
-	AnswerStream(context.Context, uuid.UUID, string, int, []uuid.UUID, *float64, string, bool) (io.ReadCloser, error)
+	Answer(context.Context, uuid.UUID, string, int, []uuid.UUID, *float64, string, bool, map[string]any) (Response, error)
+	AnswerStream(context.Context, uuid.UUID, string, int, []uuid.UUID, *float64, string, bool, map[string]any) (io.ReadCloser, error)
 }

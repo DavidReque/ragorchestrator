@@ -205,6 +205,11 @@ func (r *PostgresRepository) IncrementRateLimitWindow(ctx context.Context, tenan
 }
 
 func (r *PostgresRepository) CreateDocumentTaskAndOutbox(ctx context.Context, document Document, task Task, event OutboxEvent) error {
+	metadataJSON, err := marshalMetadata(document.Metadata)
+	if err != nil {
+		return fmt.Errorf("marshal document metadata: %w", err)
+	}
+
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin document/task/outbox transaction: %w", err)
@@ -214,8 +219,8 @@ func (r *PostgresRepository) CreateDocumentTaskAndOutbox(ctx context.Context, do
 	_, err = tx.Exec(ctx, `
 		INSERT INTO documents (
 			id, tenant_id, original_filename, content_type, size_bytes,
-			checksum_sha256, storage_path, status
-		) VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, $8)`,
+			checksum_sha256, storage_path, status, metadata
+		) VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, $8, $9::jsonb)`,
 		document.ID,
 		document.TenantID,
 		document.OriginalFilename,
@@ -224,6 +229,7 @@ func (r *PostgresRepository) CreateDocumentTaskAndOutbox(ctx context.Context, do
 		document.ChecksumSHA256,
 		document.StoragePath,
 		document.Status,
+		metadataJSON,
 	)
 	if err != nil {
 		// Check for unique constraint violation on (tenant_id, checksum_sha256)
@@ -440,9 +446,10 @@ func (r *PostgresRepository) FailStaleProcessingTasks(ctx context.Context, stale
 func (r *PostgresRepository) GetDocument(ctx context.Context, tenantID, documentID uuid.UUID) (DocumentDetail, error) {
 	var detail DocumentDetail
 	var docError *string
+	var metadataRaw []byte
 	err := r.pool.QueryRow(ctx, `
 		SELECT d.id, d.tenant_id, d.original_filename, d.content_type, d.size_bytes,
-		       d.checksum_sha256, d.storage_path, d.status, d.error_message,
+		       d.checksum_sha256, d.storage_path, d.status, d.metadata, d.error_message,
 		       d.parser_version, d.processed_at,
 		       d.created_at, d.updated_at,
 		       (SELECT COUNT(*) FROM document_pages WHERE document_id = d.id) AS page_count,
@@ -454,7 +461,7 @@ func (r *PostgresRepository) GetDocument(ctx context.Context, tenantID, document
 	).Scan(
 		&detail.ID, &detail.TenantID, &detail.OriginalFilename, &detail.ContentType,
 		&detail.SizeBytes, &detail.ChecksumSHA256, &detail.StoragePath, &detail.Status,
-		&docError, &detail.ParserVersion, &detail.ProcessedAt,
+		&metadataRaw, &docError, &detail.ParserVersion, &detail.ProcessedAt,
 		&detail.CreatedAt, &detail.UpdatedAt,
 		&detail.PageCount, &detail.ChunkCount, &detail.EmbeddingCount,
 	)
@@ -464,6 +471,12 @@ func (r *PostgresRepository) GetDocument(ctx context.Context, tenantID, document
 	if err != nil {
 		return DocumentDetail{}, fmt.Errorf("query document: %w", err)
 	}
+
+	docMetadata, err := unmarshalMetadata(metadataRaw)
+	if err != nil {
+		return DocumentDetail{}, fmt.Errorf("unmarshal document metadata: %w", err)
+	}
+	detail.Metadata = docMetadata
 
 	stages, err := queryDocumentStages(ctx, r.pool, tenantID, documentID, false)
 	if err != nil {
@@ -475,19 +488,34 @@ func (r *PostgresRepository) GetDocument(ctx context.Context, tenantID, document
 	return detail, nil
 }
 
-func (r *PostgresRepository) ListDocuments(ctx context.Context, tenantID uuid.UUID, limit int) ([]DocumentSummary, error) {
+func (r *PostgresRepository) ListDocuments(ctx context.Context, tenantID uuid.UUID, limit int, metadataFilter map[string]any) ([]DocumentSummary, error) {
 	if limit <= 0 {
 		return []DocumentSummary{}, nil
 	}
 
-	rows, err := r.pool.Query(ctx, `
-		SELECT id, tenant_id, original_filename, content_type, status, error_message, created_at, updated_at
+	query := `
+		SELECT id, tenant_id, original_filename, content_type, status, metadata, error_message, created_at, updated_at
 		FROM documents
 		WHERE tenant_id = $1
 		ORDER BY created_at DESC, id DESC
-		LIMIT $2`,
-		tenantID, limit,
-	)
+		LIMIT $2`
+	args := []any{tenantID, limit}
+
+	if len(metadataFilter) > 0 {
+		filterJSON, err := marshalMetadata(metadataFilter)
+		if err != nil {
+			return nil, fmt.Errorf("marshal metadata filter: %w", err)
+		}
+		query = `
+		SELECT id, tenant_id, original_filename, content_type, status, metadata, error_message, created_at, updated_at
+		FROM documents
+		WHERE tenant_id = $1 AND metadata @> $2::jsonb
+		ORDER BY created_at DESC, id DESC
+		LIMIT $3`
+		args = []any{tenantID, filterJSON, limit}
+	}
+
+	rows, err := r.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query documents: %w", err)
 	}
@@ -499,9 +527,15 @@ func (r *PostgresRepository) ListDocuments(ctx context.Context, tenantID uuid.UU
 	for rows.Next() {
 		var s DocumentSummary
 		var docError *string
-		if err := rows.Scan(&s.ID, &s.TenantID, &s.OriginalFilename, &s.ContentType, &s.Status, &docError, &s.CreatedAt, &s.UpdatedAt); err != nil {
+		var metadataRaw []byte
+		if err := rows.Scan(&s.ID, &s.TenantID, &s.OriginalFilename, &s.ContentType, &s.Status, &metadataRaw, &docError, &s.CreatedAt, &s.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan document: %w", err)
 		}
+		docMetadata, err := unmarshalMetadata(metadataRaw)
+		if err != nil {
+			return nil, fmt.Errorf("unmarshal document metadata: %w", err)
+		}
+		s.Metadata = docMetadata
 		summaries = append(summaries, s)
 		docIDs = append(docIDs, s.ID)
 		docErrors[s.ID] = docError
@@ -562,6 +596,30 @@ func (r *PostgresRepository) ListDocuments(ctx context.Context, tenantID uuid.UU
 	return summaries, nil
 }
 
+func (r *PostgresRepository) UpdateDocumentMetadata(ctx context.Context, tenantID, documentID uuid.UUID, metadata map[string]any) (DocumentDetail, error) {
+	metadataJSON, err := marshalMetadata(metadata)
+	if err != nil {
+		return DocumentDetail{}, fmt.Errorf("marshal document metadata: %w", err)
+	}
+
+	var updatedID uuid.UUID
+	err = r.pool.QueryRow(ctx, `
+		UPDATE documents
+		SET metadata = $1::jsonb, updated_at = NOW()
+		WHERE tenant_id = $2 AND id = $3
+		RETURNING id`,
+		metadataJSON, tenantID, documentID,
+	).Scan(&updatedID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return DocumentDetail{}, ErrDocumentNotFound
+	}
+	if err != nil {
+		return DocumentDetail{}, fmt.Errorf("update document metadata: %w", err)
+	}
+
+	return r.GetDocument(ctx, tenantID, documentID)
+}
+
 func (r *PostgresRepository) DeleteTerminalDocument(ctx context.Context, tenantID, documentID uuid.UUID) (string, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -620,9 +678,10 @@ func (r *PostgresRepository) RetryFailedDocument(ctx context.Context, tenantID, 
 
 	var detail DocumentDetail
 	var docError *string
+	var metadataRaw []byte
 	err = tx.QueryRow(ctx, `
 		SELECT id, tenant_id, original_filename, content_type, size_bytes,
-		       checksum_sha256, storage_path, status, error_message,
+		       checksum_sha256, storage_path, status, metadata, error_message,
 		       parser_version, processed_at, created_at, updated_at
 		FROM documents
 		WHERE id = $1 AND tenant_id = $2
@@ -630,13 +689,19 @@ func (r *PostgresRepository) RetryFailedDocument(ctx context.Context, tenantID, 
 	).Scan(
 		&detail.ID, &detail.TenantID, &detail.OriginalFilename, &detail.ContentType,
 		&detail.SizeBytes, &detail.ChecksumSHA256, &detail.StoragePath, &detail.Status,
-		&docError, &detail.ParserVersion, &detail.ProcessedAt, &detail.CreatedAt, &detail.UpdatedAt)
+		&metadataRaw, &docError, &detail.ParserVersion, &detail.ProcessedAt, &detail.CreatedAt, &detail.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return DocumentDetail{}, ErrDocumentNotFound
 	}
 	if err != nil {
 		return DocumentDetail{}, fmt.Errorf("lock document: %w", err)
 	}
+
+	docMetadata, err := unmarshalMetadata(metadataRaw)
+	if err != nil {
+		return DocumentDetail{}, fmt.Errorf("unmarshal document metadata: %w", err)
+	}
+	detail.Metadata = docMetadata
 
 	stages, err := queryDocumentStages(ctx, tx, tenantID, documentID, true)
 	if err != nil {
@@ -820,6 +885,27 @@ func (r *PostgresRepository) RetryFailedDocument(ctx context.Context, tenantID, 
 		return DocumentDetail{}, fmt.Errorf("commit retry document transaction: %w", err)
 	}
 	return detail, nil
+}
+
+func marshalMetadata(m map[string]any) ([]byte, error) {
+	if len(m) == 0 {
+		return []byte("{}"), nil
+	}
+	return json.Marshal(m)
+}
+
+func unmarshalMetadata(raw []byte) (map[string]any, error) {
+	if len(raw) == 0 {
+		return map[string]any{}, nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, err
+	}
+	if m == nil {
+		return map[string]any{}, nil
+	}
+	return m, nil
 }
 
 func assignTaskStage(stages *DocumentStages, taskType string, stage TaskStage) {

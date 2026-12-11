@@ -24,7 +24,7 @@ type Result struct {
 }
 
 type Searcher interface {
-	Search(context.Context, uuid.UUID, string, int, []uuid.UUID, *float64, string, bool) ([]Result, error)
+	Search(context.Context, uuid.UUID, string, int, []uuid.UUID, *float64, string, bool, map[string]any) ([]Result, error)
 }
 
 type SearchClient interface {

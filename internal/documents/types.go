@@ -7,14 +7,15 @@ type listDocumentsResponse struct {
 }
 
 type documentSummaryResponse struct {
-	ID             string  `json:"id"`
-	Filename       string  `json:"filename"`
-	ContentType    string  `json:"content_type"`
-	Status         string  `json:"status"`
-	PipelineStatus string  `json:"pipeline_status"`
-	ErrorMessage   *string `json:"error_message"`
-	CreatedAt      string  `json:"created_at"`
-	UpdatedAt      string  `json:"updated_at"`
+	ID             string         `json:"id"`
+	Filename       string         `json:"filename"`
+	ContentType    string         `json:"content_type"`
+	Status         string         `json:"status"`
+	PipelineStatus string         `json:"pipeline_status"`
+	Metadata       map[string]any `json:"metadata"`
+	ErrorMessage   *string        `json:"error_message"`
+	CreatedAt      string         `json:"created_at"`
+	UpdatedAt      string         `json:"updated_at"`
 }
 
 type documentDetailResponse struct {
@@ -25,6 +26,7 @@ type documentDetailResponse struct {
 	ChecksumSHA256 string                 `json:"checksum_sha256"`
 	Status         string                 `json:"status"`
 	PipelineStatus string                 `json:"pipeline_status"`
+	Metadata       map[string]any         `json:"metadata"`
 	PageCount      int                    `json:"page_count"`
 	ChunkCount     int                    `json:"chunk_count"`
 	EmbeddingCount int                    `json:"embedding_count"`
@@ -34,6 +36,10 @@ type documentDetailResponse struct {
 	UpdatedAt      string                 `json:"updated_at"`
 	ProcessedAt    *string                `json:"processed_at"`
 	Stages         documentStagesResponse `json:"stages"`
+}
+
+type updateDocumentMetadataRequest struct {
+	Metadata *map[string]any `json:"metadata"`
 }
 
 type documentStagesResponse struct {

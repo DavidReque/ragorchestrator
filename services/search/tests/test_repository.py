@@ -310,3 +310,53 @@ def test_hybrid_search_promotes_exact_lexical_match_and_respects_tenant_and_docu
     assert [(r.document_id, r.chunk_index) for r in thresholded] == [
         (search_fixture.document_orthogonal, 0),
     ]
+
+
+def test_search_and_hybrid_filter_by_metadata(repository, search_fixture):
+    with search_fixture.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE documents SET metadata = %s::jsonb WHERE id = %s",
+                ('{"department": "legal", "year": 2026}', search_fixture.document_main),
+            )
+            cur.execute(
+                "UPDATE documents SET metadata = %s::jsonb WHERE id = %s",
+                ('{"department": "finance", "year": 2026}', search_fixture.document_orthogonal),
+            )
+        conn.commit()
+
+    semantic = repository.search(
+        search_fixture.tenant_active,
+        query_vector(),
+        10,
+        MODEL,
+        VERSION,
+        metadata_filter={"department": "legal"},
+    )
+    assert {r.document_id for r in semantic} == {search_fixture.document_main}
+
+    hybrid = repository.search_hybrid(
+        search_fixture.tenant_active,
+        "chunk",
+        query_vector(),
+        10,
+        MODEL,
+        VERSION,
+        metadata_filter={"year": 2026},
+    )
+    assert {r.document_id for r in hybrid} == {
+        search_fixture.document_main,
+        search_fixture.document_orthogonal,
+    }
+
+    combined = repository.search_hybrid(
+        search_fixture.tenant_active,
+        "chunk",
+        query_vector(),
+        10,
+        MODEL,
+        VERSION,
+        document_ids=(search_fixture.document_orthogonal,),
+        metadata_filter={"department": "legal"},
+    )
+    assert combined == ()

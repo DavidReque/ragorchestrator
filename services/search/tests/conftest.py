@@ -24,6 +24,7 @@ BASE_MIGRATIONS = (
 SEARCH_MIGRATIONS = BASE_MIGRATIONS + (
     "000006_search.up.sql",
     "000010_hybrid_search.up.sql",
+    "000011_document_metadata.up.sql",
 )
 
 EMBEDDING_DIMENSIONS = 384
@@ -104,17 +105,30 @@ def insert_tenant(cursor, is_active: bool) -> UUID:
     return tenant_id
 
 
-def insert_document(cursor, tenant_id: UUID, filename: str) -> UUID:
+def insert_document(
+    cursor,
+    tenant_id: UUID,
+    filename: str,
+    metadata: dict | None = None,
+) -> UUID:
     document_id = uuid4()
+    import json
+
     cursor.execute(
         """
         INSERT INTO documents (
             id, tenant_id, original_filename, content_type, size_bytes,
-            storage_path, status
+            storage_path, status, metadata
         )
-        VALUES (%s, %s, %s, 'application/pdf', 1, %s, 'completed')
+        VALUES (%s, %s, %s, 'application/pdf', 1, %s, 'completed', %s::jsonb)
         """,
-        (document_id, tenant_id, filename, f"/uploads/{document_id}.pdf"),
+        (
+            document_id,
+            tenant_id,
+            filename,
+            f"/uploads/{document_id}.pdf",
+            json.dumps(metadata or {}),
+        ),
     )
     return document_id
 

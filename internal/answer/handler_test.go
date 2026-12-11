@@ -32,22 +32,23 @@ func (t *trackingReadCloser) Close() error {
 }
 
 type fakeAnswerer struct {
-	response    Response
-	err         error
-	calls       int
-	streamBody  *trackingReadCloser
-	streamErr   error
-	streamCalls int
-	tenantID    uuid.UUID
-	query       string
-	limit       int
-	documentIDs []uuid.UUID
-	minScore    *float64
-	mode        string
-	rerank      bool
+	response       Response
+	err            error
+	calls          int
+	streamBody     *trackingReadCloser
+	streamErr      error
+	streamCalls    int
+	tenantID       uuid.UUID
+	query          string
+	limit          int
+	documentIDs    []uuid.UUID
+	minScore       *float64
+	mode           string
+	rerank         bool
+	metadataFilter map[string]any
 }
 
-func (f *fakeAnswerer) Answer(_ context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID, minScore *float64, mode string, rerank bool) (Response, error) {
+func (f *fakeAnswerer) Answer(_ context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID, minScore *float64, mode string, rerank bool, metadataFilter map[string]any) (Response, error) {
 	f.calls++
 	f.tenantID = tenantID
 	f.query = query
@@ -56,10 +57,11 @@ func (f *fakeAnswerer) Answer(_ context.Context, tenantID uuid.UUID, query strin
 	f.minScore = minScore
 	f.mode = mode
 	f.rerank = rerank
+	f.metadataFilter = metadataFilter
 	return f.response, f.err
 }
 
-func (f *fakeAnswerer) AnswerStream(_ context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID, minScore *float64, mode string, rerank bool) (io.ReadCloser, error) {
+func (f *fakeAnswerer) AnswerStream(_ context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID, minScore *float64, mode string, rerank bool, metadataFilter map[string]any) (io.ReadCloser, error) {
 	f.streamCalls++
 	f.tenantID = tenantID
 	f.query = query
@@ -68,6 +70,7 @@ func (f *fakeAnswerer) AnswerStream(_ context.Context, tenantID uuid.UUID, query
 	f.minScore = minScore
 	f.mode = mode
 	f.rerank = rerank
+	f.metadataFilter = metadataFilter
 	if f.streamErr != nil {
 		return nil, f.streamErr
 	}
@@ -123,6 +126,7 @@ func TestAnswerReturnsGroundedResponseAndPassesArguments(t *testing.T) {
 	require.Nil(t, answerer.minScore)
 	require.Equal(t, query.ModeSemantic, answerer.mode)
 	require.False(t, answerer.rerank)
+	require.Nil(t, answerer.metadataFilter)
 }
 
 func TestAnswerAcceptsAndDeduplicatesDocumentIDs(t *testing.T) {
@@ -143,6 +147,46 @@ func TestAnswerAcceptsAndDeduplicatesDocumentIDs(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, responseNull.Code)
 	require.Nil(t, answererNull.documentIDs)
+}
+
+func TestAnswerAcceptsMetadataFilter(t *testing.T) {
+	docID := uuid.MustParse("22222222-2222-2222-2222-222222222222")
+	wantFilter := map[string]any{
+		"department": "legal",
+		"year":       float64(2026),
+		"active":     true,
+	}
+
+	t.Run("json response", func(t *testing.T) {
+		answerer := &fakeAnswerer{}
+		body := `{"query":"consulta","document_ids":["` + docID.String() + `"],"metadata_filter":{"department":"legal","year":2026,"active":true}}`
+		response := serveAnswer(answerer, newAnswerRequest(testTenantID, body))
+
+		require.Equal(t, http.StatusOK, response.Code)
+		require.Equal(t, 1, answerer.calls)
+		require.Equal(t, []uuid.UUID{docID}, answerer.documentIDs)
+		require.Equal(t, wantFilter, answerer.metadataFilter)
+	})
+
+	t.Run("streaming response", func(t *testing.T) {
+		answerer := &fakeAnswerer{}
+		body := `{"query":"consulta","stream":true,"metadata_filter":{"department":"legal","year":2026,"active":true}}`
+		response := serveAnswer(answerer, newAnswerRequest(testTenantID, body))
+
+		require.Equal(t, http.StatusOK, response.Code)
+		require.Equal(t, 1, answerer.streamCalls)
+		require.Equal(t, wantFilter, answerer.metadataFilter)
+	})
+
+	for _, nullBody := range []string{
+		`{"query":"consulta"}`,
+		`{"query":"consulta","metadata_filter":null}`,
+	} {
+		a := &fakeAnswerer{}
+		resp := serveAnswer(a, newAnswerRequest(testTenantID, nullBody))
+		require.Equal(t, http.StatusOK, resp.Code)
+		require.Nil(t, a.metadataFilter)
+	}
 }
 
 func TestAnswerRejectsUnauthenticatedContext(t *testing.T) {
@@ -276,6 +320,12 @@ func TestAnswerRejectsInvalidRequests(t *testing.T) {
 		{name: "invalid document_id uuid", body: `{"query":"consulta","document_ids":["not-a-uuid"]}`},
 		{name: "blank document_id", body: `{"query":"consulta","document_ids":["   "]}`},
 		{name: "over 50 document_ids", body: `{"query":"consulta","document_ids":[` + strings.Join(over50Identical, ",") + `]}`},
+		{name: "empty metadata_filter", body: `{"query":"consulta","metadata_filter":{}}`},
+		{name: "empty metadata_filter with stream", body: `{"query":"consulta","stream":true,"metadata_filter":{}}`},
+		{name: "null value in metadata_filter", body: `{"query":"consulta","metadata_filter":{"department":null}}`},
+		{name: "nested object in metadata_filter", body: `{"query":"consulta","metadata_filter":{"department":{"name":"legal"}}}`},
+		{name: "array in metadata_filter", body: `{"query":"consulta","metadata_filter":{"tags":["legal"]}}`},
+		{name: "non-object metadata_filter", body: `{"query":"consulta","metadata_filter":"legal"}`},
 		{name: "body over 16 KiB", body: `{"query":"` + strings.Repeat("a", 17*1024) + `"}`},
 	}
 

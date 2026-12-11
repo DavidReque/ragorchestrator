@@ -3,11 +3,13 @@ package upload
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/google/uuid"
 
 	"ragorchestrator/internal/auth"
 	"ragorchestrator/internal/httpjson"
+	"ragorchestrator/internal/metadata"
 	"ragorchestrator/internal/store"
 )
 
@@ -57,6 +59,12 @@ func handleUpload(w http.ResponseWriter, r *http.Request, service *Service) {
 		return
 	}
 
+	docMetadata, ok := parseUploadMetadata(r.MultipartForm.Value["metadata"])
+	if !ok {
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
+		return
+	}
+
 	file, header, err := r.FormFile("file")
 	if err != nil {
 		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
@@ -64,7 +72,7 @@ func handleUpload(w http.ResponseWriter, r *http.Request, service *Service) {
 	}
 	defer file.Close()
 
-	result, err := service.Upload(r.Context(), tenantID, file, header.Filename, header.Header.Get("Content-Type"))
+	result, err := service.Upload(r.Context(), tenantID, file, header.Filename, header.Header.Get("Content-Type"), docMetadata)
 	if err != nil {
 		// Handle duplicate document error specifically
 		if errors.Is(err, store.ErrDuplicateDocument) {
@@ -86,6 +94,24 @@ func handleUpload(w http.ResponseWriter, r *http.Request, service *Service) {
 		TaskID:     result.TaskID.String(),
 		Status:     result.Status,
 	})
+}
+
+// parseUploadMetadata parses the metadata from the upload request. It expects a single JSON string in the "metadata" form field. If the field is empty or not provided, it returns an empty map. If the field contains invalid JSON or multiple values, it returns an error.
+func parseUploadMetadata(values []string) (map[string]any, bool) {
+	if len(values) == 0 {
+		return map[string]any{}, true
+	}
+	if len(values) > 1 {
+		return nil, false
+	}
+	if strings.TrimSpace(values[0]) == "" {
+		return map[string]any{}, true
+	}
+	parsed, err := metadata.ParseJSON(values[0], true)
+	if err != nil {
+		return nil, false
+	}
+	return parsed, true
 }
 
 func uploadErrorResponse(err error) (int, string) {

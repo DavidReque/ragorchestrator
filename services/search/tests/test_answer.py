@@ -41,9 +41,19 @@ class FakeSearch:
         min_score=None,
         mode="semantic",
         rerank=False,
+        metadata_filter=None,
     ):
         self.calls.append(
-            (tenant_id, query, limit, document_ids, min_score, mode, rerank)
+            (
+                tenant_id,
+                query,
+                limit,
+                document_ids,
+                min_score,
+                mode,
+                rerank,
+                metadata_filter,
+            )
         )
         if self.error is not None:
             raise self.error
@@ -106,7 +116,7 @@ def test_answer_passes_tenant_query_and_min_of_limit_and_cap(requested, cap, exp
 
     service.answer(TENANT_ID, "consulta", requested)
 
-    assert search.calls == [(TENANT_ID, "consulta", expected, None, None, "semantic", False)]
+    assert search.calls == [(TENANT_ID, "consulta", expected, None, None, "semantic", False, None)]
 
 
 def test_answer_forwards_document_ids_to_search():
@@ -116,7 +126,7 @@ def test_answer_forwards_document_ids_to_search():
 
     service.answer(TENANT_ID, "consulta", 4, doc_ids)
 
-    assert search.calls == [(TENANT_ID, "consulta", 4, doc_ids, None, "semantic", False)]
+    assert search.calls == [(TENANT_ID, "consulta", 4, doc_ids, None, "semantic", False, None)]
 
 
 def test_answer_forwards_min_score_to_search():
@@ -126,7 +136,7 @@ def test_answer_forwards_min_score_to_search():
 
     service.answer(TENANT_ID, "consulta", 4, doc_ids, 0.8)
 
-    assert search.calls == [(TENANT_ID, "consulta", 4, doc_ids, 0.8, "semantic", False)]
+    assert search.calls == [(TENANT_ID, "consulta", 4, doc_ids, 0.8, "semantic", False, None)]
 
 
 def test_answer_returns_grounded_text_with_mapped_citations():
@@ -275,7 +285,7 @@ def test_answer_service_forwards_mode_and_skips_llm_when_hybrid_min_score_filter
     result = service.answer(TENANT_ID, "consulta", 4, None, 0.8, mode="hybrid")
 
     assert result == AnswerResult(answer=None, citations=())
-    assert search.calls == [(TENANT_ID, "consulta", 4, None, 0.8, "hybrid", False)]
+    assert search.calls == [(TENANT_ID, "consulta", 4, None, 0.8, "hybrid", False, None)]
     assert llm.system_prompts == []
     assert llm.user_prompts == []
 
@@ -287,7 +297,7 @@ def test_answer_service_forwards_rerank_to_search():
     result = service.answer(TENANT_ID, "consulta", 4, rerank=True)
 
     assert result.answer == "respuesta [1]"
-    assert search.calls == [(TENANT_ID, "consulta", 4, None, None, "semantic", True)]
+    assert search.calls == [(TENANT_ID, "consulta", 4, None, None, "semantic", True, None)]
 
 
 def _parse_sse_frames(frames):
@@ -452,5 +462,23 @@ def test_answer_stream_forwards_filters_mode_and_rerank_to_search():
     )
 
     assert search.calls == [
-        (TENANT_ID, "consulta", 3, doc_ids, 0.6, "hybrid", True)
+        (TENANT_ID, "consulta", 3, doc_ids, 0.6, "hybrid", True, None)
+    ]
+
+
+def test_answer_and_answer_stream_forward_metadata_filter():
+    metadata_filter = {"department": "legal", "year": 2026}
+    search = FakeSearch(results=(sample_result(),))
+    service = AnswerService(search, FakeLLM(stream_chunks=("ok [1]",)), 3)
+
+    service.answer(TENANT_ID, "consulta", 5, metadata_filter=metadata_filter)
+    list(
+        service.answer_stream(
+            TENANT_ID, "consulta", 5, metadata_filter=metadata_filter
+        )
+    )
+
+    assert search.calls == [
+        (TENANT_ID, "consulta", 3, None, None, "semantic", False, metadata_filter),
+        (TENANT_ID, "consulta", 3, None, None, "semantic", False, metadata_filter),
     ]

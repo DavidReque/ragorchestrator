@@ -56,7 +56,7 @@ func TestMain(m *testing.M) {
 }
 
 func ensureTestSchema(ctx context.Context) error {
-	var tenantsExists, outboxExists, pagesExists, chunksExists, embeddingsExists, embeddingsIndexExists, tenantAPIKeysExists, tenantRateLimitsExists, documentDedupIndexExists bool
+	var tenantsExists, outboxExists, pagesExists, chunksExists, embeddingsExists, embeddingsIndexExists, tenantAPIKeysExists, tenantRateLimitsExists, documentDedupIndexExists, documentMetadataExists bool
 	if err := testPool.QueryRow(ctx, `
 		SELECT
 			to_regclass('public.tenants') IS NOT NULL,
@@ -67,8 +67,15 @@ func ensureTestSchema(ctx context.Context) error {
 			to_regclass('public.document_embeddings_embedding_hnsw_idx') IS NOT NULL,
 			to_regclass('public.tenant_api_keys') IS NOT NULL,
 			to_regclass('public.tenant_rate_limits') IS NOT NULL,
-			to_regclass('public.documents_tenant_checksum_unique_idx') IS NOT NULL`).
-		Scan(&tenantsExists, &outboxExists, &pagesExists, &chunksExists, &embeddingsExists, &embeddingsIndexExists, &tenantAPIKeysExists, &tenantRateLimitsExists, &documentDedupIndexExists); err != nil {
+			to_regclass('public.documents_tenant_checksum_unique_idx') IS NOT NULL,
+			EXISTS (
+				SELECT 1
+				FROM information_schema.columns
+				WHERE table_schema = 'public'
+				  AND table_name = 'documents'
+				  AND column_name = 'metadata'
+			)`).
+		Scan(&tenantsExists, &outboxExists, &pagesExists, &chunksExists, &embeddingsExists, &embeddingsIndexExists, &tenantAPIKeysExists, &tenantRateLimitsExists, &documentDedupIndexExists, &documentMetadataExists); err != nil {
 		return err
 	}
 
@@ -153,6 +160,15 @@ func ensureTestSchema(ctx context.Context) error {
 		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000009_document_deduplication.up.sql"))
 		if err != nil {
 			return fmt.Errorf("read document deduplication migration: %w", err)
+		}
+		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
+			return err
+		}
+	}
+	if !documentMetadataExists {
+		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000011_document_metadata.up.sql"))
+		if err != nil {
+			return fmt.Errorf("read document metadata migration: %w", err)
 		}
 		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
 			return err
@@ -779,24 +795,24 @@ func TestGetAndListDocumentsAcrossPipelineStagesAndTenants(t *testing.T) {
 	otherEvent := newOutboxEvent(otherTask.ID)
 	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, otherDocument, otherTask, otherEvent))
 
-	summaries, err := repo.ListDocuments(ctx, tenantID, 10)
+	summaries, err := repo.ListDocuments(ctx, tenantID, 10, nil)
 	require.NoError(t, err)
 	require.Len(t, summaries, 1)
 	require.Equal(t, document.ID, summaries[0].ID)
 	require.Equal(t, PipelineStatusReady, summaries[0].PipelineStatus)
 	require.Nil(t, summaries[0].ErrorMessage)
 
-	summaries, err = repo.ListDocuments(ctx, otherTenantID, 10)
+	summaries, err = repo.ListDocuments(ctx, otherTenantID, 10, nil)
 	require.NoError(t, err)
 	require.Len(t, summaries, 1)
 	require.Equal(t, otherTenantID, summaries[0].TenantID)
 	require.Equal(t, PipelineStatusProcessing, summaries[0].PipelineStatus)
 
-	summaries, err = repo.ListDocuments(ctx, tenantID, 0)
+	summaries, err = repo.ListDocuments(ctx, tenantID, 0, nil)
 	require.NoError(t, err)
 	require.Empty(t, summaries)
 
-	emptySummaries, err := repo.ListDocuments(ctx, uuid.New(), 10)
+	emptySummaries, err := repo.ListDocuments(ctx, uuid.New(), 10, nil)
 	require.NoError(t, err)
 	require.Empty(t, emptySummaries)
 }
@@ -1209,4 +1225,66 @@ func TestCreateDocumentTaskAndOutboxAllowsMultipleEmptyChecksums(t *testing.T) {
 	doc2.ChecksumSHA256 = ""
 	task2 := newQueuedTask(tenantID, doc2.ID)
 	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, doc2, task2, newOutboxEvent(task2.ID)))
+}
+
+func TestPostgresRepositoryDocumentMetadata(t *testing.T) {
+	repo := newPostgresRepository(t)
+	ctx := context.Background()
+	tenantID := insertActiveTenant(t)
+	otherTenantID := insertActiveTenant(t)
+
+	doc1 := newPendingDocument(tenantID)
+	doc1.Metadata = map[string]any{
+		"department": "legal",
+		"year":       float64(2026),
+		"published":  true,
+	}
+	task1 := newQueuedTask(tenantID, doc1.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, doc1, task1, newOutboxEvent(task1.ID)))
+
+	doc2 := newPendingDocument(tenantID)
+	doc2.Metadata = map[string]any{
+		"department": "finance",
+		"year":       float64(2026),
+	}
+	task2 := newQueuedTask(tenantID, doc2.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, doc2, task2, newOutboxEvent(task2.ID)))
+
+	otherDoc := newPendingDocument(otherTenantID)
+	otherDoc.Metadata = map[string]any{
+		"department": "legal",
+		"year":       float64(2026),
+	}
+	otherTask := newQueuedTask(otherTenantID, otherDoc.ID)
+	require.NoError(t, repo.CreateDocumentTaskAndOutbox(ctx, otherDoc, otherTask, newOutboxEvent(otherTask.ID)))
+
+	detail, err := repo.GetDocument(ctx, tenantID, doc1.ID)
+	require.NoError(t, err)
+	require.Equal(t, doc1.Metadata, detail.Metadata)
+
+	filtered, err := repo.ListDocuments(ctx, tenantID, 10, map[string]any{"department": "legal"})
+	require.NoError(t, err)
+	require.Len(t, filtered, 1)
+	require.Equal(t, doc1.ID, filtered[0].ID)
+	require.Equal(t, doc1.Metadata, filtered[0].Metadata)
+
+	byYear, err := repo.ListDocuments(ctx, tenantID, 10, map[string]any{"year": float64(2026)})
+	require.NoError(t, err)
+	require.Len(t, byYear, 2)
+
+	_, err = repo.UpdateDocumentMetadata(ctx, otherTenantID, doc1.ID, map[string]any{"department": "hr"})
+	require.ErrorIs(t, err, ErrDocumentNotFound)
+
+	_, err = repo.UpdateDocumentMetadata(ctx, tenantID, uuid.New(), map[string]any{"department": "hr"})
+	require.ErrorIs(t, err, ErrDocumentNotFound)
+
+	updated, err := repo.UpdateDocumentMetadata(ctx, tenantID, doc1.ID, map[string]any{"department": "hr"})
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"department": "hr"}, updated.Metadata)
+	require.False(t, updated.UpdatedAt.Before(detail.UpdatedAt))
+
+	cleared, err := repo.UpdateDocumentMetadata(ctx, tenantID, doc1.ID, map[string]any{})
+	require.NoError(t, err)
+	require.NotNil(t, cleared.Metadata)
+	require.Empty(t, cleared.Metadata)
 }

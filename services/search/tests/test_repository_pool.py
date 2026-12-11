@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import json
 from uuid import uuid4
 
 import pytest
@@ -293,3 +294,68 @@ def test_search_hybrid_uses_single_pooled_connection_and_document_ids_filter():
     assert executed[1][1]["query_text"] == "error E-402"
     assert executed[1][1]["limit"] == expected_candidate_limit
     assert executed[1][1]["document_ids"] == list(doc_ids)
+
+
+def test_search_and_search_hybrid_apply_metadata_filter_sql_and_params():
+    executed = []
+
+    class _RecordingCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params=None):
+            executed.append((sql, params))
+
+        def fetchall(self):
+            return []
+
+    class _RecordingConnection:
+        def cursor(self):
+            return _RecordingCursor()
+
+        def close(self):
+            pass
+
+    repo = SearchRepository(pool=_FakePool(_RecordingConnection()))
+    tenant_id = uuid4()
+    doc_ids = (uuid4(),)
+    metadata_filter = {"department": "legal", "year": 2026}
+
+    repo.search(
+        tenant_id=tenant_id,
+        vector=(0.1, 0.2),
+        limit=5,
+        model_name="model",
+        embedder_version="v1",
+        metadata_filter=metadata_filter,
+    )
+    repo.search_hybrid(
+        tenant_id=tenant_id,
+        query_text="contrato",
+        vector=(0.1, 0.2),
+        limit=5,
+        model_name="model",
+        embedder_version="v1",
+        document_ids=doc_ids,
+        metadata_filter=metadata_filter,
+    )
+    repo.search(
+        tenant_id=tenant_id,
+        vector=(0.1, 0.2),
+        limit=5,
+        model_name="model",
+        embedder_version="v1",
+    )
+
+    assert len(executed) == 4
+    for sql_text, params in executed[:3]:
+        assert "AND d.metadata @> %(metadata_filter)s::jsonb" in sql_text
+        assert params["metadata_filter"] == json.dumps(metadata_filter)
+    assert "d.id = ANY(%(document_ids)s)" not in executed[0][0]
+    assert "d.id = ANY(%(document_ids)s)" in executed[1][0]
+    assert "d.id = ANY(%(document_ids)s)" in executed[2][0]
+    assert "metadata_filter" not in executed[3][0]
+    assert "metadata_filter" not in executed[3][1]

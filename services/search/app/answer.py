@@ -67,6 +67,7 @@ class AnswerService:
         min_score: float | None,
         mode: str,
         rerank: bool,
+        metadata_filter: dict[str, Any] | None,
     ) -> tuple[SearchResult, ...]:
         return self._search.search(
             tenant_id,
@@ -76,6 +77,7 @@ class AnswerService:
             min_score,
             mode,
             rerank,
+            metadata_filter,
         )
 
     def _observe_llm(self, outcome: str, started: float) -> None:
@@ -108,9 +110,17 @@ class AnswerService:
         min_score: float | None = None,
         mode: str = "semantic",
         rerank: bool = False,
+        metadata_filter: dict[str, Any] | None = None,
     ) -> AnswerResult:
         results = self._retrieve(
-            tenant_id, query, limit, document_ids, min_score, mode, rerank
+            tenant_id,
+            query,
+            limit,
+            document_ids,
+            min_score,
+            mode,
+            rerank,
+            metadata_filter,
         )
         if not results:
             return AnswerResult(answer=None, citations=())
@@ -133,9 +143,17 @@ class AnswerService:
         min_score: float | None = None,
         mode: str = "semantic",
         rerank: bool = False,
+        metadata_filter: dict[str, Any] | None = None,
     ) -> Iterator[str]:
         results = self._retrieve(
-            tenant_id, query, limit, document_ids, min_score, mode, rerank
+            tenant_id,
+            query,
+            limit,
+            document_ids,
+            min_score,
+            mode,
+            rerank,
+            metadata_filter,
         )
         if not results:
             return iter((_sse_event("done", {"answer": None, "citations": []}),))

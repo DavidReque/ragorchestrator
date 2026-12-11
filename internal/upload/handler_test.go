@@ -104,6 +104,21 @@ func multipartValueBody(t *testing.T, field, value string) (io.Reader, string) {
 	return &body, writer.FormDataContentType()
 }
 
+func multipartBodyWithMetadata(t *testing.T, filename, content string, metadataValues ...string) (io.Reader, string) {
+	t.Helper()
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", filename)
+	require.NoError(t, err)
+	_, err = io.WriteString(part, content)
+	require.NoError(t, err)
+	for _, val := range metadataValues {
+		require.NoError(t, writer.WriteField("metadata", val))
+	}
+	require.NoError(t, writer.Close())
+	return &body, writer.FormDataContentType()
+}
+
 func newUploadRequest(t *testing.T, body io.Reader, contentType string, tenantID uuid.UUID) *http.Request {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/upload", body)
@@ -264,4 +279,66 @@ func TestUploadReturnsConflictWithoutDocumentIDWhenMissing(t *testing.T) {
 	require.Equal(t, http.StatusConflict, response.Code)
 	requireJSONResponse(t, response)
 	require.JSONEq(t, `{"error":"duplicate_document"}`, response.Body.String())
+}
+
+func TestUploadHandlerWithValidMetadata(t *testing.T) {
+	service, repo := successfulHandlerService()
+	body, contentType := multipartBodyWithMetadata(t, "report.pdf", "%PDF-1.7\nbody", `{"department":"legal","year":2026}`)
+	req := newUploadRequest(t, body, contentType, testTenantID)
+	response := httptest.NewRecorder()
+
+	NewHandler(service).ServeHTTP(response, req)
+
+	require.Equal(t, http.StatusCreated, response.Code)
+	requireJSONResponse(t, response)
+	require.JSONEq(t, `{"document_id":"`+repo.createdDocument.ID.String()+`","task_id":"`+repo.createdTask.ID.String()+`","status":"queued"}`, response.Body.String())
+	require.Equal(t, map[string]any{
+		"department": "legal",
+		"year":       float64(2026),
+	}, repo.createdDocument.Metadata)
+}
+
+func TestUploadHandlerWithEmptyMetadataField(t *testing.T) {
+	for _, raw := range []string{"", "   "} {
+		service, repo := successfulHandlerService()
+		body, contentType := multipartBodyWithMetadata(t, "report.pdf", "%PDF-1.7\nbody", raw)
+		req := newUploadRequest(t, body, contentType, testTenantID)
+		response := httptest.NewRecorder()
+
+		NewHandler(service).ServeHTTP(response, req)
+
+		require.Equal(t, http.StatusCreated, response.Code)
+		require.NotNil(t, repo.createdDocument.Metadata)
+		require.Empty(t, repo.createdDocument.Metadata)
+	}
+}
+
+func TestUploadHandlerWithInvalidMetadataRejectsBeforeSaving(t *testing.T) {
+	cases := []struct {
+		name           string
+		metadataValues []string
+	}{
+		{name: "invalid JSON", metadataValues: []string{`{bad`}},
+		{name: "nested object", metadataValues: []string{`{"nested":{"a":1}}`}},
+		{name: "array value", metadataValues: []string{`{"tags":["a"]}`}},
+		{name: "non-object JSON", metadataValues: []string{`["a"]`}},
+		{name: "multiple metadata fields", metadataValues: []string{`{"a":1}`, `{"b":2}`}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			service, repo, fileStorage := handlerServiceWithErrors()
+			body, contentType := multipartBodyWithMetadata(t, "report.pdf", "%PDF-1.7\nbody", tc.metadataValues...)
+			req := newUploadRequest(t, body, contentType, testTenantID)
+			response := httptest.NewRecorder()
+
+			NewHandler(service).ServeHTTP(response, req)
+
+			require.Equal(t, http.StatusBadRequest, response.Code)
+			requireJSONResponse(t, response)
+			require.JSONEq(t, `{"error":"bad_request"}`, response.Body.String())
+			require.Zero(t, repo.tenantCalls)
+			require.Zero(t, fileStorage.saveCall)
+		})
+	}
 }

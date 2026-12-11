@@ -65,6 +65,7 @@ class FakeRepository:
         embedder_version,
         document_ids=None,
         min_score=None,
+        metadata_filter=None,
     ):
         self.search_calls.append(
             (
@@ -75,6 +76,7 @@ class FakeRepository:
                 embedder_version,
                 document_ids,
                 min_score,
+                metadata_filter,
             )
         )
         if self.search_error is not None:
@@ -91,6 +93,7 @@ class FakeRepository:
         embedder_version,
         document_ids=None,
         min_score=None,
+        metadata_filter=None,
     ):
         self.hybrid_calls.append(
             (
@@ -102,6 +105,7 @@ class FakeRepository:
                 embedder_version,
                 document_ids,
                 min_score,
+                metadata_filter,
             )
         )
         if self.search_error is not None:
@@ -1002,3 +1006,106 @@ def test_internal_search_rejects_stream_field():
 
     assert response.status_code == 400
     assert response.json() == {"error": "bad_request"}
+
+
+def test_internal_search_and_answer_accept_metadata_filter_and_null():
+    repository = FakeRepository()
+    client = client_for(
+        repository=repository,
+        chat_provider=FakeChatProvider(stream_chunks=("respuesta [1]",)),
+        settings=ANSWER_SETTINGS,
+    )
+    metadata_filter = {"department": "legal", "year": 2026, "ratio": 0.5, "active": True}
+
+    search_resp = client.post(
+        "/internal/search",
+        json={
+            "tenant_id": str(TENANT_ID),
+            "query": "consulta",
+            "metadata_filter": metadata_filter,
+        },
+    )
+    answer_resp = client.post(
+        "/internal/answer",
+        json={
+            "tenant_id": str(TENANT_ID),
+            "query": "consulta",
+            "metadata_filter": metadata_filter,
+        },
+    )
+    stream_resp = client.post(
+        "/internal/answer",
+        json={
+            "tenant_id": str(TENANT_ID),
+            "query": "consulta",
+            "metadata_filter": metadata_filter,
+            "stream": True,
+        },
+    )
+    null_resp = client.post(
+        "/internal/search",
+        json={"tenant_id": str(TENANT_ID), "query": "consulta", "metadata_filter": None},
+    )
+
+    assert search_resp.status_code == 200
+    assert answer_resp.status_code == 200
+    assert stream_resp.status_code == 200
+    assert null_resp.status_code == 200
+    assert repository.search_calls[0][7] == metadata_filter
+    assert repository.search_calls[1][7] == metadata_filter
+    assert repository.search_calls[2][7] == metadata_filter
+    assert repository.search_calls[3][7] is None
+
+
+@pytest.mark.parametrize(
+    "invalid_filter",
+    [
+        {},
+        "legal",
+        ["legal"],
+        {f"k_{i}": i for i in range(21)},
+        {"": "v"},
+        {"bad key": "v"},
+        {"a" * 65: "v"},
+        {"k": "a" * 257},
+        {"k": {"nested": 1}},
+        {"k": ["a"]},
+        {"k": None},
+        {f"key_{i:02d}": "a" * 256 for i in range(18)},
+    ],
+)
+def test_internal_endpoints_reject_invalid_metadata_filter(invalid_filter):
+    client = client_for(
+        chat_provider=FakeChatProvider(),
+        settings=ANSWER_SETTINGS,
+    )
+
+    for path in ("/internal/search", "/internal/answer"):
+        resp = client.post(
+            path,
+            json={
+                "tenant_id": str(TENANT_ID),
+                "query": "consulta",
+                "metadata_filter": invalid_filter,
+            },
+        )
+        assert resp.status_code == 400
+        assert resp.json() == {"error": "bad_request"}
+
+
+def test_internal_endpoints_reject_non_finite_metadata_filter():
+    client = client_for(
+        chat_provider=FakeChatProvider(),
+        settings=ANSWER_SETTINGS,
+    )
+    for bad_json in (
+        '{"tenant_id":"' + str(TENANT_ID) + '","query":"consulta","metadata_filter":{"x":NaN}}',
+        '{"tenant_id":"' + str(TENANT_ID) + '","query":"consulta","metadata_filter":{"x":Infinity}}',
+    ):
+        resp = client.post(
+            "/internal/search",
+            content=bad_json,
+            headers={"Content-Type": "application/json"},
+        )
+        assert resp.status_code == 400
+        assert resp.json() == {"error": "bad_request"}

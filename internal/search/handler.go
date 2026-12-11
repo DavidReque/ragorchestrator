@@ -7,6 +7,7 @@ import (
 
 	"ragorchestrator/internal/auth"
 	"ragorchestrator/internal/httpjson"
+	"ragorchestrator/internal/metadata"
 	"ragorchestrator/internal/query"
 )
 
@@ -63,8 +64,13 @@ func handleSearch(w http.ResponseWriter, r *http.Request, searcher Searcher) {
 		return
 	}
 	rerank := query.ParseRerank(request.Rerank)
+	metadataFilter, err := metadata.ValidateFilter(request.MetadataFilter)
+	if err != nil {
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
+		return
+	}
 
-	results, err := searcher.Search(r.Context(), tenantID, q, limit, documentIDs, minScore, mode, rerank)
+	results, err := searcher.Search(r.Context(), tenantID, q, limit, documentIDs, minScore, mode, rerank, metadataFilter)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrInvalidQuery):

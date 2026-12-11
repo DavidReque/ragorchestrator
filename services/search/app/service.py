@@ -1,5 +1,6 @@
 from dataclasses import replace
 import time
+from typing import Any
 from uuid import UUID
 
 from .config import DEFAULT_RERANK_MAX_CANDIDATES, EmbeddingConfig
@@ -50,6 +51,7 @@ class SearchService:
         min_score: float | None = None,
         mode: str = "semantic",
         rerank: bool = False,
+        metadata_filter: dict[str, Any] | None = None,
     ) -> tuple[SearchResult, ...]:
         if rerank and self._reranker is None:
             raise RerankerUnavailableError("reranker is not configured")
@@ -58,12 +60,26 @@ class SearchService:
         vector = self._provider.embed_query(query)
         if not rerank:
             return self._retrieve(
-                tenant_id, query, vector, limit, document_ids, min_score, mode
+                tenant_id,
+                query,
+                vector,
+                limit,
+                document_ids,
+                min_score,
+                mode,
+                metadata_filter,
             )
         candidate_limit = _rerank_candidate_limit(limit, self._rerank_max_candidates)
         # Defer min_score until after reranking because cross-encoder scores replace stage-1 scores.
         candidates = self._retrieve(
-            tenant_id, query, vector, candidate_limit, document_ids, None, mode
+            tenant_id,
+            query,
+            vector,
+            candidate_limit,
+            document_ids,
+            None,
+            mode,
+            metadata_filter,
         )
         return self._rerank(query, candidates, limit, min_score)
 
@@ -76,6 +92,7 @@ class SearchService:
         document_ids: tuple[UUID, ...] | None,
         min_score: float | None,
         mode: str,
+        metadata_filter: dict[str, Any] | None,
     ) -> tuple[SearchResult, ...]:
         if mode == "hybrid":
             return self._repository.search_hybrid(
@@ -87,6 +104,7 @@ class SearchService:
                 self._embedding.version,
                 document_ids,
                 min_score,
+                metadata_filter,
             )
         return self._repository.search(
             tenant_id,
@@ -96,6 +114,7 @@ class SearchService:
             self._embedding.version,
             document_ids,
             min_score,
+            metadata_filter,
         )
 
     def _rerank(

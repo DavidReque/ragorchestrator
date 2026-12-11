@@ -112,7 +112,7 @@ func newSuccessfulFakes() (*fakeRepository, *fakeStorage) {
 
 func upload(t *testing.T, service *Service, tenantID uuid.UUID) (UploadResult, error) {
 	t.Helper()
-	return service.Upload(context.Background(), tenantID, strings.NewReader("%PDF-1.7\nbody"), "report.pdf", "application/pdf")
+	return service.Upload(context.Background(), tenantID, strings.NewReader("%PDF-1.7\nbody"), "report.pdf", "application/pdf", nil)
 }
 
 func TestUploadPersistsQueuedTaskAndOutbox(t *testing.T) {
@@ -257,7 +257,7 @@ func TestUploadReconcilesFileCleanupAfterRequestCancellation(t *testing.T) {
 	fileStorage.afterSave = cancel
 	service := NewService(repo, fileStorage)
 
-	_, err := service.Upload(ctx, uuid.New(), strings.NewReader("%PDF-1.7\nbody"), "report.pdf", "application/pdf")
+	_, err := service.Upload(ctx, uuid.New(), strings.NewReader("%PDF-1.7\nbody"), "report.pdf", "application/pdf", nil)
 	require.ErrorIs(t, err, ErrPersistence)
 	require.True(t, fileStorage.DeleteCalled)
 	require.NoError(t, fileStorage.DeleteContextErr)
@@ -293,4 +293,19 @@ func TestUploadReturnsDuplicateDocumentWhenExistingIDMissing(t *testing.T) {
 	require.ErrorAs(t, err, &dupErr)
 	require.Equal(t, uuid.Nil, dupErr.DocumentID)
 	require.True(t, fileStorage.DeleteCalled)
+}
+
+func TestUploadServiceStoresMetadata(t *testing.T) {
+	repo, fileStorage := newSuccessfulFakes()
+	service := NewService(repo, fileStorage)
+	tenantID := uuid.New()
+	docMetadata := map[string]any{
+		"department": "legal",
+		"year":       2026,
+	}
+
+	result, err := service.Upload(context.Background(), tenantID, strings.NewReader("%PDF-1.7\nbody"), "report.pdf", "application/pdf", docMetadata)
+	require.NoError(t, err)
+	require.Equal(t, store.TaskStatusQueued, result.Status)
+	require.Equal(t, docMetadata, repo.Document.Metadata)
 }

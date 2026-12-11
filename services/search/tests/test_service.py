@@ -39,6 +39,7 @@ class FakeRepository:
         embedder_version,
         document_ids=None,
         min_score=None,
+        metadata_filter=None,
     ):
         self.events.append("search")
         self.search_calls.append(
@@ -50,6 +51,7 @@ class FakeRepository:
                 embedder_version,
                 document_ids,
                 min_score,
+                metadata_filter,
             )
         )
         if self.error is not None:
@@ -66,6 +68,7 @@ class FakeRepository:
         embedder_version,
         document_ids=None,
         min_score=None,
+        metadata_filter=None,
     ):
         self.events.append("search_hybrid")
         self.hybrid_calls.append(
@@ -78,6 +81,7 @@ class FakeRepository:
                 embedder_version,
                 document_ids,
                 min_score,
+                metadata_filter,
             )
         )
         if self.error is not None:
@@ -175,6 +179,7 @@ def test_valid_query_is_embedded_before_searching_with_configured_model():
             "sentence-transformers-v1",
             None,
             None,
+            None,
         )
     ]
     assert results == repository.results
@@ -199,6 +204,7 @@ def test_search_forwards_document_ids_to_repository():
             "sentence-transformers-v1",
             doc_ids,
             None,
+            None,
         )
     ]
 
@@ -222,6 +228,7 @@ def test_search_forwards_min_score_to_repository():
             "sentence-transformers-v1",
             doc_ids,
             0.75,
+            None,
         )
     ]
 
@@ -279,6 +286,7 @@ def test_search_service_routes_hybrid_mode_to_search_hybrid():
             "sentence-transformers-v1",
             doc_ids,
             0.4,
+            None,
         )
     ]
 
@@ -354,6 +362,7 @@ def test_rerank_expands_candidates_reorders_breaks_ties_slices_and_filters_min_s
                 "sentence-transformers-v1",
                 doc_ids,
                 None,
+                None,
             )
         ]
     else:
@@ -365,6 +374,7 @@ def test_rerank_expands_candidates_reorders_breaks_ties_slices_and_filters_min_s
                 "sentence-transformers/all-MiniLM-L6-v2",
                 "sentence-transformers-v1",
                 doc_ids,
+                None,
                 None,
             )
         ]
@@ -420,3 +430,26 @@ def test_rerank_error_records_metric_and_propagates():
     rendered = metrics.render()
     assert 'rag_search_rerank_requests_total{outcome="error"} 1' in rendered
     assert "rag_search_rerank_duration_seconds_count 1" in rendered
+
+
+@pytest.mark.parametrize("mode", ["semantic", "hybrid"])
+@pytest.mark.parametrize("rerank", [False, True])
+def test_search_forwards_metadata_filter_in_semantic_hybrid_and_rerank(mode, rerank):
+    tenant_id = uuid4()
+    metadata_filter = {"department": "legal", "year": 2026}
+    repository = FakeRepository(results=(sample_result(),))
+    reranker = FakeReranker(scores=(0.9,)) if rerank else None
+    service = SearchService(repository, FakeProvider(), CONFIG, reranker=reranker)
+
+    service.search(
+        tenant_id,
+        "consulta",
+        limit=5,
+        mode=mode,
+        rerank=rerank,
+        metadata_filter=metadata_filter,
+    )
+
+    calls = repository.hybrid_calls if mode == "hybrid" else repository.search_calls
+    assert len(calls) == 1
+    assert calls[0][-1] == metadata_filter

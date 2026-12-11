@@ -8,6 +8,7 @@ import (
 
 	"ragorchestrator/internal/auth"
 	"ragorchestrator/internal/httpjson"
+	"ragorchestrator/internal/metadata"
 	"ragorchestrator/internal/query"
 )
 
@@ -65,8 +66,13 @@ func handleAnswer(w http.ResponseWriter, r *http.Request, answerer Answerer) {
 		return
 	}
 	rerank := query.ParseRerank(request.Rerank)
+	metadataFilter, err := metadata.ValidateFilter(request.MetadataFilter)
+	if err != nil {
+		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
+		return
+	}
 	if request.Stream != nil && *request.Stream {
-		stream, err := answerer.AnswerStream(r.Context(), tenantID, q, limit, documentIDs, minScore, mode, rerank)
+		stream, err := answerer.AnswerStream(r.Context(), tenantID, q, limit, documentIDs, minScore, mode, rerank, metadataFilter)
 		if err != nil {
 			writeAnswerError(w, err)
 			return
@@ -77,7 +83,7 @@ func handleAnswer(w http.ResponseWriter, r *http.Request, answerer Answerer) {
 		return
 	}
 
-	result, err := answerer.Answer(r.Context(), tenantID, q, limit, documentIDs, minScore, mode, rerank)
+	result, err := answerer.Answer(r.Context(), tenantID, q, limit, documentIDs, minScore, mode, rerank, metadataFilter)
 	if err != nil {
 		writeAnswerError(w, err)
 		return

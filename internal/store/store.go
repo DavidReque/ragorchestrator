@@ -114,6 +114,7 @@ type Document struct {
 	SizeBytes                                  int64  // Size of the document in bytes
 	ChecksumSHA256                             string // SHA256 checksum of the document content
 	Status                                     string
+	Metadata                                   map[string]any
 }
 
 type Task struct {
@@ -198,6 +199,7 @@ type DocumentSummary struct {
 	ContentType      string
 	Status           string
 	PipelineStatus   string
+	Metadata         map[string]any
 	ErrorMessage     *string
 	CreatedAt        time.Time
 	UpdatedAt        time.Time
@@ -214,6 +216,7 @@ type DocumentDetail struct {
 	StoragePath      string
 	Status           string
 	PipelineStatus   string
+	Metadata         map[string]any
 	ErrorMessage     *string
 	ParserVersion    *string
 	PageCount        int
@@ -258,7 +261,8 @@ type OutboxRepository interface {
 // DocumentRepository provides read and terminal-lifecycle operations for documents.
 type DocumentRepository interface {
 	GetDocument(ctx context.Context, tenantID, documentID uuid.UUID) (DocumentDetail, error)
-	ListDocuments(ctx context.Context, tenantID uuid.UUID, limit int) ([]DocumentSummary, error)
+	ListDocuments(ctx context.Context, tenantID uuid.UUID, limit int, metadataFilter map[string]any) ([]DocumentSummary, error)
+	UpdateDocumentMetadata(ctx context.Context, tenantID, documentID uuid.UUID, metadata map[string]any) (DocumentDetail, error)
 	DeleteTerminalDocument(ctx context.Context, tenantID, documentID uuid.UUID) (string, error)
 	RetryFailedDocument(ctx context.Context, tenantID, documentID uuid.UUID) (DocumentDetail, error)
 }

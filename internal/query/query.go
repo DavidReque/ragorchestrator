@@ -24,24 +24,26 @@ var ErrInvalidHTTPURL = errors.New("must be an absolute HTTP(S) URL")
 
 // Request represents the shared JSON body accepted by public search and answer handlers.
 type Request struct {
-	Query       string    `json:"query"`
-	Limit       *int      `json:"limit"`
-	DocumentIDs *[]string `json:"document_ids"`
-	MinScore    *float64  `json:"min_score"`
-	Mode        *string   `json:"mode"`
-	Rerank      *bool     `json:"rerank"`
+	Query          string          `json:"query"`
+	Limit          *int            `json:"limit"`
+	DocumentIDs    *[]string       `json:"document_ids"`
+	MinScore       *float64        `json:"min_score"`
+	Mode           *string         `json:"mode"`
+	Rerank         *bool           `json:"rerank"`
+	MetadataFilter *map[string]any `json:"metadata_filter"`
 }
 
 // InternalRequest represents the shared JSON payload sent to internal search and answer endpoints.
 type InternalRequest struct {
-	TenantID    uuid.UUID   `json:"tenant_id"`
-	Query       string      `json:"query"`
-	Limit       int         `json:"limit"`
-	DocumentIDs []uuid.UUID `json:"document_ids,omitempty"`
-	MinScore    *float64    `json:"min_score,omitempty"`
-	Mode        string      `json:"mode,omitempty"`
-	Rerank      bool        `json:"rerank,omitempty"`
-	Stream      bool        `json:"stream,omitempty"`
+	TenantID       uuid.UUID      `json:"tenant_id"`
+	Query          string         `json:"query"`
+	Limit          int            `json:"limit"`
+	DocumentIDs    []uuid.UUID    `json:"document_ids,omitempty"`
+	MinScore       *float64       `json:"min_score,omitempty"`
+	Mode           string         `json:"mode,omitempty"`
+	Rerank         bool           `json:"rerank,omitempty"`
+	MetadataFilter map[string]any `json:"metadata_filter,omitempty"`
+	Stream         bool           `json:"stream,omitempty"`
 }
 
 // ParseDocumentIDs parses and deduplicates a slice of UUID strings, preserving order.

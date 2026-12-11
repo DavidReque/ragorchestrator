@@ -23,20 +23,29 @@ import (
 var testTenantID = uuid.MustParse("11111111-1111-1111-1111-111111111111")
 
 type fakeDocumentRepository struct {
-	listDocumentsFunc      func(ctx context.Context, tenantID uuid.UUID, limit int) ([]store.DocumentSummary, error)
-	getDocumentFunc        func(ctx context.Context, tenantID, documentID uuid.UUID) (store.DocumentDetail, error)
-	deleteTerminalDocument func(ctx context.Context, tenantID, documentID uuid.UUID) (string, error)
-	retryFailedDocument    func(ctx context.Context, tenantID, documentID uuid.UUID) (store.DocumentDetail, error)
+	listDocumentsFunc          func(ctx context.Context, tenantID uuid.UUID, limit int, metadataFilter map[string]any) ([]store.DocumentSummary, error)
+	getDocumentFunc            func(ctx context.Context, tenantID, documentID uuid.UUID) (store.DocumentDetail, error)
+	updateDocumentMetadataFunc func(ctx context.Context, tenantID, documentID uuid.UUID, metadata map[string]any) (store.DocumentDetail, error)
+	deleteTerminalDocument     func(ctx context.Context, tenantID, documentID uuid.UUID) (string, error)
+	retryFailedDocument        func(ctx context.Context, tenantID, documentID uuid.UUID) (store.DocumentDetail, error)
 
 	listCalls   []listCall
 	getCalls    []getCall
+	updateCalls []updateCall
 	deleteCalls []deleteCall
 	retryCalls  []getCall
 }
 
 type listCall struct {
-	tenantID uuid.UUID
-	limit    int
+	tenantID       uuid.UUID
+	limit          int
+	metadataFilter map[string]any
+}
+
+type updateCall struct {
+	tenantID   uuid.UUID
+	documentID uuid.UUID
+	metadata   map[string]any
 }
 
 type getCall struct {
@@ -51,10 +60,10 @@ type deleteCall struct {
 
 var _ store.DocumentRepository = (*fakeDocumentRepository)(nil)
 
-func (r *fakeDocumentRepository) ListDocuments(ctx context.Context, tenantID uuid.UUID, limit int) ([]store.DocumentSummary, error) {
-	r.listCalls = append(r.listCalls, listCall{tenantID: tenantID, limit: limit})
+func (r *fakeDocumentRepository) ListDocuments(ctx context.Context, tenantID uuid.UUID, limit int, metadataFilter map[string]any) ([]store.DocumentSummary, error) {
+	r.listCalls = append(r.listCalls, listCall{tenantID: tenantID, limit: limit, metadataFilter: metadataFilter})
 	if r.listDocumentsFunc != nil {
-		return r.listDocumentsFunc(ctx, tenantID, limit)
+		return r.listDocumentsFunc(ctx, tenantID, limit, metadataFilter)
 	}
 	return nil, nil
 }
@@ -63,6 +72,14 @@ func (r *fakeDocumentRepository) GetDocument(ctx context.Context, tenantID, docu
 	r.getCalls = append(r.getCalls, getCall{tenantID: tenantID, documentID: documentID})
 	if r.getDocumentFunc != nil {
 		return r.getDocumentFunc(ctx, tenantID, documentID)
+	}
+	return store.DocumentDetail{}, nil
+}
+
+func (r *fakeDocumentRepository) UpdateDocumentMetadata(ctx context.Context, tenantID, documentID uuid.UUID, metadata map[string]any) (store.DocumentDetail, error) {
+	r.updateCalls = append(r.updateCalls, updateCall{tenantID: tenantID, documentID: documentID, metadata: metadata})
+	if r.updateDocumentMetadataFunc != nil {
+		return r.updateDocumentMetadataFunc(ctx, tenantID, documentID, metadata)
 	}
 	return store.DocumentDetail{}, nil
 }
@@ -101,7 +118,19 @@ func (s *fakeStorage) Delete(_ context.Context, path string) error {
 
 func newDocumentsRequest(t *testing.T, method, target string, tenantID uuid.UUID) *http.Request {
 	t.Helper()
-	req := httptest.NewRequest(method, target, nil)
+	return newDocumentsRequestWithBody(t, method, target, "", tenantID)
+}
+
+func newDocumentsRequestWithBody(t *testing.T, method, target, body string, tenantID uuid.UUID) *http.Request {
+	t.Helper()
+	var bodyReader io.Reader
+	if body != "" {
+		bodyReader = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, target, bodyReader)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if tenantID != uuid.Nil {
 		req = req.WithContext(auth.WithTenantID(req.Context(), tenantID))
 	}
@@ -123,6 +152,7 @@ func TestDocumentsHandlerRejectsUnauthenticatedRequests(t *testing.T) {
 	}{
 		{name: "list documents", method: http.MethodGet, target: "/documents"},
 		{name: "get document", method: http.MethodGet, target: "/documents/" + uuid.NewString()},
+		{name: "patch document", method: http.MethodPatch, target: "/documents/" + uuid.NewString()},
 		{name: "delete document", method: http.MethodDelete, target: "/documents/" + uuid.NewString()},
 		{name: "retry document", method: http.MethodPost, target: "/documents/" + uuid.NewString() + "/retry"},
 	}
@@ -143,7 +173,7 @@ func TestDocumentsHandlerRejectsUnauthenticatedRequests(t *testing.T) {
 
 func TestListDocumentsUsesDefaultLimitAndReturnsDocuments(t *testing.T) {
 	repo := &fakeDocumentRepository{
-		listDocumentsFunc: func(_ context.Context, _ uuid.UUID, limit int) ([]store.DocumentSummary, error) {
+		listDocumentsFunc: func(_ context.Context, _ uuid.UUID, limit int, _ map[string]any) ([]store.DocumentSummary, error) {
 			return []store.DocumentSummary{
 				{ID: uuid.MustParse("22222222-2222-2222-2222-222222222222"), OriginalFilename: "a.pdf", PipelineStatus: store.PipelineStatusReady},
 			}, nil
@@ -157,14 +187,15 @@ func TestListDocumentsUsesDefaultLimitAndReturnsDocuments(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, response.Code)
 	requireJSONResponse(t, response)
-	require.JSONEq(t, `{"documents":[{"id":"22222222-2222-2222-2222-222222222222","filename":"a.pdf","content_type":"","status":"","pipeline_status":"ready","error_message":null,"created_at":"0001-01-01T00:00:00Z","updated_at":"0001-01-01T00:00:00Z"}]}`, response.Body.String())
+	require.JSONEq(t, `{"documents":[{"id":"22222222-2222-2222-2222-222222222222","filename":"a.pdf","content_type":"","status":"","pipeline_status":"ready","metadata":{},"error_message":null,"created_at":"0001-01-01T00:00:00Z","updated_at":"0001-01-01T00:00:00Z"}]}`, response.Body.String())
 	require.Len(t, repo.listCalls, 1)
 	require.Equal(t, 20, repo.listCalls[0].limit)
+	require.Nil(t, repo.listCalls[0].metadataFilter)
 }
 
 func TestListDocumentsReturnsEmptyArray(t *testing.T) {
 	repo := &fakeDocumentRepository{
-		listDocumentsFunc: func(_ context.Context, _ uuid.UUID, _ int) ([]store.DocumentSummary, error) {
+		listDocumentsFunc: func(_ context.Context, _ uuid.UUID, _ int, _ map[string]any) ([]store.DocumentSummary, error) {
 			return []store.DocumentSummary{}, nil
 		},
 	}
@@ -231,7 +262,7 @@ func TestListDocumentsRejectsInvalidQueryStrings(t *testing.T) {
 
 func TestListDocumentsReturnsServiceUnavailableOnRepositoryError(t *testing.T) {
 	repo := &fakeDocumentRepository{
-		listDocumentsFunc: func(_ context.Context, _ uuid.UUID, _ int) ([]store.DocumentSummary, error) {
+		listDocumentsFunc: func(_ context.Context, _ uuid.UUID, _ int, _ map[string]any) ([]store.DocumentSummary, error) {
 			return nil, errors.New("database down")
 		},
 	}
@@ -367,6 +398,209 @@ func TestGetDocumentReturnsDetail(t *testing.T) {
 	require.Contains(t, body, `"attempts":1`)
 	require.Contains(t, body, `"updated_at":"2026-02-03T04:05:06Z"`)
 	require.NotContains(t, body, `"storage_path"`)
+}
+
+func TestListDocumentsReturnsMetadataAndFiltersByMetadataParam(t *testing.T) {
+	repo := &fakeDocumentRepository{
+		listDocumentsFunc: func(_ context.Context, _ uuid.UUID, limit int, metadataFilter map[string]any) ([]store.DocumentSummary, error) {
+			require.Equal(t, 20, limit)
+			require.Equal(t, map[string]any{"department": "legal"}, metadataFilter)
+			return []store.DocumentSummary{
+				{
+					ID:               uuid.MustParse("22222222-2222-2222-2222-222222222222"),
+					OriginalFilename: "a.pdf",
+					PipelineStatus:   store.PipelineStatusReady,
+					Metadata:         map[string]any{"department": "legal"},
+				},
+				{
+					ID:               uuid.MustParse("33333333-3333-3333-3333-333333333333"),
+					OriginalFilename: "b.pdf",
+					PipelineStatus:   store.PipelineStatusReady,
+				},
+			}, nil
+		},
+	}
+	handler := NewHandler(repo, &fakeStorage{})
+	req := newDocumentsRequest(t, http.MethodGet, `/documents?metadata=%7B%22department%22%3A%22legal%22%7D`, testTenantID)
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, req)
+
+	require.Equal(t, http.StatusOK, response.Code)
+	requireJSONResponse(t, response)
+	require.JSONEq(t, `{"documents":[{"id":"22222222-2222-2222-2222-222222222222","filename":"a.pdf","content_type":"","status":"","pipeline_status":"ready","metadata":{"department":"legal"},"error_message":null,"created_at":"0001-01-01T00:00:00Z","updated_at":"0001-01-01T00:00:00Z"},{"id":"33333333-3333-3333-3333-333333333333","filename":"b.pdf","content_type":"","status":"","pipeline_status":"ready","metadata":{},"error_message":null,"created_at":"0001-01-01T00:00:00Z","updated_at":"0001-01-01T00:00:00Z"}]}`, response.Body.String())
+}
+
+func TestListDocumentsRejectsInvalidMetadataQueryParam(t *testing.T) {
+	targets := []string{
+		`/documents?metadata=%7B%7D`,
+		`/documents?metadata=not-json`,
+		`/documents?metadata=%7B%22a%22%3A1%7D&metadata=%7B%22b%22%3A2%7D`,
+		`/documents?unknown=1`,
+	}
+
+	for _, target := range targets {
+		t.Run(target, func(t *testing.T) {
+			repo := &fakeDocumentRepository{}
+			handler := NewHandler(repo, &fakeStorage{})
+			req := newDocumentsRequest(t, http.MethodGet, target, testTenantID)
+			response := httptest.NewRecorder()
+
+			handler.ServeHTTP(response, req)
+
+			require.Equal(t, http.StatusBadRequest, response.Code)
+			requireJSONResponse(t, response)
+			require.JSONEq(t, `{"error":"bad_request"}`, response.Body.String())
+			require.Empty(t, repo.listCalls)
+		})
+	}
+}
+
+func TestGetDocumentReturnsMetadata(t *testing.T) {
+	docID := uuid.MustParse("44444444-4444-4444-4444-444444444444")
+	repo := &fakeDocumentRepository{
+		getDocumentFunc: func(_ context.Context, tenantID, documentID uuid.UUID) (store.DocumentDetail, error) {
+			return store.DocumentDetail{
+				ID:             docID,
+				TenantID:       tenantID,
+				Status:         store.DocumentStatusCompleted,
+				PipelineStatus: store.PipelineStatusReady,
+				Metadata:       map[string]any{"department": "legal", "year": float64(2026)},
+			}, nil
+		},
+	}
+	handler := NewHandler(repo, &fakeStorage{})
+	req := newDocumentsRequest(t, http.MethodGet, "/documents/"+docID.String(), testTenantID)
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, req)
+
+	require.Equal(t, http.StatusOK, response.Code)
+	requireJSONResponse(t, response)
+	require.Contains(t, response.Body.String(), `"metadata":{"department":"legal","year":2026}`)
+}
+
+func TestPatchDocumentMetadataSuccess(t *testing.T) {
+	docID := uuid.MustParse("44444444-4444-4444-4444-444444444444")
+
+	t.Run("updates metadata while processing", func(t *testing.T) {
+		repo := &fakeDocumentRepository{
+			updateDocumentMetadataFunc: func(_ context.Context, tenantID, documentID uuid.UUID, docMetadata map[string]any) (store.DocumentDetail, error) {
+				require.Equal(t, testTenantID, tenantID)
+				require.Equal(t, docID, documentID)
+				require.Equal(t, map[string]any{"env": "prod"}, docMetadata)
+				return store.DocumentDetail{
+					ID:             docID,
+					TenantID:       tenantID,
+					Status:         store.DocumentStatusPending,
+					PipelineStatus: store.PipelineStatusProcessing,
+					Metadata:       docMetadata,
+				}, nil
+			},
+		}
+		handler := NewHandler(repo, &fakeStorage{})
+		req := newDocumentsRequestWithBody(t, http.MethodPatch, "/documents/"+docID.String(), `{"metadata":{"env":"prod"}}`, testTenantID)
+		response := httptest.NewRecorder()
+
+		handler.ServeHTTP(response, req)
+
+		require.Equal(t, http.StatusOK, response.Code)
+		requireJSONResponse(t, response)
+		require.Contains(t, response.Body.String(), `"pipeline_status":"processing"`)
+		require.Contains(t, response.Body.String(), `"metadata":{"env":"prod"}`)
+	})
+
+	t.Run("clears metadata with empty object", func(t *testing.T) {
+		repo := &fakeDocumentRepository{
+			updateDocumentMetadataFunc: func(_ context.Context, _ uuid.UUID, _ uuid.UUID, docMetadata map[string]any) (store.DocumentDetail, error) {
+				require.NotNil(t, docMetadata)
+				require.Empty(t, docMetadata)
+				return store.DocumentDetail{
+					ID:             docID,
+					Status:         store.DocumentStatusCompleted,
+					PipelineStatus: store.PipelineStatusReady,
+					Metadata:       map[string]any{},
+				}, nil
+			},
+		}
+		handler := NewHandler(repo, &fakeStorage{})
+		req := newDocumentsRequestWithBody(t, http.MethodPatch, "/documents/"+docID.String(), `{"metadata":{}}`, testTenantID)
+		response := httptest.NewRecorder()
+
+		handler.ServeHTTP(response, req)
+
+		require.Equal(t, http.StatusOK, response.Code)
+		requireJSONResponse(t, response)
+		require.Contains(t, response.Body.String(), `"metadata":{}`)
+	})
+}
+
+func TestPatchDocumentMetadataErrors(t *testing.T) {
+	docID := uuid.MustParse("44444444-4444-4444-4444-444444444444")
+
+	t.Run("bad requests", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			target string
+			body   string
+		}{
+			{name: "invalid UUID", target: "/documents/not-a-uuid", body: `{"metadata":{"a":"b"}}`},
+			{name: "missing metadata field", target: "/documents/" + docID.String(), body: `{}`},
+			{name: "null metadata", target: "/documents/" + docID.String(), body: `{"metadata":null}`},
+			{name: "nested metadata value", target: "/documents/" + docID.String(), body: `{"metadata":{"a":{"b":1}}}`},
+			{name: "unknown field", target: "/documents/" + docID.String(), body: `{"metadata":{"a":"b"},"extra":1}`},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				repo := &fakeDocumentRepository{}
+				handler := NewHandler(repo, &fakeStorage{})
+				req := newDocumentsRequestWithBody(t, http.MethodPatch, tc.target, tc.body, testTenantID)
+				response := httptest.NewRecorder()
+
+				handler.ServeHTTP(response, req)
+
+				require.Equal(t, http.StatusBadRequest, response.Code)
+				requireJSONResponse(t, response)
+				require.JSONEq(t, `{"error":"bad_request"}`, response.Body.String())
+				require.Empty(t, repo.updateCalls)
+			})
+		}
+	})
+
+	t.Run("not found", func(t *testing.T) {
+		repo := &fakeDocumentRepository{
+			updateDocumentMetadataFunc: func(_ context.Context, _ uuid.UUID, _ uuid.UUID, _ map[string]any) (store.DocumentDetail, error) {
+				return store.DocumentDetail{}, store.ErrDocumentNotFound
+			},
+		}
+		handler := NewHandler(repo, &fakeStorage{})
+		req := newDocumentsRequestWithBody(t, http.MethodPatch, "/documents/"+docID.String(), `{"metadata":{"a":"b"}}`, testTenantID)
+		response := httptest.NewRecorder()
+
+		handler.ServeHTTP(response, req)
+
+		require.Equal(t, http.StatusNotFound, response.Code)
+		requireJSONResponse(t, response)
+		require.JSONEq(t, `{"error":"document_not_found"}`, response.Body.String())
+	})
+
+	t.Run("repository error", func(t *testing.T) {
+		repo := &fakeDocumentRepository{
+			updateDocumentMetadataFunc: func(_ context.Context, _ uuid.UUID, _ uuid.UUID, _ map[string]any) (store.DocumentDetail, error) {
+				return store.DocumentDetail{}, errors.New("database down")
+			},
+		}
+		handler := NewHandler(repo, &fakeStorage{})
+		req := newDocumentsRequestWithBody(t, http.MethodPatch, "/documents/"+docID.String(), `{"metadata":{"a":"b"}}`, testTenantID)
+		response := httptest.NewRecorder()
+
+		handler.ServeHTTP(response, req)
+
+		require.Equal(t, http.StatusServiceUnavailable, response.Code)
+		requireJSONResponse(t, response)
+		require.JSONEq(t, `{"error":"service_unavailable"}`, response.Body.String())
+	})
 }
 
 func TestDeleteDocumentRejectsInvalidUUID(t *testing.T) {
