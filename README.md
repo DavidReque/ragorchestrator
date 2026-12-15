@@ -315,6 +315,7 @@ See [Kubernetes](docs/kubernetes.md) for secret creation, dry-run validation, an
 | [Configuration](docs/configuration.md) | Environment variables, defaults, queues, and credentials |
 | [Kubernetes](docs/kubernetes.md) | Manifest validation and deployment order |
 | [Acceptance Testing](docs/acceptance-testing.md) | End-to-end PDF processing in POSIX shells and PowerShell |
+| [Search Evaluation](docs/evaluation.md) | Retrieval quality benchmarks (`recall@k` and `MRR`) across search modes |
 
 ## Development
 

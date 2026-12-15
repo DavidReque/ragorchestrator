@@ -49,6 +49,7 @@ run_unit_python() {
         services/search/tests/test_answer.py \
         services/search/tests/test_repository_pool.py \
         services/search/tests/test_api.py \
+        services/search/tests/test_evaluation.py \
         services/search/tests/test_deployment_config.py -q
 }
 
