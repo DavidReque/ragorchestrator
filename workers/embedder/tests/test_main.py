@@ -155,6 +155,13 @@ def test_main_declares_durable_topology_and_closes_resources(monkeypatch):
         "postgres://db/rag",
         {"max_attempts": 3},
     ) in events
+    assert (
+        "provider",
+        {
+            "batch_size": 32,
+            "model_name": "sentence-transformers/all-MiniLM-L6-v2",
+        },
+    ) in events
     repository_index = next(
         index for index, item in enumerate(events) if item[0] == "repository"
     )

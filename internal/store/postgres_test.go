@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
@@ -24,17 +27,41 @@ var (
 )
 
 func TestMain(m *testing.M) {
-	testDatabaseURL = os.Getenv("TEST_DATABASE_URL")
-	if testDatabaseURL == "" {
-		testDatabaseURL = os.Getenv("DATABASE_URL")
+	baseDatabaseURL := os.Getenv("TEST_DATABASE_URL")
+	if baseDatabaseURL == "" {
+		baseDatabaseURL = os.Getenv("DATABASE_URL")
 	}
-	if testDatabaseURL == "" {
+	if baseDatabaseURL == "" {
 		fmt.Fprintln(os.Stderr, "TEST_DATABASE_URL or DATABASE_URL must be set for internal/store integration tests")
 		os.Exit(1)
 	}
 
 	ctx := context.Background()
-	var err error
+	schemaName := "store_test_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	testDatabaseURL = withSearchPath(baseDatabaseURL, schemaName)
+
+	adminConn, err := pgx.Connect(ctx, baseDatabaseURL)
+	if err == nil {
+		_, err = adminConn.Exec(ctx, "CREATE SCHEMA "+pgx.Identifier{schemaName}.Sanitize())
+		_ = adminConn.Close(ctx)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "unable to create PostgreSQL test schema: %v\n", err)
+		os.Exit(1)
+	}
+
+	dropSchema := func() {
+		conn, dropErr := pgx.Connect(ctx, baseDatabaseURL)
+		if dropErr != nil {
+			fmt.Fprintf(os.Stderr, "unable to connect to drop test schema %s: %v\n", schemaName, dropErr)
+			return
+		}
+		defer conn.Close(ctx)
+		if _, dropErr = conn.Exec(ctx, "DROP SCHEMA IF EXISTS "+pgx.Identifier{schemaName}.Sanitize()+" CASCADE"); dropErr != nil {
+			fmt.Fprintf(os.Stderr, "unable to drop test schema %s: %v\n", schemaName, dropErr)
+		}
+	}
+
 	testPool, err = pgxpool.New(ctx, testDatabaseURL)
 	if err == nil {
 		err = testPool.Ping(ctx)
@@ -46,132 +73,55 @@ func TestMain(m *testing.M) {
 		if testPool != nil {
 			testPool.Close()
 		}
+		dropSchema()
 		fmt.Fprintf(os.Stderr, "unable to prepare PostgreSQL integration database: %v\n", err)
 		os.Exit(1)
 	}
 
 	exitCode := m.Run()
 	testPool.Close()
+	dropSchema()
 	os.Exit(exitCode)
 }
 
-func ensureTestSchema(ctx context.Context) error {
-	var tenantsExists, outboxExists, pagesExists, chunksExists, embeddingsExists, embeddingsIndexExists, tenantAPIKeysExists, tenantRateLimitsExists, documentDedupIndexExists, documentMetadataExists bool
-	if err := testPool.QueryRow(ctx, `
-		SELECT
-			to_regclass('public.tenants') IS NOT NULL,
-			to_regclass('public.outbox_events') IS NOT NULL,
-			to_regclass('public.document_pages') IS NOT NULL,
-			to_regclass('public.document_chunks') IS NOT NULL,
-			to_regclass('public.document_embeddings') IS NOT NULL,
-			to_regclass('public.document_embeddings_embedding_hnsw_idx') IS NOT NULL,
-			to_regclass('public.tenant_api_keys') IS NOT NULL,
-			to_regclass('public.tenant_rate_limits') IS NOT NULL,
-			to_regclass('public.documents_tenant_checksum_unique_idx') IS NOT NULL,
-			EXISTS (
-				SELECT 1
-				FROM information_schema.columns
-				WHERE table_schema = 'public'
-				  AND table_name = 'documents'
-				  AND column_name = 'metadata'
-			)`).
-		Scan(&tenantsExists, &outboxExists, &pagesExists, &chunksExists, &embeddingsExists, &embeddingsIndexExists, &tenantAPIKeysExists, &tenantRateLimitsExists, &documentDedupIndexExists, &documentMetadataExists); err != nil {
-		return err
+func withSearchPath(databaseURL, schemaName string) string {
+	searchPath := schemaName + ",public"
+	parsed, err := url.Parse(databaseURL)
+	if err == nil && parsed.Scheme != "" {
+		query := parsed.Query()
+		query.Set("search_path", searchPath)
+		parsed.RawQuery = query.Encode()
+		return parsed.String()
 	}
+	return strings.TrimSpace(databaseURL) + " search_path=" + searchPath
+}
 
+func ensureTestSchema(ctx context.Context) error {
 	_, filename, _, ok := runtime.Caller(0)
 	if !ok {
 		return fmt.Errorf("locate postgres_test.go")
 	}
 	migrationsDir := filepath.Join(filepath.Dir(filename), "..", "..", "db", "migrations")
-	if !tenantsExists {
-		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000001_init.up.sql"))
-		if err != nil {
-			return fmt.Errorf("read initial migration: %w", err)
-		}
-		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
-			return err
+	entries, err := os.ReadDir(migrationsDir)
+	if err != nil {
+		return fmt.Errorf("read migrations directory: %w", err)
+	}
+
+	var upMigrations []string
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".up.sql") {
+			upMigrations = append(upMigrations, entry.Name())
 		}
 	}
-	if !outboxExists {
-		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000002_outbox.up.sql"))
+	slices.Sort(upMigrations)
+
+	for _, name := range upMigrations {
+		migration, err := os.ReadFile(filepath.Join(migrationsDir, name))
 		if err != nil {
-			return fmt.Errorf("read outbox migration: %w", err)
+			return fmt.Errorf("read migration %s: %w", name, err)
 		}
 		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
-			return err
-		}
-	}
-	if !pagesExists {
-		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000003_document_processing.up.sql"))
-		if err != nil {
-			return fmt.Errorf("read document processing migration: %w", err)
-		}
-		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
-			return err
-		}
-	}
-	if !chunksExists {
-		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000004_document_chunking.up.sql"))
-		if err != nil {
-			return fmt.Errorf("read document chunking migration: %w", err)
-		}
-		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
-			return err
-		}
-	}
-	if !embeddingsExists {
-		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000005_embedding.up.sql"))
-		if err != nil {
-			return fmt.Errorf("read document embedding migration: %w", err)
-		}
-		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
-			return err
-		}
-	}
-	if !embeddingsIndexExists {
-		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000006_search.up.sql"))
-		if err != nil {
-			return fmt.Errorf("read search migration: %w", err)
-		}
-		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
-			return err
-		}
-	}
-	if !tenantAPIKeysExists {
-		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000007_tenant_auth.up.sql"))
-		if err != nil {
-			return fmt.Errorf("read tenant auth migration: %w", err)
-		}
-		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
-			return err
-		}
-	}
-	if !tenantRateLimitsExists {
-		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000008_tenant_rate_limits.up.sql"))
-		if err != nil {
-			return fmt.Errorf("read tenant rate limits migration: %w", err)
-		}
-		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
-			return err
-		}
-	}
-	if !documentDedupIndexExists {
-		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000009_document_deduplication.up.sql"))
-		if err != nil {
-			return fmt.Errorf("read document deduplication migration: %w", err)
-		}
-		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
-			return err
-		}
-	}
-	if !documentMetadataExists {
-		migration, err := os.ReadFile(filepath.Join(migrationsDir, "000011_document_metadata.up.sql"))
-		if err != nil {
-			return fmt.Errorf("read document metadata migration: %w", err)
-		}
-		if _, err := testPool.Exec(ctx, string(migration)); err != nil {
-			return err
+			return fmt.Errorf("apply migration %s: %w", name, err)
 		}
 	}
 	return nil

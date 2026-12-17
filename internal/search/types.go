@@ -5,6 +5,8 @@ import (
 	"errors"
 
 	"github.com/google/uuid"
+
+	"ragorchestrator/internal/query"
 )
 
 var (
@@ -24,7 +26,7 @@ type Result struct {
 }
 
 type Searcher interface {
-	Search(context.Context, uuid.UUID, string, int, []uuid.UUID, *float64, string, bool, map[string]any) ([]Result, error)
+	Search(context.Context, uuid.UUID, query.Params) ([]Result, error)
 }
 
 type SearchClient interface {

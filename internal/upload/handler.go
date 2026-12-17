@@ -44,7 +44,7 @@ func handleUpload(w http.ResponseWriter, r *http.Request, service *Service) {
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes+multipartOverhead)
+	r.Body = http.MaxBytesReader(w, r.Body, service.MaxUploadBytes()+multipartOverhead)
 	parseErr := r.ParseMultipartForm(multipartMemory)
 	if r.MultipartForm != nil {
 		defer r.MultipartForm.RemoveAll()

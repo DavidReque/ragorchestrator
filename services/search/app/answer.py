@@ -1,15 +1,15 @@
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 import json
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from uuid import UUID
 
 from .llm import ChatCompletionProvider
 from .metrics import SearchMetrics
 from .repository import SearchResult
-from .service import SearchService
+from .service import SearchQuery, SearchService
 
 
 SYSTEM_PROMPT = (
@@ -58,26 +58,12 @@ class AnswerService:
         self._answer_context_chunks = answer_context_chunks
         self._metrics = metrics
 
-    def _retrieve(
-        self,
-        tenant_id: UUID,
-        query: str,
-        limit: int,
-        document_ids: tuple[UUID, ...] | None,
-        min_score: float | None,
-        mode: str,
-        rerank: bool,
-        metadata_filter: dict[str, Any] | None,
-    ) -> tuple[SearchResult, ...]:
+    def _retrieve(self, params: SearchQuery) -> tuple[SearchResult, ...]:
         return self._search.search(
-            tenant_id,
-            query,
-            min(limit, self._answer_context_chunks),
-            document_ids,
-            min_score,
-            mode,
-            rerank,
-            metadata_filter,
+            replace(
+                params,
+                limit=min(params.limit, self._answer_context_chunks),
+            )
         )
 
     def _observe_llm(self, outcome: str, started: float) -> None:
@@ -101,80 +87,69 @@ class AnswerService:
             ),
         )
 
-    def answer(
-        self,
-        tenant_id: UUID,
-        query: str,
-        limit: int,
-        document_ids: tuple[UUID, ...] | None = None,
-        min_score: float | None = None,
-        mode: str = "semantic",
-        rerank: bool = False,
-        metadata_filter: dict[str, Any] | None = None,
-    ) -> AnswerResult:
-        results = self._retrieve(
-            tenant_id,
-            query,
-            limit,
-            document_ids,
-            min_score,
-            mode,
-            rerank,
-            metadata_filter,
-        )
+    def answer(self, params: SearchQuery) -> AnswerResult:
+        results = self._retrieve(params)
         if not results:
             return AnswerResult(answer=None, citations=())
 
         started = time.perf_counter()
         try:
-            text = self._llm.complete(SYSTEM_PROMPT, _user_prompt(query, results))
+            text = self._llm.complete(
+                SYSTEM_PROMPT, _user_prompt(params.query, results)
+            )
         except Exception:
             self._observe_llm("error", started)
             raise
 
         return self._finalize_answer(text, results, started)
 
-    def answer_stream(
-        self,
-        tenant_id: UUID,
-        query: str,
-        limit: int,
-        document_ids: tuple[UUID, ...] | None = None,
-        min_score: float | None = None,
-        mode: str = "semantic",
-        rerank: bool = False,
-        metadata_filter: dict[str, Any] | None = None,
-    ) -> Iterator[str]:
-        results = self._retrieve(
-            tenant_id,
-            query,
-            limit,
-            document_ids,
-            min_score,
-            mode,
-            rerank,
-            metadata_filter,
-        )
+    def answer_stream(self, params: SearchQuery) -> Iterator[str]:
+        results = self._retrieve(params)
         if not results:
-            return iter((_sse_event("done", {"answer": None, "citations": []}),))
+            return _ClosableStreamIterator(
+                iter((_sse_event("done", {"answer": None, "citations": []}),))
+            )
 
         started = time.perf_counter()
+        token_iter: Iterator[str] | None = None
         try:
             token_iter = iter(
-                self._llm.stream_complete(SYSTEM_PROMPT, _user_prompt(query, results))
+                self._llm.stream_complete(
+                    SYSTEM_PROMPT, _user_prompt(params.query, results)
+                )
             )
             first = next(token_iter, _STREAM_END)
-        except Exception:
-            self._observe_llm("error", started)
+        except BaseException as exc:
+            _close_stream(token_iter)
+            if isinstance(exc, Exception):
+                self._observe_llm("error", started)
             raise
+
+        if first is _STREAM_END:
+            _close_stream(token_iter)
+            finalized = self._finalize_answer("", results, started)
+            return _ClosableStreamIterator(
+                iter(
+                    (
+                        _sse_event(
+                            "done",
+                            {
+                                "answer": finalized.answer,
+                                "citations": [
+                                    _citation_dict(c) for c in finalized.citations
+                                ],
+                            },
+                        ),
+                    )
+                )
+            )
 
         def _generate() -> Iterator[str]:
             parts: list[str] = []
             try:
-                if first is not _STREAM_END:
-                    assert isinstance(first, str)
-                    parts.append(first)
-                    yield _sse_event("delta", {"delta": first})
+                assert isinstance(first, str)
+                parts.append(first)
+                yield _sse_event("delta", {"delta": first})
 
                 for chunk in token_iter:
                     parts.append(chunk)
@@ -184,9 +159,7 @@ class AnswerService:
                 yield _sse_event("error", {"error": "service_unavailable"})
                 return
             finally:
-                close_iter = getattr(token_iter, "close", None)
-                if close_iter is not None:
-                    close_iter()
+                _close_stream(token_iter)
 
             finalized = self._finalize_answer("".join(parts), results, started)
             yield _sse_event(
@@ -197,7 +170,51 @@ class AnswerService:
                 },
             )
 
-        return _generate()
+        return _ClosableStreamIterator(
+            _generate(), on_close=lambda: _close_stream(token_iter)
+        )
+
+
+def _close_stream(stream: object) -> None:
+    close_fn = getattr(stream, "close", None)
+    if close_fn is not None:
+        close_fn()
+
+
+class _ClosableStreamIterator(Iterator[str]):
+    def __init__(
+        self,
+        frames: Iterator[str],
+        on_close: Callable[[], None] | None = None,
+    ) -> None:
+        self._frames = frames
+        self._on_close = on_close
+        self._closed = False
+
+    def __iter__(self) -> "_ClosableStreamIterator":
+        return self
+
+    def __next__(self) -> str:
+        if self._closed:
+            raise StopIteration
+        try:
+            return next(self._frames)
+        except StopIteration:
+            self.close()
+            raise
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            _close_stream(self._frames)
+        finally:
+            if self._on_close is not None:
+                self._on_close()
 
 
 def _sse_event(event: str, payload: dict[str, Any]) -> str:

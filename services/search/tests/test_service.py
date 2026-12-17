@@ -7,7 +7,7 @@ from app.metrics import SearchMetrics
 from app.provider import ProviderError, QueryTooLongError
 from app.repository import SearchResult
 from app.reranker import RerankerError, RerankerUnavailableError
-from app.service import SearchService, TenantInactiveError
+from app.service import SearchQuery, SearchService, TenantInactiveError
 
 
 CONFIG = EmbeddingConfig(
@@ -140,7 +140,7 @@ def test_inactive_tenant_is_rejected_before_embedding_or_searching():
     service = SearchService(repository, provider, CONFIG)
 
     with pytest.raises(TenantInactiveError):
-        service.search(uuid4(), "consulta", 10)
+        service.search(SearchQuery(tenant_id=uuid4(), query="consulta", limit=10))
 
     assert provider.queries == []
     assert repository.search_calls == []
@@ -153,7 +153,9 @@ def test_query_too_long_does_not_reach_repository():
     service = SearchService(repository, provider, CONFIG)
 
     with pytest.raises(QueryTooLongError):
-        service.search(uuid4(), "consulta muy larga", 10)
+        service.search(
+            SearchQuery(tenant_id=uuid4(), query="consulta muy larga", limit=10)
+        )
 
     assert repository.search_calls == []
 
@@ -166,7 +168,9 @@ def test_valid_query_is_embedded_before_searching_with_configured_model():
     provider = FakeProvider(vector=vector, events=events)
     service = SearchService(repository, provider, CONFIG)
 
-    results = service.search(tenant_id, "como se procesa", 5)
+    results = service.search(
+        SearchQuery(tenant_id=tenant_id, query="como se procesa", limit=5)
+    )
 
     assert events == ["tenant_is_active", "embed_query", "search"]
     assert provider.queries == ["como se procesa"]
@@ -193,7 +197,14 @@ def test_search_forwards_document_ids_to_repository():
     provider = FakeProvider(vector=vector)
     service = SearchService(repository, provider, CONFIG)
 
-    service.search(tenant_id, "como se procesa", 5, doc_ids)
+    service.search(
+        SearchQuery(
+            tenant_id=tenant_id,
+            query="como se procesa",
+            limit=5,
+            document_ids=doc_ids,
+        )
+    )
 
     assert repository.search_calls == [
         (
@@ -217,7 +228,15 @@ def test_search_forwards_min_score_to_repository():
     provider = FakeProvider(vector=vector)
     service = SearchService(repository, provider, CONFIG)
 
-    service.search(tenant_id, "como se procesa", 5, doc_ids, 0.75)
+    service.search(
+        SearchQuery(
+            tenant_id=tenant_id,
+            query="como se procesa",
+            limit=5,
+            document_ids=doc_ids,
+            min_score=0.75,
+        )
+    )
 
     assert repository.search_calls == [
         (
@@ -237,7 +256,10 @@ def test_empty_result_is_returned_as_empty_tuple():
     repository = FakeRepository(results=())
     service = SearchService(repository, FakeProvider(), CONFIG)
 
-    assert service.search(uuid4(), "consulta", 10) == ()
+    assert (
+        service.search(SearchQuery(tenant_id=uuid4(), query="consulta", limit=10))
+        == ()
+    )
 
 
 def test_provider_failure_propagates_with_its_type():
@@ -246,7 +268,7 @@ def test_provider_failure_propagates_with_its_type():
     service = SearchService(repository, provider, CONFIG)
 
     with pytest.raises(ProviderError):
-        service.search(uuid4(), "consulta", 10)
+        service.search(SearchQuery(tenant_id=uuid4(), query="consulta", limit=10))
 
     assert repository.search_calls == []
 
@@ -256,7 +278,7 @@ def test_repository_failure_propagates():
     service = SearchService(repository, FakeProvider(), CONFIG)
 
     with pytest.raises(RuntimeError, match="database down"):
-        service.search(uuid4(), "consulta", 10)
+        service.search(SearchQuery(tenant_id=uuid4(), query="consulta", limit=10))
 
 
 def test_search_service_routes_hybrid_mode_to_search_hybrid():
@@ -270,7 +292,14 @@ def test_search_service_routes_hybrid_mode_to_search_hybrid():
     service = SearchService(repository, provider, CONFIG)
 
     results = service.search(
-        tenant_id, "error E-402", 5, doc_ids, 0.4, mode="hybrid"
+        SearchQuery(
+            tenant_id=tenant_id,
+            query="error E-402",
+            limit=5,
+            document_ids=doc_ids,
+            min_score=0.4,
+            mode="hybrid",
+        )
     )
 
     assert results == expected
@@ -295,7 +324,11 @@ def test_search_service_defaults_to_semantic_search():
     repository = FakeRepository(results=(sample_result(),))
     service = SearchService(repository, FakeProvider(), CONFIG)
 
-    service.search(uuid4(), "consulta", 5, mode="semantic")
+    service.search(
+        SearchQuery(
+            tenant_id=uuid4(), query="consulta", limit=5, mode="semantic"
+        )
+    )
 
     assert len(repository.search_calls) == 1
     assert repository.hybrid_calls == []
@@ -308,7 +341,9 @@ def test_rerank_without_configured_reranker_raises_unavailable_before_repo_or_em
     service = SearchService(repository, provider, CONFIG, reranker=None)
 
     with pytest.raises(RerankerUnavailableError):
-        service.search(uuid4(), "consulta", 5, rerank=True)
+        service.search(
+            SearchQuery(tenant_id=uuid4(), query="consulta", limit=5, rerank=True)
+        )
 
     assert events == []
     assert provider.queries == []
@@ -341,13 +376,15 @@ def test_rerank_expands_candidates_reorders_breaks_ties_slices_and_filters_min_s
     )
 
     results = service.search(
-        tenant_id,
-        "consulta rerank",
-        limit=2,
-        document_ids=doc_ids,
-        min_score=0.75,
-        mode=mode,
-        rerank=True,
+        SearchQuery(
+            tenant_id=tenant_id,
+            query="consulta rerank",
+            limit=2,
+            document_ids=doc_ids,
+            min_score=0.75,
+            mode=mode,
+            rerank=True,
+        )
     )
 
     # limit=2 -> max(2, min(max(2*4, 20), 30)) = 20, with min_score=None in stage 1
@@ -396,7 +433,15 @@ def test_rerank_with_min_score_filters_low_reranked_scores_after_slicing():
     reranker = FakeReranker(scores=(0.40, 0.85))
     service = SearchService(repository, FakeProvider(), CONFIG, reranker=reranker)
 
-    results = service.search(uuid4(), "consulta", limit=2, min_score=0.75, rerank=True)
+    results = service.search(
+        SearchQuery(
+            tenant_id=uuid4(),
+            query="consulta",
+            limit=2,
+            min_score=0.75,
+            rerank=True,
+        )
+    )
 
     assert [(r.chunk_index, r.score) for r in results] == [(1, 0.85)]
 
@@ -409,7 +454,9 @@ def test_rerank_empty_candidates_skips_reranker_and_metrics():
         repository, FakeProvider(), CONFIG, reranker=reranker, metrics=metrics
     )
 
-    results = service.search(uuid4(), "consulta", limit=5, rerank=True)
+    results = service.search(
+        SearchQuery(tenant_id=uuid4(), query="consulta", limit=5, rerank=True)
+    )
 
     assert results == ()
     assert reranker.calls == []
@@ -425,7 +472,9 @@ def test_rerank_error_records_metric_and_propagates():
     )
 
     with pytest.raises(RerankerError, match="rerank failed"):
-        service.search(uuid4(), "consulta", limit=5, rerank=True)
+        service.search(
+            SearchQuery(tenant_id=uuid4(), query="consulta", limit=5, rerank=True)
+        )
 
     rendered = metrics.render()
     assert 'rag_search_rerank_requests_total{outcome="error"} 1' in rendered
@@ -442,12 +491,14 @@ def test_search_forwards_metadata_filter_in_semantic_hybrid_and_rerank(mode, rer
     service = SearchService(repository, FakeProvider(), CONFIG, reranker=reranker)
 
     service.search(
-        tenant_id,
-        "consulta",
-        limit=5,
-        mode=mode,
-        rerank=rerank,
-        metadata_filter=metadata_filter,
+        SearchQuery(
+            tenant_id=tenant_id,
+            query="consulta",
+            limit=5,
+            mode=mode,
+            rerank=rerank,
+            metadata_filter=metadata_filter,
+        )
     )
 
     calls = repository.hybrid_calls if mode == "hybrid" else repository.search_calls

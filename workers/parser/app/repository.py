@@ -13,7 +13,6 @@ from .extractor import ExtractionResult
 class ClaimResult:
     claimed: bool
     terminal: bool
-    in_progress: bool
     storage_path: str | None
     attempts: int
 
@@ -24,13 +23,11 @@ class ProcessingRepository(BaseTaskRepository):
             with connection.cursor() as cursor:
                 task = self._locked_task(cursor, event)
                 if task is None:
-                    return ClaimResult(False, False, False, None, 0)
+                    return ClaimResult(False, False, None, 0)
 
                 status, attempts, storage_path = task
                 if status in {"completed", "failed"}:
-                    return ClaimResult(
-                        False, True, False, storage_path, attempts
-                    )
+                    return ClaimResult(False, True, storage_path, attempts)
                 if status == "processing":
                     if attempts >= self._max_attempts:
                         self._mark_failed(
@@ -40,9 +37,7 @@ class ProcessingRepository(BaseTaskRepository):
                             task_statuses=("queued", "processing"),
                             document_statuses=("pending", "processing"),
                         )
-                        return ClaimResult(
-                            False, True, False, storage_path, attempts
-                        )
+                        return ClaimResult(False, True, storage_path, attempts)
                     cursor.execute(
                         """
                         UPDATE tasks
@@ -60,12 +55,10 @@ class ProcessingRepository(BaseTaskRepository):
                             "processing task disappeared while reclaiming"
                         )
                     return ClaimResult(
-                        True, False, False, storage_path, reclaimed[0]
+                        True, False, storage_path, reclaimed[0]
                     )
                 if status != "queued":
-                    return ClaimResult(
-                        False, False, False, storage_path, attempts
-                    )
+                    return ClaimResult(False, False, storage_path, attempts)
 
                 if attempts >= self._max_attempts:
                     self._mark_failed(
@@ -75,9 +68,7 @@ class ProcessingRepository(BaseTaskRepository):
                         task_statuses=("queued", "processing"),
                         document_statuses=("pending", "processing"),
                     )
-                    return ClaimResult(
-                        False, True, False, storage_path, attempts
-                    )
+                    return ClaimResult(False, True, storage_path, attempts)
 
                 cursor.execute(
                     """
@@ -92,9 +83,7 @@ class ProcessingRepository(BaseTaskRepository):
                 )
                 claimed = cursor.fetchone()
                 if claimed is None:
-                    return ClaimResult(
-                        False, False, False, storage_path, attempts
-                    )
+                    return ClaimResult(False, False, storage_path, attempts)
 
                 cursor.execute(
                     """
@@ -109,9 +98,7 @@ class ProcessingRepository(BaseTaskRepository):
                         "document disappeared while claiming task"
                     )
 
-                return ClaimResult(
-                    True, False, False, storage_path, claimed[0]
-                )
+                return ClaimResult(True, False, storage_path, claimed[0])
 
     def complete_task(
         self,
@@ -155,13 +142,12 @@ class ProcessingRepository(BaseTaskRepository):
                 cursor.execute(
                     """
                     UPDATE documents
-                    SET status = 'completed', metadata = %s, page_count = %s,
+                    SET status = 'completed', page_count = %s,
                         parser_version = %s, processed_at = NOW(),
                         error_message = NULL, updated_at = NOW()
                     WHERE id = %s AND status = 'processing'
                     """,
                     (
-                        Json(result.metadata),
                         len(result.pages),
                         parser_version,
                         event.document_id,

@@ -2,10 +2,8 @@ package search
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,38 +23,23 @@ type searchResponse struct {
 }
 
 func NewClient(baseURL string, timeout time.Duration) (*Client, error) {
-	parsedURL, err := query.ParseHTTPURL(baseURL)
+	normalizedURL, httpClient, err := query.NewHTTPClient(baseURL, "search", timeout)
 	if err != nil {
-		if errors.Is(err, query.ErrInvalidHTTPURL) {
-			return nil, fmt.Errorf("search service URL must be an absolute HTTP(S) URL")
-		}
-		return nil, fmt.Errorf("parse search service URL: %w", err)
-	}
-	if timeout <= 0 {
-		return nil, fmt.Errorf("search service timeout must be greater than zero")
+		return nil, err
 	}
 	return &Client{
-		baseURL: strings.TrimRight(parsedURL, "/"),
-		http:    &http.Client{Timeout: timeout},
+		baseURL: normalizedURL,
+		http:    httpClient,
 	}, nil
 }
 
-func (c *Client) Search(ctx context.Context, tenantID uuid.UUID, queryText string, limit int, documentIDs []uuid.UUID, minScore *float64, mode string, rerank bool, metadataFilter map[string]any) ([]Result, error) {
+func (c *Client) Search(ctx context.Context, tenantID uuid.UUID, params query.Params) ([]Result, error) {
 	var payload searchResponse
 	err := query.PostInternal(
 		ctx,
 		c.http,
 		c.baseURL+"/internal/search",
-		query.InternalRequest{
-			TenantID:       tenantID,
-			Query:          queryText,
-			Limit:          limit,
-			DocumentIDs:    documentIDs,
-			MinScore:       minScore,
-			Mode:           mode,
-			Rerank:         rerank,
-			MetadataFilter: metadataFilter,
-		},
+		params.ToInternalRequest(tenantID, false),
 		&payload,
 		ErrInvalidQuery,
 		ErrInactiveTenant,

@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+
+	"ragorchestrator/internal/metadata"
 )
 
 // MaxDocumentIDs is the maximum number of document IDs allowed in a single search or answer request.
@@ -31,6 +33,78 @@ type Request struct {
 	Mode           *string         `json:"mode"`
 	Rerank         *bool           `json:"rerank"`
 	MetadataFilter *map[string]any `json:"metadata_filter"`
+}
+
+// Params holds validated public search or answer query parameters.
+type Params struct {
+	Query          string
+	Limit          int
+	DocumentIDs    []uuid.UUID
+	MinScore       *float64
+	Mode           string
+	Rerank         bool
+	MetadataFilter map[string]any
+}
+
+// ParseParams validates and normalizes a public query Request.
+func ParseParams(req Request, defaultLimit, maxLimit int) (Params, bool) {
+	q := strings.TrimSpace(req.Query)
+	if q == "" {
+		return Params{}, false
+	}
+
+	limit := defaultLimit
+	if req.Limit != nil {
+		limit = *req.Limit
+		if limit < 1 || limit > maxLimit {
+			return Params{}, false
+		}
+	}
+
+	documentIDs, ok := ParseDocumentIDs(req.DocumentIDs)
+	if !ok {
+		return Params{}, false
+	}
+
+	minScore, ok := ValidateMinScore(req.MinScore)
+	if !ok {
+		return Params{}, false
+	}
+
+	mode, ok := ParseMode(req.Mode)
+	if !ok {
+		return Params{}, false
+	}
+
+	metadataFilter, err := metadata.ValidateFilter(req.MetadataFilter)
+	if err != nil {
+		return Params{}, false
+	}
+
+	return Params{
+		Query:          q,
+		Limit:          limit,
+		DocumentIDs:    documentIDs,
+		MinScore:       minScore,
+		Mode:           mode,
+		Rerank:         ParseRerank(req.Rerank),
+		MetadataFilter: metadataFilter,
+	}, true
+}
+
+// ToInternalRequest converts Params into the internal service request payload.
+func (p Params) ToInternalRequest(tenantID uuid.UUID, stream bool) InternalRequest {
+	return InternalRequest{
+		TenantID:       tenantID,
+		Query:          p.Query,
+		Limit:          p.Limit,
+		DocumentIDs:    p.DocumentIDs,
+		MinScore:       p.MinScore,
+		Mode:           p.Mode,
+		Rerank:         p.Rerank,
+		MetadataFilter: p.MetadataFilter,
+		Stream:         stream,
+	}
 }
 
 // InternalRequest represents the shared JSON payload sent to internal search and answer endpoints.

@@ -1,10 +1,13 @@
 package documents
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"ragorchestrator/internal/auth"
+	"ragorchestrator/internal/observability"
 	"ragorchestrator/internal/storage"
 	"ragorchestrator/internal/store"
 )
@@ -866,4 +870,38 @@ func TestRetryDocumentReturnsUpdatedDetail(t *testing.T) {
 	require.Contains(t, body, `"attempts":0`)
 	require.Contains(t, body, `"task_id":"99999999-9999-9999-9999-999999999999"`)
 	require.NotContains(t, body, `"storage_path"`)
+}
+
+func TestDeleteDocumentLogsSanitizedStructuredErrorWithoutStoragePath(t *testing.T) {
+	docID := uuid.MustParse("55555555-5555-5555-5555-555555555555")
+	secretPath := "/var/lib/rag/uploads/99999999-secret.pdf"
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	repo := &fakeDocumentRepository{
+		deleteTerminalDocument: func(_ context.Context, _, _ uuid.UUID) (string, error) {
+			return secretPath, nil
+		},
+	}
+	fileStorage := &fakeStorage{
+		deleteErr: &os.PathError{Op: "remove", Path: secretPath, Err: os.ErrPermission},
+	}
+
+	handler := NewHandler(repo, fileStorage, logger)
+	req := newDocumentsRequest(t, http.MethodDelete, "/documents/"+docID.String(), testTenantID)
+	req = req.WithContext(observability.WithRequestID(req.Context(), "req-del-1"))
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, req)
+
+	require.Equal(t, http.StatusNoContent, response.Code)
+	require.NotContains(t, logBuf.String(), "/var/lib/rag/uploads")
+	require.NotContains(t, logBuf.String(), "99999999-secret.pdf")
+
+	var entry map[string]any
+	require.NoError(t, json.Unmarshal(logBuf.Bytes(), &entry))
+	require.Equal(t, "document_file_delete_failed", entry["msg"])
+	require.Equal(t, "req-del-1", entry["request_id"])
+	require.Equal(t, testTenantID.String(), entry["tenant_id"])
+	require.Equal(t, docID.String(), entry["document_id"])
+	require.NotEmpty(t, entry["error"])
 }

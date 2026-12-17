@@ -29,6 +29,7 @@ def main():
     )
     provider = SentenceTransformerProvider(
         batch_size=settings.embedding_batch_size,
+        model_name=settings.embedding.model_name,
     )
 
     if pika is None:

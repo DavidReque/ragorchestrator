@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	maxUploadBytes        int64 = 25 * 1024 * 1024
+	DefaultMaxUploadBytes int64 = 25 * 1024 * 1024
 	reconciliationTimeout       = 5 * time.Second
 )
 
@@ -34,15 +34,31 @@ type UploadResult struct {
 }
 
 type Service struct {
-	repo    store.Repository
-	storage storage.Storage
+	repo           store.Repository
+	storage        storage.Storage
+	maxUploadBytes int64
 }
 
 func NewService(repo store.Repository, fileStorage storage.Storage) *Service {
 	return &Service{
-		repo:    repo,
-		storage: fileStorage,
+		repo:           repo,
+		storage:        fileStorage,
+		maxUploadBytes: DefaultMaxUploadBytes,
 	}
+}
+
+func (s *Service) WithMaxUploadBytes(maxBytes int64) *Service {
+	if maxBytes > 0 {
+		s.maxUploadBytes = maxBytes
+	}
+	return s
+}
+
+func (s *Service) MaxUploadBytes() int64 {
+	if s == nil || s.maxUploadBytes <= 0 {
+		return DefaultMaxUploadBytes
+	}
+	return s.maxUploadBytes
 }
 
 func (s *Service) Upload(ctx context.Context, tenantID uuid.UUID, src io.Reader, filename, contentType string, docMetadata map[string]any) (UploadResult, error) {
@@ -54,7 +70,7 @@ func (s *Service) Upload(ctx context.Context, tenantID uuid.UUID, src io.Reader,
 		return UploadResult{}, ErrInactiveTenant
 	}
 
-	stored, err := s.storage.SavePDF(ctx, src, filename, contentType, maxUploadBytes)
+	stored, err := s.storage.SavePDF(ctx, src, filename, contentType, s.MaxUploadBytes())
 	if err != nil {
 		switch {
 		case errors.Is(err, storage.ErrInvalidPDF):

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"time"
 
 	"ragorchestrator/internal/store"
@@ -27,6 +28,7 @@ type Config struct {
 	TaskProcessingTimeout time.Duration
 	Clock                 func() time.Time
 	Logger                *log.Logger
+	SLogger               *slog.Logger
 	Metrics               Metrics
 }
 
@@ -80,7 +82,11 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 		}
 
 		if err := d.dispatchBatch(ctx, d.cfg.Clock()); err != nil {
-			d.cfg.Logger.Printf("outbox: dispatch batch failed: %v", err)
+			if d.cfg.SLogger != nil {
+				d.cfg.SLogger.ErrorContext(ctx, "outbox_dispatch_failed", slog.String("error", err.Error()))
+			} else {
+				d.cfg.Logger.Printf("outbox: dispatch batch failed: %v", err)
+			}
 		}
 		if ctx.Err() != nil {
 			return nil

@@ -11,6 +11,11 @@ import (
 	"ragorchestrator/internal/query"
 )
 
+const (
+	DefaultMaxUploadBytes int64 = 25 * 1024 * 1024
+	MaxAllowedUploadBytes int64 = 25 * 1024 * 1024
+)
+
 type Config struct {
 	HTTPAddr                 string
 	DatabaseURL              string
@@ -46,7 +51,7 @@ func Load() (Config, error) {
 	rabbitMQEmbedKey := loadString("RABBITMQ_EMBED_ROUTING_KEY", "document.embed")
 
 	maxUploadBytesText, maxUploadBytesSet := os.LookupEnv("MAX_UPLOAD_BYTES")
-	maxUploadBytes := int64(25 * 1024 * 1024)
+	maxUploadBytes := DefaultMaxUploadBytes
 	if maxUploadBytesSet {
 		parsed, err := strconv.ParseInt(maxUploadBytesText, 10, 64)
 		if err != nil {
@@ -54,6 +59,9 @@ func Load() (Config, error) {
 		}
 		if parsed <= 0 {
 			return Config{}, fmt.Errorf("MAX_UPLOAD_BYTES must be greater than zero")
+		}
+		if parsed > MaxAllowedUploadBytes {
+			return Config{}, fmt.Errorf("MAX_UPLOAD_BYTES must not exceed %d", MaxAllowedUploadBytes)
 		}
 		maxUploadBytes = parsed
 	}

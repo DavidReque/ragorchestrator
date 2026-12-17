@@ -105,9 +105,9 @@ func run() (runErr error) {
 	metrics := observability.NewMetrics()
 
 	fileStorage := storage.NewLocalStorage(cfg.UploadDir)
-	service := upload.NewService(repo, fileStorage)
+	service := upload.NewService(repo, fileStorage).WithMaxUploadBytes(cfg.MaxUploadBytes)
 	uploadHandler := auth.RequireTenant(repo, ratelimit.Middleware(repo, ratelimit.BucketUpload, cfg.RateLimitUploadPerMinute, time.Now, upload.NewHandler(service)))
-	documentsHandler := auth.RequireTenant(repo, documents.NewHandler(repo, fileStorage))
+	documentsHandler := auth.RequireTenant(repo, documents.NewHandler(repo, fileStorage, logger))
 	searchHandler := auth.RequireTenant(repo, ratelimit.Middleware(repo, ratelimit.BucketSearch, cfg.RateLimitSearchPerMinute, time.Now, search.NewHandler(searchClient)))
 	answerHandler := auth.RequireTenant(repo, ratelimit.Middleware(repo, ratelimit.BucketAnswer, cfg.RateLimitAnswerPerMinute, time.Now, answer.NewHandler(answerClient)))
 	adminHandler := admin.NewHandler(repo, cfg.AdminAPIKey)
@@ -127,6 +127,7 @@ func run() (runErr error) {
 		RetryMax:              time.Minute,
 		TaskProcessingTimeout: cfg.TaskProcessingTimeout,
 		Clock:                 time.Now,
+		SLogger:               logger,
 		Metrics:               metrics,
 	})
 	if err != nil {

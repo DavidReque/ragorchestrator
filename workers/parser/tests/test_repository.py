@@ -258,7 +258,7 @@ def test_claim_task_reclaims_processing_task_in_transaction():
 
     result = repository.claim_task(event)
 
-    assert result == ClaimResult(True, False, False, event.storage_path, 2)
+    assert result == ClaimResult(True, False, event.storage_path, 2)
     assert len(cursor.queries) == 2
     reclaim_query = cursor.queries[1][0]
     assert "attempts = attempts + 1" in reclaim_query
@@ -283,7 +283,7 @@ def test_claim_task_marks_processing_task_failed_at_attempt_limit():
 
     result = repository.claim_task(event)
 
-    assert result == ClaimResult(False, True, False, event.storage_path, 3)
+    assert result == ClaimResult(False, True, event.storage_path, 3)
     assert len(cursor.queries) == 3
     assert "SET status = 'failed'" in cursor.queries[1][0]
     assert "SET status = 'failed'" in cursor.queries[2][0]
@@ -315,7 +315,7 @@ def test_claim_task_marks_queued_task_failed_at_attempt_limit(
     result = repo.claim_task(queued_event)
 
     assert result == ClaimResult(
-        False, True, False, queued_event.storage_path, 3
+        False, True, queued_event.storage_path, 3
     )
     assert fetch_task(database_connection, queued_event.task_id)[0] == "failed"
     assert fetch_document(database_connection, queued_event.document_id)[0] == "failed"
@@ -334,7 +334,7 @@ def test_claim_task_returns_path_for_pending_task(
     result = repo.claim_task(queued_event)
 
     assert result == ClaimResult(
-        False, False, False, queued_event.storage_path, 0
+        False, False, queued_event.storage_path, 0
     )
     assert fetch_task(database_connection, queued_event.task_id)[0] == "pending"
 
@@ -351,7 +351,7 @@ def test_claim_task_returns_not_claimed_for_missing_task(repo):
 
     result = repo.claim_task(event)
 
-    assert result == result.__class__(False, False, False, None, 0)
+    assert result == result.__class__(False, False, None, 0)
 
 
 def test_claim_task_returns_not_claimed_for_tenant_or_document_mismatch(
@@ -363,7 +363,6 @@ def test_claim_task_returns_not_claimed_for_tenant_or_document_mismatch(
 
     assert result.claimed is False
     assert result.terminal is False
-    assert result.in_progress is False
 
 
 def test_claim_task_reclaims_processing_task(
@@ -383,7 +382,6 @@ def test_claim_task_reclaims_processing_task(
     result = repo.claim_task(queued_event)
 
     assert result.claimed is True
-    assert result.in_progress is False
     assert result.attempts == 2
     assert result.storage_path == queued_event.storage_path
     assert fetch_task(database_connection, queued_event.task_id)[0] == "processing"
@@ -467,6 +465,58 @@ def test_complete_task_does_not_duplicate_chunk_handoff_on_retry(
         )
         events = cursor.fetchall()
     assert len(events) == 1
+
+
+def test_complete_task_sql_does_not_overwrite_documents_metadata():
+    event = ProcessEvent(
+        event_type="document.process",
+        version=1,
+        task_id=uuid4(),
+        document_id=uuid4(),
+        tenant_id=uuid4(),
+        storage_path="/uploads/document.pdf",
+    )
+    cursor = RecordingCursor(
+        [
+            ("processing", 1, event.storage_path),
+            (uuid4(),),
+        ]
+    )
+    connection = RecordingConnection(cursor)
+    repository = ProcessingRepository("unused", connection_factory=lambda: connection)
+    extraction = ExtractionResult(
+        metadata={"title": "PDF Internal Title", "author": "PyMuPDF"},
+        pages=(PageResult(1, "hello", {"char_count": 5}),),
+    )
+
+    repository.complete_task(event, extraction, "pymupdf-v1", CHUNKING)
+
+    update_doc_sql, update_doc_params = next(
+        (q, p) for q, p in cursor.queries if "UPDATE documents" in q
+    )
+    assert "metadata" not in update_doc_sql
+    assert update_doc_params == (1, "pymupdf-v1", event.document_id)
+
+
+def test_complete_task_preserves_uploaded_document_metadata(
+    repo, database_connection, queued_event, extraction_result
+):
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            "UPDATE documents SET metadata = %s::jsonb WHERE id = %s",
+            ('{"department": "legal", "year": 2026}', queued_event.document_id),
+        )
+    database_connection.commit()
+
+    repo.claim_task(queued_event)
+    repo.complete_task(queued_event, extraction_result, "pymupdf-v1", CHUNKING)
+
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT metadata FROM documents WHERE id = %s",
+            (queued_event.document_id,),
+        )
+        assert cursor.fetchone()[0] == {"department": "legal", "year": 2026}
 
 
 def test_complete_task_rolls_back_page_inserts_on_failure(

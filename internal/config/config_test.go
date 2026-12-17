@@ -114,6 +114,15 @@ func TestLoadRejectsInvalidMaxUploadBytes(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsMaxUploadBytesAboveSQLCheckLimit(t *testing.T) {
+	clearConfigEnvironment(t)
+	t.Setenv("MAX_UPLOAD_BYTES", "26214401")
+
+	_, err := Load()
+	require.Error(t, err)
+	require.ErrorContains(t, err, "MAX_UPLOAD_BYTES")
+}
+
 func TestLoadRejectsInvalidOutboxPollInterval(t *testing.T) {
 	for _, value := range []string{"not-a-duration", "0", "-1s"} {
 		t.Run(value, func(t *testing.T) {

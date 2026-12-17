@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,4 +96,40 @@ func TestSavePDFIgnoresTraversalFilenameAndDeleteRemovesStoredFile(t *testing.T)
 	require.NoFileExists(t, result.Path)
 	require.FileExists(t, unrelated)
 	require.Error(t, storage.Delete(context.Background(), result.Path))
+}
+
+type errAfterBytesReader struct {
+	data []byte
+	err  error
+	read bool
+}
+
+func (r *errAfterBytesReader) Read(p []byte) (int, error) {
+	if r.read {
+		return 0, r.err
+	}
+	r.read = true
+	n := copy(p, r.data)
+	return n, r.err
+}
+
+func TestSavePDFPropagatesReaderIOErrorDuringHeaderRead(t *testing.T) {
+	dir := t.TempDir()
+	storage := NewLocalStorage(dir)
+	readErr := errors.New("stream reset")
+	reader := &errAfterBytesReader{data: []byte("%P"), err: readErr}
+
+	_, err := storage.SavePDF(context.Background(), reader, "broken.pdf", "application/pdf", 1024)
+	require.ErrorIs(t, err, readErr)
+	require.NotErrorIs(t, err, ErrInvalidPDF)
+	require.Empty(t, directoryEntries(t, dir))
+}
+
+func TestSavePDFRejectsTruncatedHeaderWithInvalidPDF(t *testing.T) {
+	dir := t.TempDir()
+	storage := NewLocalStorage(dir)
+
+	_, err := storage.SavePDF(context.Background(), bytes.NewReader([]byte("%PD")), "short.pdf", "application/pdf", 1024)
+	require.ErrorIs(t, err, ErrInvalidPDF)
+	require.Empty(t, directoryEntries(t, dir))
 }

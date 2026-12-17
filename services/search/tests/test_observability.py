@@ -13,23 +13,14 @@ from app.config import EmbeddingConfig, LLMConfig, Settings
 from app.metrics import SearchMetrics
 from app.logging_utils import HEADER_REQUEST_ID, normalize_path, resolve_request_id
 from app.repository import SearchResult
+from app.service import SearchQuery
 
 
 class _FakeSearch:
     def __init__(self, results):
         self._results = tuple(results)
 
-    def search(
-        self,
-        tenant_id,
-        query,
-        limit,
-        document_ids=None,
-        min_score=None,
-        mode="semantic",
-        rerank=False,
-        metadata_filter=None,
-    ):
+    def search(self, params: SearchQuery):
         return self._results
 
 
@@ -113,16 +104,22 @@ def test_answer_service_records_llm_outcomes():
 
     # Empty retrieval should not call LLM or record LLM metrics.
     empty_service = AnswerService(_FakeSearch(()), _FakeLLM(), 5, metrics=metrics)
-    empty_result = empty_service.answer(tenant_id, "consulta", 5)
+    empty_result = empty_service.answer(
+        SearchQuery(tenant_id=tenant_id, query="consulta", limit=5)
+    )
     assert empty_result.answer is None
     assert "rag_search_llm_duration_seconds_count 0" in metrics.render()
 
     ok_service = AnswerService(_FakeSearch(results), _FakeLLM(response="dato [1]"), 5, metrics=metrics)
-    ok_result = ok_service.answer(tenant_id, "consulta", 5)
+    ok_result = ok_service.answer(
+        SearchQuery(tenant_id=tenant_id, query="consulta", limit=5)
+    )
     assert ok_result.answer == "dato [1]"
 
     invalid_service = AnswerService(_FakeSearch(results), _FakeLLM(response="sin citas"), 5, metrics=metrics)
-    invalid_result = invalid_service.answer(tenant_id, "consulta", 5)
+    invalid_result = invalid_service.answer(
+        SearchQuery(tenant_id=tenant_id, query="consulta", limit=5)
+    )
     assert invalid_result.answer is None
 
     error_service = AnswerService(
@@ -132,7 +129,9 @@ def test_answer_service_records_llm_outcomes():
         metrics=metrics,
     )
     with pytest.raises(RuntimeError, match="llm down"):
-        error_service.answer(tenant_id, "consulta", 5)
+        error_service.answer(
+            SearchQuery(tenant_id=tenant_id, query="consulta", limit=5)
+        )
 
     rendered = metrics.render()
     assert 'rag_search_llm_requests_total{outcome="ok"} 1' in rendered

@@ -6,6 +6,8 @@ from app.config import EmbeddingConfig
 from app.provider import (
     EmbeddedChunk,
     EmbeddingProvider,
+    ProviderError,
+    SentenceTransformerProvider,
     validate_embeddings,
 )
 
@@ -84,3 +86,39 @@ class TestValidateEmbeddings:
     def test_negative_inf_rejected(self):
         with pytest.raises(ValueError, match="NaN or infinite"):
             validate_embeddings(((0.1, -math.inf, 0.3),), 1, 3)
+
+
+def test_sentence_transformer_provider_loads_configured_model_and_checks_task_model():
+    loaded = []
+
+    class FakeModel:
+        def encode(self, texts, **kwargs):
+            return [[0.1, 0.2, 0.3] for _ in texts]
+
+    def fake_factory(model_name, cache_folder):
+        loaded.append((model_name, cache_folder))
+        return FakeModel()
+
+    provider = SentenceTransformerProvider(
+        batch_size=8,
+        model_name="BAAI/bge-small-en-v1.5",
+        model_factory=fake_factory,
+    )
+
+    assert len(loaded) == 1
+    assert loaded[0][0] == "BAAI/bge-small-en-v1.5"
+
+    matching = EmbeddingConfig(
+        model_name="BAAI/bge-small-en-v1.5",
+        dimensions=3,
+        version="bge-v1",
+    )
+    assert provider.embed(("hola",), matching) == ((0.1, 0.2, 0.3),)
+
+    mismatched = EmbeddingConfig(
+        model_name="sentence-transformers/all-MiniLM-L6-v2",
+        dimensions=3,
+        version="v1",
+    )
+    with pytest.raises(ProviderError, match="model"):
+        provider.embed(("hola",), mismatched)

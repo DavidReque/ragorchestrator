@@ -16,7 +16,7 @@ else
 fi
 
 run_unit_go() {
-    go test ./cmd/api ./internal/admin ./internal/answer ./internal/auth ./internal/config ./internal/documents ./internal/http ./internal/httpjson ./internal/metadata ./internal/processing ./internal/query ./internal/ratelimit ./internal/search ./internal/status ./internal/storage ./internal/upload -count=1
+    go test ./cmd/api ./internal/admin ./internal/answer ./internal/auth ./internal/config ./internal/documents ./internal/http ./internal/httpjson ./internal/metadata ./internal/observability ./internal/processing ./internal/query ./internal/ratelimit ./internal/search ./internal/status ./internal/storage ./internal/upload -count=1
 }
 
 run_unit_python() {
@@ -44,6 +44,7 @@ run_unit_python() {
         services/search/tests/test_provider.py \
         services/search/tests/test_reranker.py \
         services/search/tests/test_metrics.py \
+        services/search/tests/test_observability.py \
         services/search/tests/test_llm.py \
         services/search/tests/test_service.py \
         services/search/tests/test_answer.py \

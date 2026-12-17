@@ -245,6 +245,34 @@ def test_test_script_includes_auth_and_admin_packages():
     assert "./internal/documents" in test_script
 
 
+def test_test_script_covers_every_go_package_and_python_test_file():
+    test_script = (REPOSITORY_ROOT / "scripts/test.sh").read_text()
+
+    go_test_dirs = sorted(
+        {
+            "./" + p.parent.relative_to(REPOSITORY_ROOT).as_posix()
+            for root in ("cmd", "internal")
+            for p in (REPOSITORY_ROOT / root).rglob("*_test.go")
+        }
+    )
+    for pkg in go_test_dirs:
+        assert pkg in test_script, f"Go package {pkg} missing from scripts/test.sh"
+
+    py_test_files = sorted(
+        p.relative_to(REPOSITORY_ROOT).as_posix()
+        for root in (
+            "workers/parser/tests",
+            "workers/chunker/tests",
+            "workers/embedder/tests",
+            "services/search/tests",
+        )
+        for p in (REPOSITORY_ROOT / root).glob("test_*.py")
+    )
+    for test_file in py_test_files:
+        assert test_file in test_script, f"Python test {test_file} missing from scripts/test.sh"
+    assert "workers/shared/tests" in test_script
+
+
 def test_search_manifests_do_not_embed_credentials():
     manifest_text = (
         REPOSITORY_ROOT / "deployments/k8s/search-deployment.yaml"

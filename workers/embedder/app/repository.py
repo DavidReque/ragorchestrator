@@ -20,69 +20,14 @@ class ChunkInput:
 
 class EmbeddingRepository(BaseTaskRepository):
     def claim_task(self, event: EmbedEvent) -> ClaimResult:
-        with self._transaction() as connection:
-            with connection.cursor() as cursor:
-                task = self._locked_task(cursor, event)
-                if task is None:
-                    return ClaimResult(False, False, 0, None)
-
-                status, attempts, payload = task
-
-                if status in {"completed", "failed"}:
-                    return ClaimResult(False, True, attempts, payload)
-
-                if attempts >= self._max_attempts:
-                    self._mark_failed(
-                        cursor, event, self._ATTEMPT_LIMIT_MESSAGE
-                    )
-                    return ClaimResult(False, True, attempts, payload)
-
-                cursor.execute(
-                    """
-                    UPDATE tasks
-                    SET status = 'processing', attempts = attempts + 1,
-                        error_message = NULL, updated_at = NOW()
-                    WHERE id = %s AND document_id = %s AND tenant_id = %s
-                      AND status IN ('queued', 'processing')
-                    RETURNING attempts
-                    """,
-                    (event.task_id, event.document_id, event.tenant_id),
-                )
-                claimed = cursor.fetchone()
-                if claimed is None:
-                    return ClaimResult(False, False, attempts, payload)
-                return ClaimResult(True, False, claimed[0], payload)
+        return self._claim_payload_task(event, "document.embed")
 
     def fetch_chunks(self, event: EmbedEvent) -> tuple[ChunkInput, ...]:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
-                cursor.execute(
-                    """
-                    SELECT d.status
-                    FROM documents AS d
-                    JOIN tasks AS t ON t.document_id = d.id
-                    WHERE t.id = %s
-                      AND t.document_id = %s
-                      AND t.tenant_id = %s
-                      AND d.id = %s
-                      AND d.tenant_id = %s
-                      AND t.task_type = 'document.embed'
-                    """,
-                    (
-                        event.task_id,
-                        event.document_id,
-                        event.tenant_id,
-                        event.document_id,
-                        event.tenant_id,
-                    ),
+                self._assert_document_completed(
+                    cursor, event, "document.embed", "embedding task not found"
                 )
-                row = cursor.fetchone()
-                if row is None:
-                    raise ValueError("embedding task not found")
-                if row[0] != "completed":
-                    raise ValueError(
-                        f"document is not completed: {row[0]}"
-                    )
 
                 cursor.execute(
                     """
@@ -110,7 +55,7 @@ class EmbeddingRepository(BaseTaskRepository):
     ) -> None:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
-                task = self._locked_task(cursor, event)
+                task = self._lock_payload_task(cursor, event, "document.embed")
                 if task is None:
                     raise ValueError("embedding task not found")
 
@@ -160,9 +105,11 @@ class EmbeddingRepository(BaseTaskRepository):
         self._fail_task_with(
             event,
             message,
-            lock_fn=self._locked_task,
+            lock_fn=lambda cursor, ev: self._lock_payload_task(
+                cursor, ev, "document.embed"
+            ),
             not_found_message="embedding task not found",
-            mark_failed_fn=self._mark_failed,
+            mark_failed_fn=self._mark_payload_task_failed,
         )
 
     def retry_or_fail(
@@ -172,49 +119,9 @@ class EmbeddingRepository(BaseTaskRepository):
             event,
             message,
             max_attempts,
-            lock_fn=self._locked_task,
+            lock_fn=lambda cursor, ev: self._lock_payload_task(
+                cursor, ev, "document.embed"
+            ),
             not_found_message="embedding task not found",
-            mark_failed_fn=self._mark_failed,
+            mark_failed_fn=self._mark_payload_task_failed,
         )
-
-    @staticmethod
-    def _locked_task(cursor, event: EmbedEvent):
-        cursor.execute(
-            """
-            SELECT t.status, t.attempts, t.payload
-            FROM tasks AS t
-            JOIN documents AS d ON d.id = t.document_id
-            WHERE t.id = %s AND t.document_id = %s AND t.tenant_id = %s
-              AND d.id = %s AND d.tenant_id = %s
-              AND t.task_type = 'document.embed'
-            FOR UPDATE;
-            """,
-            (
-                event.task_id,
-                event.document_id,
-                event.tenant_id,
-                event.document_id,
-                event.tenant_id,
-            ),
-        )
-        return cursor.fetchone()
-
-    @staticmethod
-    def _mark_failed(cursor, event: EmbedEvent, message: str) -> None:
-        cursor.execute(
-            """
-            UPDATE tasks
-            SET status = 'failed', error_message = %s,
-                updated_at = NOW()
-            WHERE id = %s AND document_id = %s AND tenant_id = %s
-              AND status = 'processing'
-            """,
-            (
-                message,
-                event.task_id,
-                event.document_id,
-                event.tenant_id,
-            ),
-        )
-        if cursor.rowcount != 1:
-            raise RuntimeError("task is not processing")

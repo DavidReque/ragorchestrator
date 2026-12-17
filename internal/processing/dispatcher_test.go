@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"log/slog"
 	"math"
 	"strings"
 	"testing"
@@ -526,6 +527,39 @@ func TestRunLogsPollingError(t *testing.T) {
 	require.Contains(t, buf.String(), "outbox: dispatch batch failed")
 	require.Contains(t, buf.String(), "database unavailable")
 	require.Equal(t, 2, repo.ClaimCalls)
+}
+
+func TestRunLogsStructuredErrorWhenSLoggerConfigured(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var buf bytes.Buffer
+	var repo *fakeOutboxRepository
+	repo = &fakeOutboxRepository{
+		ClaimErrors: []error{errors.New("database unavailable")},
+		OnClaim: func() {
+			if repo.ClaimCalls == 2 {
+				cancel()
+			}
+		},
+	}
+	dispatcher, err := NewDispatcher(repo, &fakePublisher{}, Config{
+		PollInterval: time.Millisecond,
+		BatchSize:    10,
+		Lease:        time.Second,
+		RetryBase:    time.Second,
+		RetryMax:     time.Minute,
+		Clock:        func() time.Time { return time.Unix(100, 0) },
+		SLogger:      slog.New(slog.NewJSONHandler(&buf, nil)),
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, dispatcher.Run(ctx))
+	require.Equal(t, 2, repo.ClaimCalls)
+
+	var entry map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &entry))
+	require.Equal(t, "outbox_dispatch_failed", entry["msg"])
+	require.Equal(t, "database unavailable", entry["error"])
 }
 
 func TestBackoffDoublesAndCaps(t *testing.T) {

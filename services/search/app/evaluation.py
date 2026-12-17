@@ -220,12 +220,12 @@ class ApiClient:
         return response.json()["results"]
 
     def ready_filenames(self) -> set[str]:
-        """Return filenames of documents whose status is 'ready'."""
+        """Return filenames of documents whose pipeline_status is 'ready'."""
         response = self._request("GET", "/documents", params={"limit": 100})
         return {
             doc["filename"]
             for doc in response.json()["documents"]
-            if doc.get("status") == "ready"
+            if doc.get("pipeline_status") == "ready"
         }
 
 

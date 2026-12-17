@@ -114,6 +114,49 @@ def test_claim_task_marks_processing_and_increments_attempts(
     )
 
 
+def test_processing_task_is_reclaimed(
+    repo, database_connection, chunk_event
+):
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            "UPDATE tasks SET status = 'processing', attempts = 1 WHERE id = %s",
+            (chunk_event.task_id,),
+        )
+    database_connection.commit()
+
+    result = repo.claim_task(chunk_event)
+
+    assert result.claimed is True
+    assert result.terminal is False
+    assert result.attempts == 2
+    status, attempts, _ = fetch_task(database_connection, chunk_event.task_id)
+    assert status == "processing"
+    assert attempts == 2
+
+
+def test_queued_task_at_max_attempts_is_marked_failed(
+    repo, database_connection, chunk_event
+):
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            "UPDATE tasks SET status = 'queued', attempts = 3 WHERE id = %s",
+            (chunk_event.task_id,),
+        )
+    database_connection.commit()
+
+    result = repo.claim_task(chunk_event)
+
+    assert result.claimed is False
+    assert result.terminal is True
+    assert result.attempts == 3
+    status, attempts, error_message = fetch_task(
+        database_connection, chunk_event.task_id
+    )
+    assert status == "failed"
+    assert attempts == 3
+    assert error_message is not None
+
+
 def test_completed_task_is_terminal(repo, database_connection, chunk_event):
     repo.claim_task(chunk_event)
     repo.complete_task(chunk_event, (make_chunk(0),), EMBEDDING)
@@ -126,6 +169,7 @@ def test_completed_task_is_terminal(repo, database_connection, chunk_event):
     assert fetch_document(database_connection, chunk_event.document_id)[0] == (
         "completed"
     )
+
 
 
 def test_fetch_pages_returns_page_order(
@@ -168,6 +212,7 @@ def test_fetch_pages_returns_page_order(
     assert fetch_document(database_connection, chunk_event.document_id)[0] == (
         "completed"
     )
+
 
 
 def test_complete_task_replaces_chunks_and_marks_completed(
@@ -224,6 +269,7 @@ def test_complete_task_replaces_chunks_and_marks_completed(
     )
 
 
+
 def test_complete_task_rolls_back_on_duplicate_chunk_index(
     repo, database_connection, chunk_event
 ):
@@ -275,6 +321,7 @@ def test_complete_task_rolls_back_on_duplicate_chunk_index(
     )
 
 
+
 def test_fail_task_bounds_error_to_1024_code_points(
     repo, database_connection, chunk_event
 ):
@@ -294,6 +341,7 @@ def test_fail_task_bounds_error_to_1024_code_points(
     )
 
 
+
 def test_retry_or_fail_requeues_below_limit(
     repo, database_connection, chunk_event
 ):
@@ -309,6 +357,7 @@ def test_retry_or_fail_requeues_below_limit(
     )
 
 
+
 def test_retry_or_fail_marks_failed_at_limit(
     repo, database_connection, chunk_event
 ):
@@ -322,6 +371,7 @@ def test_retry_or_fail_marks_failed_at_limit(
     assert fetch_document(database_connection, chunk_event.document_id)[0] == (
         "completed"
     )
+
 
 
 def test_phase_4_schema_contains_vector_embeddings(database_connection):

@@ -130,6 +130,29 @@ def test_processing_task_is_reclaimed(
     assert attempts == 2
 
 
+def test_queued_task_at_max_attempts_is_marked_failed(
+    repo, database_connection, embed_event
+):
+    with database_connection.cursor() as cursor:
+        cursor.execute(
+            "UPDATE tasks SET status = 'queued', attempts = 3 WHERE id = %s",
+            (embed_event.task_id,),
+        )
+    database_connection.commit()
+
+    result = repo.claim_task(embed_event)
+
+    assert result.claimed is False
+    assert result.terminal is True
+    assert result.attempts == 3
+    status, attempts, error_message = fetch_task(
+        database_connection, embed_event.task_id
+    )
+    assert status == "failed"
+    assert attempts == 3
+    assert error_message is not None
+
+
 def test_terminal_task_is_acknowledgeable(
     repo, database_connection, embed_event
 ):

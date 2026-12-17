@@ -309,3 +309,13 @@ func TestUploadServiceStoresMetadata(t *testing.T) {
 	require.Equal(t, store.TaskStatusQueued, result.Status)
 	require.Equal(t, docMetadata, repo.Document.Metadata)
 }
+
+func TestUploadServiceUsesConfiguredMaxUploadBytes(t *testing.T) {
+	repo, fileStorage := newSuccessfulFakes()
+	service := NewService(repo, fileStorage).WithMaxUploadBytes(4096)
+
+	_, err := upload(t, service, uuid.New())
+	require.NoError(t, err)
+	require.True(t, fileStorage.SaveCalled)
+	require.Equal(t, int64(4096), fileStorage.SaveLimit)
+}

@@ -3,10 +3,11 @@ package documents
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,6 +15,7 @@ import (
 	"ragorchestrator/internal/auth"
 	"ragorchestrator/internal/httpjson"
 	"ragorchestrator/internal/metadata"
+	"ragorchestrator/internal/observability"
 	"ragorchestrator/internal/storage"
 	"ragorchestrator/internal/store"
 )
@@ -28,11 +30,23 @@ const (
 type handler struct {
 	repo        store.DocumentRepository
 	fileStorage storage.Storage
+	logger      *slog.Logger
 }
 
 // NewHandler returns an http.Handler for the documents API.
-func NewHandler(repo store.DocumentRepository, fileStorage storage.Storage) http.Handler {
-	h := &handler{repo: repo, fileStorage: fileStorage}
+func NewHandler(repo store.DocumentRepository, fileStorage storage.Storage, loggers ...*slog.Logger) http.Handler {
+	var logger *slog.Logger
+	for _, candidate := range loggers {
+		if candidate != nil {
+			logger = candidate
+			break
+		}
+	}
+	if logger == nil {
+		logger = slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	}
+
+	h := &handler{repo: repo, fileStorage: fileStorage, logger: logger}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /documents", h.handleListDocuments)
 	mux.HandleFunc("GET /documents/{document_id}", h.handleGetDocument)
@@ -209,7 +223,14 @@ func (h *handler) handleDeleteDocument(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		if err := h.fileStorage.Delete(cleanupCtx, storagePath); err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
-				log.Printf("documents: failed to delete storage file %s: %v", storagePath, err)
+				h.logger.WarnContext(
+					r.Context(),
+					"document_file_delete_failed",
+					slog.String("request_id", observability.RequestIDFromContext(r.Context())),
+					slog.String("tenant_id", tenantID.String()),
+					slog.String("document_id", documentID.String()),
+					slog.String("error", sanitizeStorageError(err, storagePath)),
+				)
 			}
 		}
 	}
@@ -289,6 +310,22 @@ func (h *handler) handleUpdateDocumentMetadata(w http.ResponseWriter, r *http.Re
 	}
 
 	writeDocumentDetail(w, http.StatusOK, detail)
+}
+
+func sanitizeStorageError(err error, storagePath string) string {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) && pathErr.Err != nil {
+		msg := pathErr.Err.Error()
+		if storagePath != "" && strings.Contains(msg, storagePath) {
+			return "storage delete failed"
+		}
+		return msg
+	}
+	msg := err.Error()
+	if storagePath != "" && strings.Contains(msg, storagePath) {
+		return "storage delete failed"
+	}
+	return msg
 }
 
 func normalizeMetadata(raw map[string]any) map[string]any {

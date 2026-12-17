@@ -118,3 +118,38 @@ def test_phase_17_migration_down_drops_column_and_index_and_up_restores(
         cursor.execute(read_migration("000010_hybrid_search.up.sql"))
     database_connection.commit()
     assert_hybrid_search_migrated(database_connection)
+
+
+def test_phase_20_migration_is_idempotent_after_phase_2_and_down_keeps_column(
+    database_connection,
+):
+    with database_connection.cursor() as cursor:
+        cursor.execute(read_migration("000011_document_metadata.up.sql"))
+    database_connection.commit()
+    assert (
+        fetch_index_definition(
+            database_connection, "documents", "documents_metadata_gin_idx"
+        )
+        is not None
+    )
+
+    with database_connection.cursor() as cursor:
+        cursor.execute(read_migration("000011_document_metadata.down.sql"))
+        cursor.execute(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'documents'
+              AND column_name = 'metadata'
+            """
+        )
+        col = cursor.fetchone()
+    database_connection.commit()
+    assert col == ("metadata",)
+    assert (
+        fetch_index_definition(
+            database_connection, "documents", "documents_metadata_gin_idx"
+        )
+        is None
+    )

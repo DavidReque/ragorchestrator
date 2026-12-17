@@ -54,7 +54,7 @@ class FakeRepository:
             raise self.claim_error
         if self.claim_result is not None:
             return self.claim_result
-        return ClaimResult(True, False, False, event.storage_path, 1)
+        return ClaimResult(True, False, event.storage_path, 1)
 
     def complete_task(self, event, result, parser_version, chunking):
         self.events.append("complete")
@@ -224,8 +224,8 @@ def test_transient_failure_requeues(
 @pytest.mark.parametrize(
     "claim_result",
     [
-        ClaimResult(False, True, False, "/ignored.pdf", 2),
-        ClaimResult(False, False, False, None, 0),
+        ClaimResult(False, True, "/ignored.pdf", 2),
+        ClaimResult(False, False, None, 0),
     ],
 )
 def test_duplicate_or_missing_task_is_acknowledged(
@@ -244,7 +244,7 @@ def test_processing_task_is_reclaimed_and_completed_before_ack(
     fake_channel, repository, settings, method, valid_body, extraction, events, tmp_path
 ):
     repository.claim_result = ClaimResult(
-        True, False, False, str(tmp_path / "document.pdf"), 2
+        True, False, str(tmp_path / "document.pdf"), 2
     )
 
     process_message(
@@ -266,7 +266,7 @@ def test_pending_nonclaimable_task_with_storage_path_requeues(
     fake_channel, repository, settings, method, valid_body, events
 ):
     repository.claim_result = ClaimResult(
-        False, False, False, "/uploads/pending.pdf", 2
+        False, False, "/uploads/pending.pdf", 2
     )
 
     process_message(fake_channel, method(20), None, valid_body, repository, settings)
@@ -312,7 +312,7 @@ def test_storage_path_mismatch_is_permanently_failed(
     fake_channel, repository, settings, method, valid_body, tmp_path
 ):
     repository.claim_result = ClaimResult(
-        True, False, False, str(tmp_path / "different.pdf"), 1
+        True, False, str(tmp_path / "different.pdf"), 1
     )
 
     process_message(fake_channel, method(14), None, valid_body, repository, settings)
@@ -327,7 +327,7 @@ def test_invalid_storage_path_is_permanently_failed(
     outside = tmp_path.parent / "outside.pdf"
     payload = json.loads(valid_body)
     payload["storage_path"] = str(outside)
-    repository.claim_result = ClaimResult(True, False, False, str(outside), 1)
+    repository.claim_result = ClaimResult(True, False, str(outside), 1)
 
     process_message(
         fake_channel,

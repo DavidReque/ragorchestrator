@@ -258,3 +258,123 @@ class BaseTaskRepository:
 
                 mark_failed_fn(cursor, event, bounded_message)
                 return False
+
+    @staticmethod
+    def _lock_payload_task(cursor: Any, event: Any, task_type: str) -> Any:
+        cursor.execute(
+            """
+            SELECT t.status, t.attempts, t.payload
+            FROM tasks AS t
+            JOIN documents AS d ON d.id = t.document_id
+            WHERE t.id = %s
+              AND t.document_id = %s
+              AND t.tenant_id = %s
+              AND d.id = %s
+              AND d.tenant_id = %s
+              AND t.task_type = %s
+            FOR UPDATE
+            """,
+            (
+                event.task_id,
+                event.document_id,
+                event.tenant_id,
+                event.document_id,
+                event.tenant_id,
+                task_type,
+            ),
+        )
+        return cursor.fetchone()
+
+    @staticmethod
+    def _mark_payload_task_failed(
+        cursor: Any,
+        event: Any,
+        message: str,
+        *,
+        allowed_statuses: tuple[str, ...] = ("queued", "processing"),
+    ) -> None:
+        placeholders = ", ".join("%s" for _ in allowed_statuses)
+        cursor.execute(
+            f"""
+            UPDATE tasks
+            SET status = 'failed', error_message = %s,
+                updated_at = NOW()
+            WHERE id = %s AND document_id = %s AND tenant_id = %s
+              AND status IN ({placeholders})
+            """,
+            (
+                message,
+                event.task_id,
+                event.document_id,
+                event.tenant_id,
+                *allowed_statuses,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise RuntimeError("task is not processing")
+
+    def _claim_payload_task(self, event: Any, task_type: str) -> ClaimResult:
+        with self._transaction() as connection:
+            with connection.cursor() as cursor:
+                task = self._lock_payload_task(cursor, event, task_type)
+                if task is None:
+                    return ClaimResult(False, False, 0, None)
+
+                status, attempts, payload = task
+                if status in {"completed", "failed"}:
+                    return ClaimResult(False, True, attempts, payload)
+                if status not in {"queued", "processing"}:
+                    return ClaimResult(False, False, attempts, payload)
+
+                if attempts >= self._max_attempts:
+                    self._mark_payload_task_failed(
+                        cursor, event, self._ATTEMPT_LIMIT_MESSAGE
+                    )
+                    return ClaimResult(False, True, attempts, payload)
+
+                cursor.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'processing', attempts = attempts + 1,
+                        error_message = NULL, updated_at = NOW()
+                    WHERE id = %s AND document_id = %s AND tenant_id = %s
+                      AND status IN ('queued', 'processing')
+                    RETURNING attempts
+                    """,
+                    (event.task_id, event.document_id, event.tenant_id),
+                )
+                claimed = cursor.fetchone()
+                if claimed is None:
+                    return ClaimResult(False, False, attempts, payload)
+                return ClaimResult(True, False, claimed[0], payload)
+
+    @staticmethod
+    def _assert_document_completed(
+        cursor: Any, event: Any, task_type: str, not_found_message: str
+    ) -> None:
+        cursor.execute(
+            """
+            SELECT d.status
+            FROM documents AS d
+            JOIN tasks AS t ON t.document_id = d.id
+            WHERE t.id = %s
+              AND t.document_id = %s
+              AND t.tenant_id = %s
+              AND d.id = %s
+              AND d.tenant_id = %s
+              AND t.task_type = %s
+            """,
+            (
+                event.task_id,
+                event.document_id,
+                event.tenant_id,
+                event.document_id,
+                event.tenant_id,
+                task_type,
+            ),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            raise ValueError(not_found_message)
+        if row[0] != "completed":
+            raise ValueError(f"document is not completed: {row[0]}")

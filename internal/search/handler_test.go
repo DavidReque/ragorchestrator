@@ -17,29 +17,17 @@ import (
 )
 
 type fakeSearcher struct {
-	results        []Result
-	err            error
-	calls          int
-	tenantID       uuid.UUID
-	query          string
-	limit          int
-	documentIDs    []uuid.UUID
-	minScore       *float64
-	mode           string
-	rerank         bool
-	metadataFilter map[string]any
+	results  []Result
+	err      error
+	calls    int
+	tenantID uuid.UUID
+	params   query.Params
 }
 
-func (f *fakeSearcher) Search(_ context.Context, tenantID uuid.UUID, query string, limit int, documentIDs []uuid.UUID, minScore *float64, mode string, rerank bool, metadataFilter map[string]any) ([]Result, error) {
+func (f *fakeSearcher) Search(_ context.Context, tenantID uuid.UUID, params query.Params) ([]Result, error) {
 	f.calls++
 	f.tenantID = tenantID
-	f.query = query
-	f.limit = limit
-	f.documentIDs = documentIDs
-	f.minScore = minScore
-	f.mode = mode
-	f.rerank = rerank
-	f.metadataFilter = metadataFilter
+	f.params = params
 	return f.results, f.err
 }
 
@@ -78,13 +66,11 @@ func TestSearchReturnsResultsAndPassesArguments(t *testing.T) {
 	require.JSONEq(t, `{"results":[{"document_id":"`+testTenantID.String()+`","filename":"manual.pdf","chunk_index":2,"page_start":3,"page_end":4,"content":"texto","score":0.82}]}`, response.Body.String())
 	require.Equal(t, 1, searcher.calls)
 	require.Equal(t, testTenantID, searcher.tenantID)
-	require.Equal(t, "consulta", searcher.query)
-	require.Equal(t, 10, searcher.limit)
-	require.Nil(t, searcher.documentIDs)
-	require.Nil(t, searcher.minScore)
-	require.Equal(t, query.ModeSemantic, searcher.mode)
-	require.False(t, searcher.rerank)
-	require.Nil(t, searcher.metadataFilter)
+	require.Equal(t, query.Params{
+		Query: "consulta",
+		Limit: 10,
+		Mode:  query.ModeSemantic,
+	}, searcher.params)
 }
 
 func TestSearchAcceptsAndDeduplicatesDocumentIDs(t *testing.T) {
@@ -98,13 +84,13 @@ func TestSearchAcceptsAndDeduplicatesDocumentIDs(t *testing.T) {
 	))
 
 	require.Equal(t, http.StatusOK, response.Code)
-	require.Equal(t, []uuid.UUID{id1, id2}, searcher.documentIDs)
+	require.Equal(t, []uuid.UUID{id1, id2}, searcher.params.DocumentIDs)
 
 	searcherNull := &fakeSearcher{}
 	responseNull := serveSearch(searcherNull, newSearchRequest(testTenantID, `{"query":"consulta","document_ids":null}`))
 
 	require.Equal(t, http.StatusOK, responseNull.Code)
-	require.Nil(t, searcherNull.documentIDs)
+	require.Nil(t, searcherNull.params.DocumentIDs)
 }
 
 func TestSearchAcceptsMetadataFilter(t *testing.T) {
@@ -114,12 +100,12 @@ func TestSearchAcceptsMetadataFilter(t *testing.T) {
 	response := serveSearch(searcher, newSearchRequest(testTenantID, body))
 
 	require.Equal(t, http.StatusOK, response.Code)
-	require.Equal(t, []uuid.UUID{docID}, searcher.documentIDs)
+	require.Equal(t, []uuid.UUID{docID}, searcher.params.DocumentIDs)
 	require.Equal(t, map[string]any{
 		"department": "legal",
 		"year":       float64(2026),
 		"active":     true,
-	}, searcher.metadataFilter)
+	}, searcher.params.MetadataFilter)
 
 	for _, nullBody := range []string{
 		`{"query":"consulta"}`,
@@ -128,7 +114,7 @@ func TestSearchAcceptsMetadataFilter(t *testing.T) {
 		s := &fakeSearcher{}
 		resp := serveSearch(s, newSearchRequest(testTenantID, nullBody))
 		require.Equal(t, http.StatusOK, resp.Code)
-		require.Nil(t, s.metadataFilter)
+		require.Nil(t, s.params.MetadataFilter)
 	}
 }
 
@@ -148,7 +134,7 @@ func TestSearchAcceptsLimitRange(t *testing.T) {
 			response := serveSearch(searcher, newSearchRequest(testTenantID, `{"query":"consulta","limit":`+strconv.Itoa(limit)+`}`))
 
 			require.Equal(t, http.StatusOK, response.Code)
-			require.Equal(t, limit, searcher.limit)
+			require.Equal(t, limit, searcher.params.Limit)
 		})
 	}
 }
@@ -175,10 +161,10 @@ func TestSearchAcceptsMinScoreRange(t *testing.T) {
 
 			require.Equal(t, http.StatusOK, response.Code)
 			if test.want == nil {
-				require.Nil(t, searcher.minScore)
+				require.Nil(t, searcher.params.MinScore)
 			} else {
-				require.NotNil(t, searcher.minScore)
-				require.Equal(t, *test.want, *searcher.minScore)
+				require.NotNil(t, searcher.params.MinScore)
+				require.Equal(t, *test.want, *searcher.params.MinScore)
 			}
 		})
 	}
@@ -203,7 +189,7 @@ func TestSearchAcceptsMode(t *testing.T) {
 
 			require.Equal(t, http.StatusOK, response.Code)
 			require.Equal(t, 1, searcher.calls)
-			require.Equal(t, test.want, searcher.mode)
+			require.Equal(t, test.want, searcher.params.Mode)
 		})
 	}
 }
@@ -227,7 +213,7 @@ func TestSearchAcceptsRerank(t *testing.T) {
 
 			require.Equal(t, http.StatusOK, response.Code)
 			require.Equal(t, 1, searcher.calls)
-			require.Equal(t, test.want, searcher.rerank)
+			require.Equal(t, test.want, searcher.params.Rerank)
 		})
 	}
 }

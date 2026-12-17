@@ -26,7 +26,7 @@ from .metrics import SearchMetrics
 from .provider import QueryEmbeddingProvider, QueryTooLongError
 from .repository import SearchRepository
 from .reranker import RerankerProvider
-from .service import SearchService, TenantInactiveError
+from .service import SearchQuery, SearchService, TenantInactiveError
 
 
 MAX_DOCUMENT_IDS = 50
@@ -125,6 +125,18 @@ class _TenantQueryRequest(BaseModel):
                 seen.add(parsed)
                 ordered.append(parsed)
         return tuple(ordered)
+
+    def to_search_query(self) -> SearchQuery:
+        return SearchQuery(
+            tenant_id=self.tenant_id,
+            query=self.query,
+            limit=self.limit,
+            document_ids=self.document_ids,
+            min_score=self.min_score,
+            mode=self.mode,
+            rerank=self.rerank,
+            metadata_filter=self.metadata_filter,
+        )
 
 
 class SearchRequest(_TenantQueryRequest):
@@ -288,16 +300,7 @@ def create_app(
     def search(request: SearchRequest) -> Any:
         return _handle_query_endpoint(
             search_service,
-            lambda svc: svc.search(
-                request.tenant_id,
-                request.query,
-                request.limit,
-                request.document_ids,
-                request.min_score,
-                request.mode,
-                request.rerank,
-                request.metadata_filter,
-            ),
+            lambda svc: svc.search(request.to_search_query()),
             lambda results: {"results": results},
         )
 
@@ -306,16 +309,7 @@ def create_app(
         if request.stream:
             return _handle_query_endpoint(
                 answer_service,
-                lambda svc: svc.answer_stream(
-                    request.tenant_id,
-                    request.query,
-                    request.limit,
-                    request.document_ids,
-                    request.min_score,
-                    request.mode,
-                    request.rerank,
-                    request.metadata_filter,
-                ),
+                lambda svc: svc.answer_stream(request.to_search_query()),
                 lambda events: StreamingResponse(
                     events,
                     media_type="text/event-stream",
@@ -327,16 +321,7 @@ def create_app(
             )
         return _handle_query_endpoint(
             answer_service,
-            lambda svc: svc.answer(
-                request.tenant_id,
-                request.query,
-                request.limit,
-                request.document_ids,
-                request.min_score,
-                request.mode,
-                request.rerank,
-                request.metadata_filter,
-            ),
+            lambda svc: svc.answer(request.to_search_query()),
             lambda result: {
                 "answer": result.answer,
                 "citations": result.citations,

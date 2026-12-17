@@ -1,4 +1,4 @@
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import time
 from typing import Any
 from uuid import UUID
@@ -16,6 +16,18 @@ RERANK_CANDIDATE_MULTIPLIER = 4
 
 class TenantInactiveError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class SearchQuery:
+    tenant_id: UUID
+    query: str
+    limit: int
+    document_ids: tuple[UUID, ...] | None = None
+    min_score: float | None = None
+    mode: str = "semantic"
+    rerank: bool = False
+    metadata_filter: dict[str, Any] | None = None
 
 
 def _rerank_candidate_limit(limit: int, max_candidates: int) -> int:
@@ -42,79 +54,49 @@ class SearchService:
         self._rerank_max_candidates = rerank_max_candidates
         self._metrics = metrics
 
-    def search(
-        self,
-        tenant_id: UUID,
-        query: str,
-        limit: int,
-        document_ids: tuple[UUID, ...] | None = None,
-        min_score: float | None = None,
-        mode: str = "semantic",
-        rerank: bool = False,
-        metadata_filter: dict[str, Any] | None = None,
-    ) -> tuple[SearchResult, ...]:
-        if rerank and self._reranker is None:
+    def search(self, params: SearchQuery) -> tuple[SearchResult, ...]:
+        if params.rerank and self._reranker is None:
             raise RerankerUnavailableError("reranker is not configured")
-        if not self._repository.tenant_is_active(tenant_id):
+        if not self._repository.tenant_is_active(params.tenant_id):
             raise TenantInactiveError("tenant is inactive or missing")
-        vector = self._provider.embed_query(query)
-        if not rerank:
-            return self._retrieve(
-                tenant_id,
-                query,
-                vector,
-                limit,
-                document_ids,
-                min_score,
-                mode,
-                metadata_filter,
-            )
-        candidate_limit = _rerank_candidate_limit(limit, self._rerank_max_candidates)
-        # Defer min_score until after reranking because cross-encoder scores replace stage-1 scores.
-        candidates = self._retrieve(
-            tenant_id,
-            query,
-            vector,
-            candidate_limit,
-            document_ids,
-            None,
-            mode,
-            metadata_filter,
+        vector = self._provider.embed_query(params.query)
+        if not params.rerank:
+            return self._retrieve(params, vector, params.limit, params.min_score)
+        candidate_limit = _rerank_candidate_limit(
+            params.limit, self._rerank_max_candidates
         )
-        return self._rerank(query, candidates, limit, min_score)
+        # Defer min_score until after reranking because cross-encoder scores replace stage-1 scores.
+        candidates = self._retrieve(params, vector, candidate_limit, None)
+        return self._rerank(params.query, candidates, params.limit, params.min_score)
 
     def _retrieve(
         self,
-        tenant_id: UUID,
-        query: str,
+        params: SearchQuery,
         vector: tuple[float, ...],
         limit: int,
-        document_ids: tuple[UUID, ...] | None,
         min_score: float | None,
-        mode: str,
-        metadata_filter: dict[str, Any] | None,
     ) -> tuple[SearchResult, ...]:
-        if mode == "hybrid":
+        if params.mode == "hybrid":
             return self._repository.search_hybrid(
-                tenant_id,
-                query,
+                params.tenant_id,
+                params.query,
                 vector,
                 limit,
                 self._embedding.model_name,
                 self._embedding.version,
-                document_ids,
+                params.document_ids,
                 min_score,
-                metadata_filter,
+                params.metadata_filter,
             )
         return self._repository.search(
-            tenant_id,
+            params.tenant_id,
             vector,
             limit,
             self._embedding.model_name,
             self._embedding.version,
-            document_ids,
+            params.document_ids,
             min_score,
-            metadata_filter,
+            params.metadata_filter,
         )
 
     def _rerank(

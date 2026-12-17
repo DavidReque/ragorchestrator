@@ -258,3 +258,143 @@ func TestPostInternal(t *testing.T) {
 		require.ErrorIs(t, err, errUnavailable)
 	})
 }
+
+func TestParseParams(t *testing.T) {
+	id1 := uuid.New()
+	id2 := uuid.New()
+
+	t.Run("applies defaults for optional fields", func(t *testing.T) {
+		params, ok := ParseParams(Request{Query: "  consulta  "}, 10, 50)
+		require.True(t, ok)
+		require.Equal(t, Params{
+			Query: "consulta",
+			Limit: 10,
+			Mode:  ModeSemantic,
+		}, params)
+	})
+
+	t.Run("accepts explicit valid options", func(t *testing.T) {
+		limit := 5
+		rawIDs := []string{id1.String(), id2.String(), id1.String()}
+		minScore := 0.75
+		mode := ModeHybrid
+		rerank := true
+		filter := map[string]any{"department": "legal", "year": float64(2026)}
+
+		params, ok := ParseParams(Request{
+			Query:          "consulta",
+			Limit:          &limit,
+			DocumentIDs:    &rawIDs,
+			MinScore:       &minScore,
+			Mode:           &mode,
+			Rerank:         &rerank,
+			MetadataFilter: &filter,
+		}, 10, 50)
+		require.True(t, ok)
+		require.Equal(t, Params{
+			Query:          "consulta",
+			Limit:          5,
+			DocumentIDs:    []uuid.UUID{id1, id2},
+			MinScore:       &minScore,
+			Mode:           ModeHybrid,
+			Rerank:         true,
+			MetadataFilter: filter,
+		}, params)
+	})
+
+	t.Run("rejects invalid inputs", func(t *testing.T) {
+		badLimitLow := 0
+		badLimitHigh := 51
+		badIDs := []string{"not-a-uuid"}
+		badScore := 1.5
+		badMode := "bm25"
+		badFilter := map[string]any{"nested": map[string]any{"a": 1}}
+
+		cases := []struct {
+			name string
+			req  Request
+		}{
+			{name: "empty query", req: Request{Query: "   "}},
+			{name: "limit below 1", req: Request{Query: "q", Limit: &badLimitLow}},
+			{name: "limit above max", req: Request{Query: "q", Limit: &badLimitHigh}},
+			{name: "invalid document_ids", req: Request{Query: "q", DocumentIDs: &badIDs}},
+			{name: "invalid min_score", req: Request{Query: "q", MinScore: &badScore}},
+			{name: "invalid mode", req: Request{Query: "q", Mode: &badMode}},
+			{name: "invalid metadata_filter", req: Request{Query: "q", MetadataFilter: &badFilter}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, ok := ParseParams(tc.req, 10, 50)
+				require.False(t, ok)
+			})
+		}
+	})
+}
+
+func TestParamsToInternalRequestPreservesZeroFieldsForOmitEmpty(t *testing.T) {
+	tenantID := uuid.New()
+	req := Params{Query: "consulta", Limit: 5}.ToInternalRequest(tenantID, false)
+
+	require.Equal(t, tenantID, req.TenantID)
+	require.Equal(t, "consulta", req.Query)
+	require.Equal(t, 5, req.Limit)
+	require.Empty(t, req.Mode)
+	require.False(t, req.Rerank)
+	require.False(t, req.Stream)
+	require.Nil(t, req.DocumentIDs)
+	require.Nil(t, req.MinScore)
+	require.Nil(t, req.MetadataFilter)
+
+	encoded, err := json.Marshal(req)
+	require.NoError(t, err)
+	raw := string(encoded)
+	require.NotContains(t, raw, `"document_ids"`)
+	require.NotContains(t, raw, `"min_score"`)
+	require.NotContains(t, raw, `"mode"`)
+	require.NotContains(t, raw, `"rerank"`)
+	require.NotContains(t, raw, `"metadata_filter"`)
+	require.NotContains(t, raw, `"stream"`)
+}
+
+func TestNewHTTPClient(t *testing.T) {
+	baseURL, httpClient, err := NewHTTPClient("  http://search:8090/// ", "search", 2*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, "http://search:8090", baseURL)
+	require.NotNil(t, httpClient)
+	require.Equal(t, 2*time.Second, httpClient.Timeout)
+
+	for _, invalidURL := range []string{"", "not-a-url", "ftp://search:8090", "/relative"} {
+		_, _, err := NewHTTPClient(invalidURL, "answer", time.Second)
+		require.Error(t, err)
+		require.ErrorContains(t, err, "answer")
+	}
+
+	_, _, err = NewHTTPClient("http://search:8090", "search", 0)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "search")
+}
+
+func TestWriteError(t *testing.T) {
+	errInvalid := errors.New("invalid")
+	errInactive := errors.New("inactive")
+	errOther := errors.New("other")
+
+	cases := []struct {
+		name     string
+		err      error
+		wantCode int
+		wantBody string
+	}{
+		{name: "invalid", err: errInvalid, wantCode: http.StatusBadRequest, wantBody: `{"error":"bad_request"}`},
+		{name: "inactive", err: errInactive, wantCode: http.StatusNotFound, wantBody: `{"error":"tenant_inactive"}`},
+		{name: "unavailable", err: errOther, wantCode: http.StatusServiceUnavailable, wantBody: `{"error":"service_unavailable"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			WriteError(rec, tc.err, errInvalid, errInactive)
+			require.Equal(t, tc.wantCode, rec.Code)
+			require.JSONEq(t, tc.wantBody, rec.Body.String())
+		})
+	}
+}

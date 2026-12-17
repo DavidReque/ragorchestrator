@@ -83,32 +83,32 @@ func (s *localStorage) SavePDF(ctx context.Context, src io.Reader, originalFilen
 		if n > 0 {
 			return true, nil
 		}
-		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 			return false, err
 		}
 		return false, nil
 	}
 	// Read the first 5 bytes to check for the PDF header
 	prefix := make([]byte, 5)
-	prefixCount, err := io.ReadFull(limited, prefix) // ReadFull returns io.ErrUnexpectedEOF if fewer than len(prefix) bytes are read
+	prefixCount, readErr := io.ReadFull(limited, prefix) // ReadFull returns io.ErrUnexpectedEOF if fewer than len(prefix) bytes are read
 	if prefixCount > 0 {
 		if _, writeErr := writer.Write(prefix[:prefixCount]); writeErr != nil {
 			return StoredFile{}, writeErr
 		}
 	}
 	// Check for overflow after reading the prefix
-	overflow, err := checkOverflow()
-	if err != nil {
-		return StoredFile{}, err
+	overflow, overflowErr := checkOverflow()
+	if overflowErr != nil {
+		return StoredFile{}, overflowErr
 	}
 	if overflow {
 		return StoredFile{}, ErrSizeExceeded
 	}
-	if err != nil {
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
+	if readErr != nil {
+		if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
 			return StoredFile{}, ErrInvalidPDF
 		}
-		return StoredFile{}, err
+		return StoredFile{}, readErr
 	}
 	if string(prefix) != "%PDF-" {
 		return StoredFile{}, ErrInvalidPDF

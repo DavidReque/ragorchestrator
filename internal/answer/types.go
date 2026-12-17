@@ -6,6 +6,8 @@ import (
 	"io"
 
 	"github.com/google/uuid"
+
+	"ragorchestrator/internal/query"
 )
 
 var (
@@ -31,6 +33,6 @@ type Response struct {
 }
 
 type Answerer interface {
-	Answer(context.Context, uuid.UUID, string, int, []uuid.UUID, *float64, string, bool, map[string]any) (Response, error)
-	AnswerStream(context.Context, uuid.UUID, string, int, []uuid.UUID, *float64, string, bool, map[string]any) (io.ReadCloser, error)
+	Answer(context.Context, uuid.UUID, query.Params) (Response, error)
+	AnswerStream(context.Context, uuid.UUID, query.Params) (io.ReadCloser, error)
 }

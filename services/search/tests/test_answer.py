@@ -7,6 +7,7 @@ from app.answer import AnswerResult, AnswerService, Citation
 from app.llm import LLMProviderError
 from app.metrics import SearchMetrics
 from app.repository import SearchResult
+from app.service import SearchQuery
 
 
 TENANT_ID = uuid4()
@@ -32,29 +33,8 @@ class FakeSearch:
         self.error = error
         self.calls = []
 
-    def search(
-        self,
-        tenant_id,
-        query,
-        limit,
-        document_ids=None,
-        min_score=None,
-        mode="semantic",
-        rerank=False,
-        metadata_filter=None,
-    ):
-        self.calls.append(
-            (
-                tenant_id,
-                query,
-                limit,
-                document_ids,
-                min_score,
-                mode,
-                rerank,
-                metadata_filter,
-            )
-        )
+    def search(self, params: SearchQuery):
+        self.calls.append(params)
         if self.error is not None:
             raise self.error
         return self.results
@@ -114,9 +94,11 @@ def test_answer_passes_tenant_query_and_min_of_limit_and_cap(requested, cap, exp
     search = FakeSearch(results=(sample_result(),))
     service = AnswerService(search, FakeLLM(), cap)
 
-    service.answer(TENANT_ID, "consulta", requested)
+    service.answer(SearchQuery(tenant_id=TENANT_ID, query="consulta", limit=requested))
 
-    assert search.calls == [(TENANT_ID, "consulta", expected, None, None, "semantic", False, None)]
+    assert search.calls == [
+        SearchQuery(tenant_id=TENANT_ID, query="consulta", limit=expected)
+    ]
 
 
 def test_answer_forwards_document_ids_to_search():
@@ -124,9 +106,23 @@ def test_answer_forwards_document_ids_to_search():
     search = FakeSearch(results=(sample_result(),))
     service = AnswerService(search, FakeLLM(), 5)
 
-    service.answer(TENANT_ID, "consulta", 4, doc_ids)
+    service.answer(
+        SearchQuery(
+            tenant_id=TENANT_ID,
+            query="consulta",
+            limit=4,
+            document_ids=doc_ids,
+        )
+    )
 
-    assert search.calls == [(TENANT_ID, "consulta", 4, doc_ids, None, "semantic", False, None)]
+    assert search.calls == [
+        SearchQuery(
+            tenant_id=TENANT_ID,
+            query="consulta",
+            limit=4,
+            document_ids=doc_ids,
+        )
+    ]
 
 
 def test_answer_forwards_min_score_to_search():
@@ -134,9 +130,25 @@ def test_answer_forwards_min_score_to_search():
     search = FakeSearch(results=(sample_result(),))
     service = AnswerService(search, FakeLLM(), 5)
 
-    service.answer(TENANT_ID, "consulta", 4, doc_ids, 0.8)
+    service.answer(
+        SearchQuery(
+            tenant_id=TENANT_ID,
+            query="consulta",
+            limit=4,
+            document_ids=doc_ids,
+            min_score=0.8,
+        )
+    )
 
-    assert search.calls == [(TENANT_ID, "consulta", 4, doc_ids, 0.8, "semantic", False, None)]
+    assert search.calls == [
+        SearchQuery(
+            tenant_id=TENANT_ID,
+            query="consulta",
+            limit=4,
+            document_ids=doc_ids,
+            min_score=0.8,
+        )
+    ]
 
 
 def test_answer_returns_grounded_text_with_mapped_citations():
@@ -159,7 +171,9 @@ def test_answer_returns_grounded_text_with_mapped_citations():
     llm = FakeLLM(response="Revisa el filtro [1] y la válvula [2].")
     service = AnswerService(FakeSearch(results=(first, second)), llm, 5)
 
-    result = service.answer(TENANT_ID, "mantenimiento", 5)
+    result = service.answer(
+        SearchQuery(tenant_id=TENANT_ID, query="mantenimiento", limit=5)
+    )
 
     assert result == AnswerResult(
         answer="Revisa el filtro [1] y la válvula [2].",
@@ -199,7 +213,7 @@ def test_only_referenced_sources_are_returned():
     llm = FakeLLM(response="solo la primera [1]")
     service = AnswerService(FakeSearch(results=(first, second)), llm, 5)
 
-    result = service.answer(TENANT_ID, "consulta", 5)
+    result = service.answer(SearchQuery(tenant_id=TENANT_ID, query="consulta", limit=5))
 
     assert [citation.id for citation in result.citations] == [1]
 
@@ -210,7 +224,7 @@ def test_citations_are_deduplicated_in_first_use_order():
     llm = FakeLLM(response="[2] primero, luego [1] y otra vez [2].")
     service = AnswerService(FakeSearch(results=(first, second)), llm, 5)
 
-    result = service.answer(TENANT_ID, "consulta", 5)
+    result = service.answer(SearchQuery(tenant_id=TENANT_ID, query="consulta", limit=5))
 
     assert [citation.id for citation in result.citations] == [2, 1]
 
@@ -229,7 +243,7 @@ def test_invalid_or_missing_citations_return_no_evidence(text):
     llm = FakeLLM(response=text)
     service = AnswerService(FakeSearch(results=results), llm, 5)
 
-    result = service.answer(TENANT_ID, "consulta", 5)
+    result = service.answer(SearchQuery(tenant_id=TENANT_ID, query="consulta", limit=5))
 
     assert result == AnswerResult(answer=None, citations=())
 
@@ -238,7 +252,7 @@ def test_empty_search_returns_no_evidence_without_calling_llm():
     llm = FakeLLM()
     service = AnswerService(FakeSearch(results=()), llm, 5)
 
-    result = service.answer(TENANT_ID, "consulta", 5)
+    result = service.answer(SearchQuery(tenant_id=TENANT_ID, query="consulta", limit=5))
 
     assert result == AnswerResult(answer=None, citations=())
     assert llm.system_prompts == []
@@ -249,7 +263,7 @@ def test_system_prompt_marks_sources_untrusted_and_requires_supplied_citations()
     llm = FakeLLM(response="respuesta [1]")
     service = AnswerService(FakeSearch(results=(sample_result(),)), llm, 5)
 
-    service.answer(TENANT_ID, "consulta", 5)
+    service.answer(SearchQuery(tenant_id=TENANT_ID, query="consulta", limit=5))
 
     prompt = llm.system_prompts[0]
     lowered = prompt.lower()
@@ -266,7 +280,7 @@ def test_search_error_propagates():
     service = AnswerService(search, FakeLLM(), 5)
 
     with pytest.raises(RuntimeError, match="database down"):
-        service.answer(TENANT_ID, "consulta", 5)
+        service.answer(SearchQuery(tenant_id=TENANT_ID, query="consulta", limit=5))
 
 
 def test_llm_error_propagates():
@@ -274,7 +288,7 @@ def test_llm_error_propagates():
     service = AnswerService(FakeSearch(results=(sample_result(),)), llm, 5)
 
     with pytest.raises(LLMProviderError, match="provider down"):
-        service.answer(TENANT_ID, "consulta", 5)
+        service.answer(SearchQuery(tenant_id=TENANT_ID, query="consulta", limit=5))
 
 
 def test_answer_service_forwards_mode_and_skips_llm_when_hybrid_min_score_filters_all():
@@ -282,10 +296,26 @@ def test_answer_service_forwards_mode_and_skips_llm_when_hybrid_min_score_filter
     llm = FakeLLM()
     service = AnswerService(search, llm, 5)
 
-    result = service.answer(TENANT_ID, "consulta", 4, None, 0.8, mode="hybrid")
+    result = service.answer(
+        SearchQuery(
+            tenant_id=TENANT_ID,
+            query="consulta",
+            limit=4,
+            min_score=0.8,
+            mode="hybrid",
+        )
+    )
 
     assert result == AnswerResult(answer=None, citations=())
-    assert search.calls == [(TENANT_ID, "consulta", 4, None, 0.8, "hybrid", False, None)]
+    assert search.calls == [
+        SearchQuery(
+            tenant_id=TENANT_ID,
+            query="consulta",
+            limit=4,
+            min_score=0.8,
+            mode="hybrid",
+        )
+    ]
     assert llm.system_prompts == []
     assert llm.user_prompts == []
 
@@ -294,10 +324,14 @@ def test_answer_service_forwards_rerank_to_search():
     search = FakeSearch(results=(sample_result(),))
     service = AnswerService(search, FakeLLM(response="respuesta [1]"), 5)
 
-    result = service.answer(TENANT_ID, "consulta", 4, rerank=True)
+    result = service.answer(
+        SearchQuery(tenant_id=TENANT_ID, query="consulta", limit=4, rerank=True)
+    )
 
     assert result.answer == "respuesta [1]"
-    assert search.calls == [(TENANT_ID, "consulta", 4, None, None, "semantic", True, None)]
+    assert search.calls == [
+        SearchQuery(tenant_id=TENANT_ID, query="consulta", limit=4, rerank=True)
+    ]
 
 
 def _parse_sse_frames(frames):
@@ -327,7 +361,11 @@ def test_answer_stream_yields_deltas_then_done_with_citations_and_ok_metric():
     llm = FakeLLM(stream_chunks=("Revisa ", "el filtro [1]."))
     service = AnswerService(FakeSearch(results=(first,)), llm, 5, metrics=metrics)
 
-    frames = list(service.answer_stream(TENANT_ID, "mantenimiento", 5))
+    frames = list(
+        service.answer_stream(
+            SearchQuery(tenant_id=TENANT_ID, query="mantenimiento", limit=5)
+        )
+    )
 
     assert _parse_sse_frames(frames) == [
         ("delta", {"delta": "Revisa "}),
@@ -360,7 +398,11 @@ def test_answer_stream_returns_only_done_when_no_search_results():
     llm = FakeLLM()
     service = AnswerService(FakeSearch(results=()), llm, 5)
 
-    frames = list(service.answer_stream(TENANT_ID, "consulta", 5))
+    frames = list(
+        service.answer_stream(
+            SearchQuery(tenant_id=TENANT_ID, query="consulta", limit=5)
+        )
+    )
 
     assert _parse_sse_frames(frames) == [
         ("done", {"answer": None, "citations": []}),
@@ -376,7 +418,11 @@ def test_answer_stream_emits_null_done_and_invalid_citations_metric_when_citatio
         FakeSearch(results=(sample_result(),)), llm, 5, metrics=metrics
     )
 
-    frames = list(service.answer_stream(TENANT_ID, "consulta", 5))
+    frames = list(
+        service.answer_stream(
+            SearchQuery(tenant_id=TENANT_ID, query="consulta", limit=5)
+        )
+    )
 
     assert _parse_sse_frames(frames) == [
         ("delta", {"delta": "respuesta "}),
@@ -396,7 +442,11 @@ def test_answer_stream_emits_null_done_when_llm_streams_no_tokens():
         FakeSearch(results=(sample_result(),)), llm, 5, metrics=metrics
     )
 
-    frames = list(service.answer_stream(TENANT_ID, "consulta", 5))
+    frames = list(
+        service.answer_stream(
+            SearchQuery(tenant_id=TENANT_ID, query="consulta", limit=5)
+        )
+    )
 
     assert _parse_sse_frames(frames) == [
         ("done", {"answer": None, "citations": []}),
@@ -419,7 +469,9 @@ def test_answer_stream_raises_before_yielding_on_pre_stream_llm_error():
     )
 
     with pytest.raises(LLMProviderError, match="provider down"):
-        service.answer_stream(TENANT_ID, "consulta", 5)
+        service.answer_stream(
+            SearchQuery(tenant_id=TENANT_ID, query="consulta", limit=5)
+        )
 
     assert 'rag_search_llm_requests_total{outcome="error"} 1' in metrics.render()
 
@@ -435,7 +487,11 @@ def test_answer_stream_emits_error_event_on_mid_stream_llm_error():
         FakeSearch(results=(sample_result(),)), llm, 5, metrics=metrics
     )
 
-    frames = list(service.answer_stream(TENANT_ID, "consulta", 5))
+    frames = list(
+        service.answer_stream(
+            SearchQuery(tenant_id=TENANT_ID, query="consulta", limit=5)
+        )
+    )
 
     assert _parse_sse_frames(frames) == [
         ("delta", {"delta": "primer fragmento "}),
@@ -451,18 +507,28 @@ def test_answer_stream_forwards_filters_mode_and_rerank_to_search():
 
     list(
         service.answer_stream(
-            TENANT_ID,
-            "consulta",
-            5,
+            SearchQuery(
+                tenant_id=TENANT_ID,
+                query="consulta",
+                limit=5,
+                document_ids=doc_ids,
+                min_score=0.6,
+                mode="hybrid",
+                rerank=True,
+            )
+        )
+    )
+
+    assert search.calls == [
+        SearchQuery(
+            tenant_id=TENANT_ID,
+            query="consulta",
+            limit=3,
             document_ids=doc_ids,
             min_score=0.6,
             mode="hybrid",
             rerank=True,
         )
-    )
-
-    assert search.calls == [
-        (TENANT_ID, "consulta", 3, doc_ids, 0.6, "hybrid", True, None)
     ]
 
 
@@ -471,14 +537,90 @@ def test_answer_and_answer_stream_forward_metadata_filter():
     search = FakeSearch(results=(sample_result(),))
     service = AnswerService(search, FakeLLM(stream_chunks=("ok [1]",)), 3)
 
-    service.answer(TENANT_ID, "consulta", 5, metadata_filter=metadata_filter)
+    service.answer(
+        SearchQuery(
+            tenant_id=TENANT_ID,
+            query="consulta",
+            limit=5,
+            metadata_filter=metadata_filter,
+        )
+    )
     list(
         service.answer_stream(
-            TENANT_ID, "consulta", 5, metadata_filter=metadata_filter
+            SearchQuery(
+                tenant_id=TENANT_ID,
+                query="consulta",
+                limit=5,
+                metadata_filter=metadata_filter,
+            )
         )
     )
 
-    assert search.calls == [
-        (TENANT_ID, "consulta", 3, None, None, "semantic", False, metadata_filter),
-        (TENANT_ID, "consulta", 3, None, None, "semantic", False, metadata_filter),
+    expected = SearchQuery(
+        tenant_id=TENANT_ID,
+        query="consulta",
+        limit=3,
+        metadata_filter=metadata_filter,
+    )
+    assert search.calls == [expected, expected]
+
+
+def test_answer_stream_close_before_iteration_closes_upstream_llm_stream():
+    closed = []
+
+    class ClosableStreamLLM:
+        def complete(self, system_prompt, user_prompt):
+            return ""
+
+        def stream_complete(self, system_prompt, user_prompt):
+            def _gen():
+                try:
+                    yield "hola [1]"
+                    yield "fin"
+                finally:
+                    closed.append(True)
+
+            return _gen()
+
+    service = AnswerService(
+        FakeSearch(results=(sample_result(),)), ClosableStreamLLM(), 5
+    )
+
+    stream = service.answer_stream(
+        SearchQuery(tenant_id=TENANT_ID, query="consulta", limit=5)
+    )
+    assert closed == []
+    stream.close()
+    assert closed == [True]
+    stream.close()
+    assert closed == [True]
+
+
+def test_answer_stream_closes_upstream_immediately_when_llm_yields_empty_stream():
+    closed = []
+
+    class EmptyStreamLLM:
+        def complete(self, system_prompt, user_prompt):
+            return ""
+
+        def stream_complete(self, system_prompt, user_prompt):
+            def _gen():
+                try:
+                    if False:
+                        yield ""
+                finally:
+                    closed.append(True)
+
+            return _gen()
+
+    service = AnswerService(
+        FakeSearch(results=(sample_result(),)), EmptyStreamLLM(), 5
+    )
+
+    stream = service.answer_stream(
+        SearchQuery(tenant_id=TENANT_ID, query="consulta", limit=5)
+    )
+    assert closed == [True]
+    assert _parse_sse_frames(list(stream)) == [
+        ("done", {"answer": None, "citations": []}),
     ]

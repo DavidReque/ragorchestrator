@@ -342,3 +342,20 @@ func TestUploadHandlerWithInvalidMetadataRejectsBeforeSaving(t *testing.T) {
 		})
 	}
 }
+
+func TestUploadHandlerEnforcesServiceMaxUploadBytes(t *testing.T) {
+	service, repo, fileStorage := handlerServiceWithErrors()
+	service = service.WithMaxUploadBytes(32)
+	oversizedContent := "%PDF-1.7\n" + strings.Repeat("a", int(multipartOverhead)+64)
+	body, contentType := multipartBody(t, "file", "large.pdf", oversizedContent)
+	req := newUploadRequest(t, body, contentType, testTenantID)
+	response := httptest.NewRecorder()
+
+	NewHandler(service).ServeHTTP(response, req)
+
+	require.Equal(t, http.StatusRequestEntityTooLarge, response.Code)
+	requireJSONResponse(t, response)
+	require.JSONEq(t, `{"error":"size_exceeded"}`, response.Body.String())
+	require.Zero(t, repo.tenantCalls)
+	require.Zero(t, fileStorage.saveCall)
+}

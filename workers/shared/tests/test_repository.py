@@ -394,3 +394,87 @@ def test_transaction_probes_idle_connection_after_threshold_and_reconnects_if_de
     assert dead_conn.queries == [("SELECT 1", None)]
     assert fresh_conn.closed is False
     assert fresh_conn.commits == 1
+
+
+def test_claim_payload_task_claims_queued_and_reclaims_processing():
+    event = SimpleNamespace(
+        task_id=TASK_ID, document_id=DOCUMENT_ID, tenant_id=TENANT_ID
+    )
+    for status, attempts, new_attempts in (
+        ("queued", 0, 1),
+        ("processing", 1, 2),
+    ):
+        cursor = FakeCursor(
+            results=[(status, attempts, {"k": 1}), (new_attempts,)]
+        )
+        repo = BaseTaskRepository(
+            "postgres://db/rag",
+            connection_factory=lambda c=cursor: FakeConnection(c),
+            max_attempts=3,
+        )
+
+        result = repo._claim_payload_task(event, "document.chunk")
+
+        assert result == ClaimResult(True, False, new_attempts, {"k": 1})
+        assert len(cursor.queries) == 2
+        assert "t.task_type = %s" in cursor.queries[0][0]
+        assert "document.chunk" in cursor.queries[0][1]
+        assert "SET status = 'processing'" in cursor.queries[1][0]
+        assert "status IN ('queued', 'processing')" in cursor.queries[1][0]
+
+
+def test_claim_payload_task_marks_failed_at_max_attempts_from_queued_or_processing():
+    event = SimpleNamespace(
+        task_id=TASK_ID, document_id=DOCUMENT_ID, tenant_id=TENANT_ID
+    )
+    for status in ("queued", "processing"):
+        cursor = FakeCursor(results=[(status, 3, {"k": 1})], rowcount=1)
+        repo = BaseTaskRepository(
+            "postgres://db/rag",
+            connection_factory=lambda c=cursor: FakeConnection(c),
+            max_attempts=3,
+        )
+
+        result = repo._claim_payload_task(event, "document.embed")
+
+        assert result == ClaimResult(False, True, 3, {"k": 1})
+        assert len(cursor.queries) == 2
+        assert "SET status = 'failed'" in cursor.queries[1][0]
+        assert "status IN (%s, %s)" in cursor.queries[1][0]
+        assert cursor.queries[1][1][-2:] == ("queued", "processing")
+
+
+def test_claim_payload_task_handles_missing_terminal_and_pending():
+    event = SimpleNamespace(
+        task_id=TASK_ID, document_id=DOCUMENT_ID, tenant_id=TENANT_ID
+    )
+
+    missing_cursor = FakeCursor(results=[None])
+    missing_repo = BaseTaskRepository(
+        "postgres://db/rag",
+        connection_factory=lambda: FakeConnection(missing_cursor),
+    )
+    assert missing_repo._claim_payload_task(event, "document.chunk") == ClaimResult(
+        False, False, 0, None
+    )
+
+    for status in ("completed", "failed"):
+        terminal_cursor = FakeCursor(results=[(status, 2, {"k": 1})])
+        terminal_repo = BaseTaskRepository(
+            "postgres://db/rag",
+            connection_factory=lambda: FakeConnection(terminal_cursor),
+        )
+        assert terminal_repo._claim_payload_task(
+            event, "document.chunk"
+        ) == ClaimResult(False, True, 2, {"k": 1})
+        assert len(terminal_cursor.queries) == 1
+
+    pending_cursor = FakeCursor(results=[("pending", 0, {"k": 1})])
+    pending_repo = BaseTaskRepository(
+        "postgres://db/rag",
+        connection_factory=lambda: FakeConnection(pending_cursor),
+    )
+    assert pending_repo._claim_payload_task(
+        event, "document.chunk"
+    ) == ClaimResult(False, False, 0, {"k": 1})
+    assert len(pending_cursor.queries) == 1

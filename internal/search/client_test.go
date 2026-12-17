@@ -47,7 +47,7 @@ func TestClientSearchSendsTenantQueryAndLimit(t *testing.T) {
 	client, err := NewClient(server.URL, time.Second)
 	require.NoError(t, err)
 
-	results, err := client.Search(context.Background(), tenantID, "consulta", 5, nil, nil, "", false, nil)
+	results, err := client.Search(context.Background(), tenantID, query.Params{Query: "consulta", Limit: 5})
 
 	require.NoError(t, err)
 	require.Equal(t, http.MethodPost, gotMethod)
@@ -88,7 +88,7 @@ func TestClientSearchSendsDocumentIDsWhenProvided(t *testing.T) {
 	client, err := NewClient(server.URL, time.Second)
 	require.NoError(t, err)
 
-	_, err = client.Search(context.Background(), tenantID, "consulta", 5, []uuid.UUID{docID1, docID2}, nil, query.ModeSemantic, false, nil)
+	_, err = client.Search(context.Background(), tenantID, query.Params{Query: "consulta", Limit: 5, DocumentIDs: []uuid.UUID{docID1, docID2}, Mode: query.ModeSemantic})
 
 	require.NoError(t, err)
 	require.Contains(t, gotRawBody, `"document_ids"`)
@@ -113,7 +113,7 @@ func TestClientSearchSendsMetadataFilterWhenProvided(t *testing.T) {
 	require.NoError(t, err)
 
 	filter := map[string]any{"department": "legal", "year": float64(2026)}
-	_, err = client.Search(context.Background(), tenantID, "consulta", 5, nil, nil, query.ModeSemantic, false, filter)
+	_, err = client.Search(context.Background(), tenantID, query.Params{Query: "consulta", Limit: 5, Mode: query.ModeSemantic, MetadataFilter: filter})
 
 	require.NoError(t, err)
 	require.Contains(t, gotRawBody, `"metadata_filter"`)
@@ -138,7 +138,7 @@ func TestClientSearchSendsMinScoreIncludingZeroWhenProvided(t *testing.T) {
 		client, err := NewClient(server.URL, time.Second)
 		require.NoError(t, err)
 
-		_, err = client.Search(context.Background(), tenantID, "consulta", 5, nil, &minScore, query.ModeSemantic, false, nil)
+		_, err = client.Search(context.Background(), tenantID, query.Params{Query: "consulta", Limit: 5, MinScore: &minScore, Mode: query.ModeSemantic})
 		server.Close()
 
 		require.NoError(t, err)
@@ -181,7 +181,7 @@ func TestClientSearchSerializesModeWhenSetAndOmitsWhenEmpty(t *testing.T) {
 			client, err := NewClient(server.URL, time.Second)
 			require.NoError(t, err)
 
-			_, err = client.Search(context.Background(), tenantID, "consulta", 5, nil, nil, test.mode, false, nil)
+			_, err = client.Search(context.Background(), tenantID, query.Params{Query: "consulta", Limit: 5, Mode: test.mode})
 
 			require.NoError(t, err)
 			if test.wantField == "" {
@@ -217,7 +217,7 @@ func TestClientSearchSerializesRerankWhenTrueAndOmitsWhenFalse(t *testing.T) {
 			client, err := NewClient(server.URL, time.Second)
 			require.NoError(t, err)
 
-			_, err = client.Search(context.Background(), tenantID, "consulta", 5, nil, nil, query.ModeSemantic, rerank, nil)
+			_, err = client.Search(context.Background(), tenantID, query.Params{Query: "consulta", Limit: 5, Mode: query.ModeSemantic, Rerank: rerank})
 
 			require.NoError(t, err)
 			if rerank {
@@ -250,7 +250,7 @@ func TestClientSearchMapsUpstreamErrors(t *testing.T) {
 			client, err := NewClient(server.URL, time.Second)
 			require.NoError(t, err)
 
-			_, err = client.Search(context.Background(), uuid.New(), "consulta", 10, nil, nil, query.ModeSemantic, false, nil)
+			_, err = client.Search(context.Background(), uuid.New(), query.Params{Query: "consulta", Limit: 10, Mode: query.ModeSemantic})
 
 			require.ErrorIs(t, err, test.wantErr)
 		})
@@ -265,7 +265,7 @@ func TestClientSearchRejectsMalformedResponse(t *testing.T) {
 	client, err := NewClient(server.URL, time.Second)
 	require.NoError(t, err)
 
-	_, err = client.Search(context.Background(), uuid.New(), "consulta", 10, nil, nil, query.ModeSemantic, false, nil)
+	_, err = client.Search(context.Background(), uuid.New(), query.Params{Query: "consulta", Limit: 10, Mode: query.ModeSemantic})
 
 	require.ErrorIs(t, err, ErrUnavailable)
 }
@@ -276,7 +276,7 @@ func TestClientSearchReportsNetworkFailureAndTimeout(t *testing.T) {
 	offline.Close()
 	client, err := NewClient(offlineURL, time.Second)
 	require.NoError(t, err)
-	_, err = client.Search(context.Background(), uuid.New(), "consulta", 10, nil, nil, query.ModeSemantic, false, nil)
+	_, err = client.Search(context.Background(), uuid.New(), query.Params{Query: "consulta", Limit: 10, Mode: query.ModeSemantic})
 	require.ErrorIs(t, err, ErrUnavailable)
 
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -286,7 +286,7 @@ func TestClientSearchReportsNetworkFailureAndTimeout(t *testing.T) {
 	defer slow.Close()
 	client, err = NewClient(slow.URL, 10*time.Millisecond)
 	require.NoError(t, err)
-	_, err = client.Search(context.Background(), uuid.New(), "consulta", 10, nil, nil, query.ModeSemantic, false, nil)
+	_, err = client.Search(context.Background(), uuid.New(), query.Params{Query: "consulta", Limit: 10, Mode: query.ModeSemantic})
 	require.ErrorIs(t, err, ErrUnavailable)
 }
 
@@ -332,7 +332,7 @@ func TestClientSearchPropagatesRequestID(t *testing.T) {
 	require.NoError(t, err)
 
 	ctx := observability.WithRequestID(context.Background(), "req-search-1")
-	_, err = client.Search(ctx, uuid.New(), "consulta", 5, nil, nil, query.ModeSemantic, false, nil)
+	_, err = client.Search(ctx, uuid.New(), query.Params{Query: "consulta", Limit: 5, Mode: query.ModeSemantic})
 
 	require.NoError(t, err)
 	require.Equal(t, "req-search-1", gotRequestID)

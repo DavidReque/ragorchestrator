@@ -165,7 +165,7 @@ def test_search_unexpected_status_raises_api_error():
         client.search("q", 5, "hybrid", False)
 
 
-def test_ready_filenames_returns_only_ready():
+def test_ready_filenames_returns_only_pipeline_ready():
     def handler(request):
         assert request.url.path == "/documents"
         assert request.url.params["limit"] == "100"
@@ -173,8 +173,9 @@ def test_ready_filenames_returns_only_ready():
             200,
             json={
                 "documents": [
-                    {"filename": "a.pdf", "status": "ready"},
-                    {"filename": "b.pdf", "status": "processing"},
+                    {"filename": "a.pdf", "status": "completed", "pipeline_status": "ready"},
+                    {"filename": "b.pdf", "status": "completed", "pipeline_status": "processing"},
+                    {"filename": "c.pdf", "status": "failed", "pipeline_status": "failed"},
                 ]
             },
         )
@@ -262,7 +263,16 @@ def test_main_happy_path_prints_table_and_writes_report(tmp_path, capsys):
     def handler(request):
         if request.url.path == "/documents":
             return httpx.Response(
-                200, json={"documents": [{"filename": "x.pdf", "status": "ready"}]}
+                200,
+                json={
+                    "documents": [
+                        {
+                            "filename": "x.pdf",
+                            "status": "completed",
+                            "pipeline_status": "ready",
+                        }
+                    ]
+                },
             )
         if request.url.path == "/search":
             return httpx.Response(
@@ -304,7 +314,16 @@ def test_main_missing_corpus_files_exits_2(tmp_path, capsys):
     )
     transport = httpx.MockTransport(
         lambda _: httpx.Response(
-            200, json={"documents": [{"filename": "x.pdf", "status": "ready"}]}
+            200,
+            json={
+                "documents": [
+                    {
+                        "filename": "x.pdf",
+                        "status": "completed",
+                        "pipeline_status": "ready",
+                    }
+                ]
+            },
         )
     )
     code = main(
