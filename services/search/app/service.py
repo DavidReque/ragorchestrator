@@ -6,7 +6,7 @@ from uuid import UUID
 from .config import DEFAULT_RERANK_MAX_CANDIDATES, EmbeddingConfig
 from .metrics import SearchMetrics
 from .provider import QueryEmbeddingProvider
-from .repository import SearchRepository, SearchResult, _filter_min_score
+from .repository import SearchRepository, SearchResult, filter_min_score
 from .reranker import RerankerProvider, RerankerUnavailableError
 
 
@@ -108,7 +108,8 @@ class SearchService:
     ) -> tuple[SearchResult, ...]:
         if not candidates:
             return ()
-        assert self._reranker is not None
+        if self._reranker is None:
+            raise RerankerUnavailableError("reranker is not configured")
         started = time.perf_counter()
         try:
             scores = self._reranker.score(
@@ -131,4 +132,4 @@ class SearchService:
             replace(candidate, score=score)
             for _, (candidate, score) in ranked[:limit]
         )
-        return _filter_min_score(reranked, min_score)
+        return filter_min_score(reranked, min_score)

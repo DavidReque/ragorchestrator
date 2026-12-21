@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from itertools import product
 import json
 from typing import Any
 from uuid import UUID
@@ -81,7 +82,6 @@ LIMIT %(limit)s
 """
 
 
-# SQL query for searching documents
 def _build_search_sql(
     *, filter_by_documents: bool, filter_by_metadata: bool = False
 ) -> str:
@@ -106,33 +106,25 @@ def _build_lexical_search_sql(
     )
 
 
-SEARCH_SQL = _build_search_sql(filter_by_documents=False)
-SEARCH_BY_DOCUMENTS_SQL = _build_search_sql(filter_by_documents=True)
-LEXICAL_SEARCH_SQL = _build_lexical_search_sql(filter_by_documents=False)
-LEXICAL_SEARCH_BY_DOCUMENTS_SQL = _build_lexical_search_sql(
-    filter_by_documents=True
-)
-
 _SEARCH_SQL_BY_FILTERS = {
-    (False, False): SEARCH_SQL,
-    (True, False): SEARCH_BY_DOCUMENTS_SQL,
-    (False, True): _build_search_sql(
-        filter_by_documents=False, filter_by_metadata=True
-    ),
-    (True, True): _build_search_sql(
-        filter_by_documents=True, filter_by_metadata=True
-    ),
+    (filter_by_documents, filter_by_metadata): _build_search_sql(
+        filter_by_documents=filter_by_documents,
+        filter_by_metadata=filter_by_metadata,
+    )
+    for filter_by_documents, filter_by_metadata in product((False, True), repeat=2)
 }
 _LEXICAL_SEARCH_SQL_BY_FILTERS = {
-    (False, False): LEXICAL_SEARCH_SQL,
-    (True, False): LEXICAL_SEARCH_BY_DOCUMENTS_SQL,
-    (False, True): _build_lexical_search_sql(
-        filter_by_documents=False, filter_by_metadata=True
-    ),
-    (True, True): _build_lexical_search_sql(
-        filter_by_documents=True, filter_by_metadata=True
-    ),
+    (filter_by_documents, filter_by_metadata): _build_lexical_search_sql(
+        filter_by_documents=filter_by_documents,
+        filter_by_metadata=filter_by_metadata,
+    )
+    for filter_by_documents, filter_by_metadata in product((False, True), repeat=2)
 }
+
+SEARCH_SQL = _SEARCH_SQL_BY_FILTERS[(False, False)]
+SEARCH_BY_DOCUMENTS_SQL = _SEARCH_SQL_BY_FILTERS[(True, False)]
+LEXICAL_SEARCH_SQL = _LEXICAL_SEARCH_SQL_BY_FILTERS[(False, False)]
+LEXICAL_SEARCH_BY_DOCUMENTS_SQL = _LEXICAL_SEARCH_SQL_BY_FILTERS[(True, False)]
 
 
 def _hybrid_candidate_limit(limit: int) -> int:
@@ -142,7 +134,7 @@ def _hybrid_candidate_limit(limit: int) -> int:
     )
 
 
-def _filter_min_score(
+def filter_min_score(
     results: tuple[SearchResult, ...],
     min_score: float | None,
 ) -> tuple[SearchResult, ...]:
@@ -165,7 +157,6 @@ def _rows_to_search_results(rows: list[tuple[Any, ...]]) -> tuple[SearchResult, 
         for row in rows
     )
 
-# Function to fuse semantic and lexical search results using Reciprocal Rank Fusion (RRF)
 def _fuse_rrf(
     semantic_results: tuple[SearchResult, ...],
     lexical_results: tuple[SearchResult, ...],
@@ -202,9 +193,8 @@ def _fuse_rrf(
         ),
     )
     top_results = tuple(item for item, _ in ranked[:limit])
-    return _filter_min_score(top_results, min_score)
+    return filter_min_score(top_results, min_score)
 
-# Function to create a connection pool for the search repository
 def create_search_pool(settings: Settings) -> ConnectionPool:
     return ConnectionPool(
         conninfo=settings.database_url,
@@ -217,7 +207,6 @@ def create_search_pool(settings: Settings) -> ConnectionPool:
     )
 
 
-# Repository class for searching documents in the database
 class SearchRepository:
     def __init__(
         self,
@@ -302,7 +291,7 @@ class SearchRepository:
                 cursor.execute(sql, parameters)
                 rows = cursor.fetchall()
         results = _rows_to_search_results(rows)
-        return _filter_min_score(results, min_score)
+        return filter_min_score(results, min_score)
 
     def search_hybrid(
         self,

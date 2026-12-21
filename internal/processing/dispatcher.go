@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"log/slog"
 	"time"
 
@@ -13,6 +12,8 @@ import (
 )
 
 const defaultTaskProcessingTimeout = 5 * time.Minute
+
+var errPermanentEvent = errors.New("permanent outbox event error")
 
 type Metrics interface {
 	IncOutboxEvent(eventType, outcome string)
@@ -27,8 +28,7 @@ type Config struct {
 	RetryMax              time.Duration
 	TaskProcessingTimeout time.Duration
 	Clock                 func() time.Time
-	Logger                *log.Logger
-	SLogger               *slog.Logger
+	Logger                *slog.Logger
 	Metrics               Metrics
 }
 
@@ -61,7 +61,7 @@ func NewDispatcher(repo store.OutboxRepository, publisher Publisher, cfg Config)
 		return nil, errors.New("outbox retry max must be at least retry base")
 	}
 	if cfg.TaskProcessingTimeout < 0 {
-		return nil, errors.New("outbox task processing timeout must be greater than zero")
+		return nil, errors.New("outbox task processing timeout must not be negative")
 	}
 	if cfg.TaskProcessingTimeout == 0 {
 		cfg.TaskProcessingTimeout = defaultTaskProcessingTimeout
@@ -70,7 +70,7 @@ func NewDispatcher(repo store.OutboxRepository, publisher Publisher, cfg Config)
 		return nil, errors.New("outbox clock is required")
 	}
 	if cfg.Logger == nil {
-		cfg.Logger = log.Default()
+		cfg.Logger = slog.Default()
 	}
 	return &Dispatcher{repo: repo, publisher: publisher, cfg: cfg}, nil
 }
@@ -82,11 +82,7 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 		}
 
 		if err := d.dispatchBatch(ctx, d.cfg.Clock()); err != nil {
-			if d.cfg.SLogger != nil {
-				d.cfg.SLogger.ErrorContext(ctx, "outbox_dispatch_failed", slog.String("error", err.Error()))
-			} else {
-				d.cfg.Logger.Printf("outbox: dispatch batch failed: %v", err)
-			}
+			d.cfg.Logger.ErrorContext(ctx, "outbox_dispatch_failed", slog.String("error", err.Error()))
 		}
 		if ctx.Err() != nil {
 			return nil
@@ -109,7 +105,6 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 
 func (d *Dispatcher) dispatchBatch(ctx context.Context, now time.Time) error {
 	staleCount, staleErr := d.repo.FailStaleProcessingTasks(ctx, now.Add(-d.cfg.TaskProcessingTimeout), now, d.cfg.BatchSize)
-	// If there are stale tasks, we log the count and any error that occurred while failing them. This helps in monitoring and debugging the outbox processing.
 	if d.cfg.Metrics != nil && staleCount > 0 {
 		d.cfg.Metrics.AddStaleTasksFailed(int64(staleCount))
 	}
@@ -121,42 +116,12 @@ func (d *Dispatcher) dispatchBatch(ctx context.Context, now time.Time) error {
 
 	firstErr := staleErr
 	for _, message := range messages {
-		var publishErr error
-		switch message.EventType {
-		case ProcessEventType:
-			event, err := decodeOutboxEvent(message, ProcessEventType, func(e ProcessEvent) (string, int) {
-				return e.EventType, e.Version
-			})
-			if err != nil {
+		if err := d.publish(ctx, message); err != nil {
+			if errors.Is(err, errPermanentEvent) {
+				firstErr = firstError(firstErr, d.fail(ctx, message, now, err))
+			} else {
 				firstErr = firstError(firstErr, d.reschedule(ctx, message, now, err))
-				continue
 			}
-			publishErr = d.publisher.PublishDocumentProcess(ctx, event)
-		case ChunkEventType:
-			event, err := decodeOutboxEvent(message, ChunkEventType, func(e ChunkEvent) (string, int) {
-				return e.EventType, e.Version
-			})
-			if err != nil {
-				firstErr = firstError(firstErr, d.reschedule(ctx, message, now, err))
-				continue
-			}
-			publishErr = d.publisher.PublishDocumentChunk(ctx, event)
-		case EmbedEventType:
-			event, err := decodeOutboxEvent(message, EmbedEventType, func(e EmbedEvent) (string, int) {
-				return e.EventType, e.Version
-			})
-			if err != nil {
-				firstErr = firstError(firstErr, d.reschedule(ctx, message, now, err))
-				continue
-			}
-			publishErr = d.publisher.PublishDocumentEmbed(ctx, event)
-		default:
-			err := fmt.Errorf("unsupported outbox event type %q", message.EventType)
-			firstErr = firstError(firstErr, d.reschedule(ctx, message, now, err))
-			continue
-		}
-		if publishErr != nil {
-			firstErr = firstError(firstErr, d.reschedule(ctx, message, now, publishErr))
 			continue
 		}
 
@@ -171,22 +136,60 @@ func (d *Dispatcher) dispatchBatch(ctx context.Context, now time.Time) error {
 	return firstErr
 }
 
+func (d *Dispatcher) publish(ctx context.Context, message store.OutboxMessage) error {
+	switch message.EventType {
+	case ProcessEventType:
+		event, err := decodeOutboxEvent(message, ProcessEventType, func(e ProcessEvent) (string, int) {
+			return e.EventType, e.Version
+		})
+		if err != nil {
+			return err
+		}
+		return d.publisher.PublishDocumentProcess(ctx, event)
+	case ChunkEventType:
+		event, err := decodeOutboxEvent(message, ChunkEventType, func(e ChunkEvent) (string, int) {
+			return e.EventType, e.Version
+		})
+		if err != nil {
+			return err
+		}
+		return d.publisher.PublishDocumentChunk(ctx, event)
+	case EmbedEventType:
+		event, err := decodeOutboxEvent(message, EmbedEventType, func(e EmbedEvent) (string, int) {
+			return e.EventType, e.Version
+		})
+		if err != nil {
+			return err
+		}
+		return d.publisher.PublishDocumentEmbed(ctx, event)
+	default:
+		return fmt.Errorf("%w: unsupported outbox event type %q", errPermanentEvent, message.EventType)
+	}
+}
+
 func decodeOutboxEvent[T any](message store.OutboxMessage, expectedType string, meta func(T) (string, int)) (T, error) {
 	var event T
 	if err := json.Unmarshal(message.Payload, &event); err != nil {
 		var zero T
-		return zero, fmt.Errorf("decode outbox payload: %w", err)
+		return zero, fmt.Errorf("%w: decode outbox payload: %w", errPermanentEvent, err)
 	}
 	eventType, version := meta(event)
 	if message.EventType != expectedType || eventType != message.EventType {
 		var zero T
-		return zero, fmt.Errorf("outbox event type %q does not match row type %q", eventType, message.EventType)
+		return zero, fmt.Errorf("%w: outbox event type %q does not match row type %q", errPermanentEvent, eventType, message.EventType)
 	}
-	if version != 1 {
+	if version != store.EventVersion {
 		var zero T
-		return zero, fmt.Errorf("unsupported outbox event version %d for type %q", version, message.EventType)
+		return zero, fmt.Errorf("%w: unsupported outbox event version %d for type %q", errPermanentEvent, version, message.EventType)
 	}
 	return event, nil
+}
+
+func (d *Dispatcher) fail(ctx context.Context, message store.OutboxMessage, now time.Time, cause error) error {
+	if d.cfg.Metrics != nil {
+		d.cfg.Metrics.IncOutboxEvent(message.EventType, "failed")
+	}
+	return d.repo.FailOutboxEvent(ctx, message.ID, now, store.BoundErrorMessage(cause.Error()))
 }
 
 func (d *Dispatcher) reschedule(ctx context.Context, message store.OutboxMessage, now time.Time, cause error) error {

@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -105,4 +107,15 @@ func TestAwaitDispatcherAndCloseResourcesWithoutDispatcherClosesResources(t *tes
 
 	require.NoError(t, err)
 	require.Equal(t, []string{"publisher", "repository"}, events)
+}
+
+func TestNewHTTPServerSetsReadHeaderAndIdleTimeouts(t *testing.T) {
+	handler := http.NewServeMux()
+	server := newHTTPServer(":8080", handler)
+
+	require.Equal(t, ":8080", server.Addr)
+	require.Same(t, handler, server.Handler)
+	require.Equal(t, 10*time.Second, server.ReadHeaderTimeout)
+	require.Equal(t, 120*time.Second, server.IdleTimeout)
+	require.Equal(t, time.Duration(0), server.WriteTimeout)
 }

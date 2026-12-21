@@ -21,7 +21,7 @@ The API reads configuration from environment variables. Docker Compose supplies 
 | `OUTBOX_LEASE` | `30s` | Duration of an outbox processing lease. |
 | `SEARCH_SERVICE_URL` | `http://search:8090` | Base URL of the internal search service. |
 | `SEARCH_SERVICE_TIMEOUT` | `15s` | Timeout for each internal search call. |
-| `ANSWER_SERVICE_TIMEOUT` | `60s` | Timeout for each internal answer call; must exceed `LLM_TIMEOUT`. |
+| `ANSWER_SERVICE_TIMEOUT` | `60s` | Timeout for the total duration of each internal answer call (including SSE streaming); must exceed `LLM_TIMEOUT`. |
 | `ADMIN_API_KEY` | empty | Bearer token for `/admin/*` endpoints. Required to create tenants and issue API keys. |
 | `TASK_PROCESSING_TIMEOUT` | `5m` | Maximum age of a `processing` task before the dispatcher marks it failed. |
 | `RATE_LIMIT_UPLOAD_PER_MINUTE` | `30` | Maximum `POST /upload` requests per tenant per UTC minute, shared across API replicas. `0` disables the limit. |

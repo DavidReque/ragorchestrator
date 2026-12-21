@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
 	"log/slog"
 	"math"
 	"strings"
@@ -34,6 +33,11 @@ type fakeOutboxRepository struct {
 	RescheduledAt    time.Time
 	RescheduledError string
 	RescheduleErr    error
+	FailedID         uuid.UUID
+	FailedNow        time.Time
+	FailedMessage    string
+	FailCalls        int
+	FailErr          error
 	OnClaim          func()
 	TrackStaleCall   bool
 	FailStaleCalls   int
@@ -85,6 +89,17 @@ func (f *fakeOutboxRepository) RescheduleOutboxEvent(_ context.Context, eventID 
 	f.RescheduledAt = availableAt
 	f.RescheduledError = lastError
 	return f.RescheduleErr
+}
+
+func (f *fakeOutboxRepository) FailOutboxEvent(_ context.Context, eventID uuid.UUID, now time.Time, message string) error {
+	if f.Calls != nil {
+		*f.Calls = append(*f.Calls, "fail")
+	}
+	f.FailCalls++
+	f.FailedID = eventID
+	f.FailedNow = now
+	f.FailedMessage = message
+	return f.FailErr
 }
 
 // FailStaleProcessingTasks is not implemented in the fakeOutboxRepository and will return an error if called.
@@ -338,46 +353,116 @@ func TestDispatchBatchReschedulesPublicationFailure(t *testing.T) {
 	require.Len(t, []rune(repo.RescheduledError), 1024)
 }
 
-func TestDispatchBatchRetriesMalformedPayloadWithoutLoss(t *testing.T) {
-	repo := &fakeOutboxRepository{Messages: []store.OutboxMessage{{
+func TestDispatchBatchFailsMalformedPayloadPermanently(t *testing.T) {
+	now := time.Unix(100, 0)
+	message := store.OutboxMessage{
 		ID:        uuid.New(),
-		EventType: "document.process",
+		EventType: ProcessEventType,
 		Payload:   []byte("{"),
 		Attempts:  1,
-	}}}
-	dispatcher := newTestDispatcher(repo, &fakePublisher{})
+	}
+	repo := &fakeOutboxRepository{Messages: []store.OutboxMessage{message}}
+	metrics := &fakeDispatcherMetrics{}
+	dispatcher, err := NewDispatcher(repo, &fakePublisher{}, Config{
+		PollInterval: time.Millisecond,
+		BatchSize:    10,
+		Lease:        time.Second,
+		RetryBase:    time.Second,
+		RetryMax:     time.Minute,
+		Clock:        func() time.Time { return now },
+		Metrics:      metrics,
+	})
+	require.NoError(t, err)
 
-	require.NoError(t, dispatcher.dispatchBatch(context.Background(), time.Unix(100, 0)))
+	require.NoError(t, dispatcher.dispatchBatch(context.Background(), now))
 	require.Equal(t, uuid.Nil, repo.PublishedID)
-	require.Equal(t, repo.Messages[0].ID, repo.RescheduledID)
-	require.NotEqual(t, time.Time{}, repo.RescheduledAt)
+	require.Equal(t, uuid.Nil, repo.RescheduledID)
+	require.Equal(t, 1, repo.FailCalls)
+	require.Equal(t, message.ID, repo.FailedID)
+	require.Equal(t, now, repo.FailedNow)
+	require.NotEmpty(t, repo.FailedMessage)
+	require.Equal(t, []recordedOutboxEvent{{eventType: ProcessEventType, outcome: "failed"}}, metrics.outboxEvents)
 }
 
-func TestDispatchBatchReschedulesPayloadWithWrongEventType(t *testing.T) {
-	repo := &fakeOutboxRepository{Messages: []store.OutboxMessage{messageWithValidProcessEvent(t, 1)}}
-	repo.Messages[0].EventType = "document.other"
-	dispatcher := newTestDispatcher(repo, &fakePublisher{})
+func TestDispatchBatchStillReschedulesPublishFailure(t *testing.T) {
+	now := time.Unix(100, 0)
+	message := messageWithValidProcessEvent(t, 2)
+	repo := &fakeOutboxRepository{Messages: []store.OutboxMessage{message}}
+	metrics := &fakeDispatcherMetrics{}
+	dispatcher, err := NewDispatcher(repo, &fakePublisher{Err: errors.New("broker unavailable")}, Config{
+		PollInterval: time.Millisecond,
+		BatchSize:    10,
+		Lease:        time.Second,
+		RetryBase:    time.Second,
+		RetryMax:     time.Minute,
+		Clock:        func() time.Time { return now },
+		Metrics:      metrics,
+	})
+	require.NoError(t, err)
 
-	require.NoError(t, dispatcher.dispatchBatch(context.Background(), time.Unix(100, 0)))
+	require.NoError(t, dispatcher.dispatchBatch(context.Background(), now))
 	require.Equal(t, uuid.Nil, repo.PublishedID)
-	require.Equal(t, repo.Messages[0].ID, repo.RescheduledID)
-	require.Contains(t, repo.RescheduledError, "event type")
+	require.Equal(t, 0, repo.FailCalls)
+	require.Equal(t, uuid.Nil, repo.FailedID)
+	require.Equal(t, message.ID, repo.RescheduledID)
+	require.Equal(t, time.Unix(102, 0), repo.RescheduledAt)
+	require.Equal(t, []recordedOutboxEvent{{eventType: ProcessEventType, outcome: "retry"}}, metrics.outboxEvents)
 }
 
-func TestDispatchBatchReschedulesPayloadEventTypeMismatch(t *testing.T) {
+func TestDispatchBatchFailsPayloadWithWrongEventTypePermanently(t *testing.T) {
+	now := time.Unix(100, 0)
+	message := messageWithValidProcessEvent(t, 1)
+	message.EventType = "document.other"
+	repo := &fakeOutboxRepository{Messages: []store.OutboxMessage{message}}
+	metrics := &fakeDispatcherMetrics{}
+	dispatcher, err := NewDispatcher(repo, &fakePublisher{}, Config{
+		PollInterval: time.Millisecond,
+		BatchSize:    10,
+		Lease:        time.Second,
+		RetryBase:    time.Second,
+		RetryMax:     time.Minute,
+		Clock:        func() time.Time { return now },
+		Metrics:      metrics,
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, dispatcher.dispatchBatch(context.Background(), now))
+	require.Equal(t, uuid.Nil, repo.PublishedID)
+	require.Equal(t, uuid.Nil, repo.RescheduledID)
+	require.Equal(t, 1, repo.FailCalls)
+	require.Equal(t, message.ID, repo.FailedID)
+	require.Contains(t, repo.FailedMessage, "event type")
+	require.Equal(t, []recordedOutboxEvent{{eventType: "document.other", outcome: "failed"}}, metrics.outboxEvents)
+}
+
+func TestDispatchBatchFailsPayloadEventTypeMismatchPermanently(t *testing.T) {
+	now := time.Unix(100, 0)
 	message := messageWithValidProcessEvent(t, 1)
 	event := ProcessEvent{EventType: "document.other", Version: 1, TaskID: message.TaskID}
 	payload, err := json.Marshal(event)
 	require.NoError(t, err)
 	message.Payload = payload
 	repo := &fakeOutboxRepository{Messages: []store.OutboxMessage{message}}
-	dispatcher := newTestDispatcher(repo, &fakePublisher{})
+	metrics := &fakeDispatcherMetrics{}
+	dispatcher, err := NewDispatcher(repo, &fakePublisher{}, Config{
+		PollInterval: time.Millisecond,
+		BatchSize:    10,
+		Lease:        time.Second,
+		RetryBase:    time.Second,
+		RetryMax:     time.Minute,
+		Clock:        func() time.Time { return now },
+		Metrics:      metrics,
+	})
+	require.NoError(t, err)
 
-	require.NoError(t, dispatcher.dispatchBatch(context.Background(), time.Unix(100, 0)))
+	require.NoError(t, dispatcher.dispatchBatch(context.Background(), now))
 	require.Equal(t, uuid.Nil, repo.PublishedID)
-	require.Equal(t, message.ID, repo.RescheduledID)
-	require.Equal(t, time.Unix(101, 0), repo.RescheduledAt)
-	require.Contains(t, repo.RescheduledError, `event type "document.other" does not match row type "document.process"`)
+	require.Equal(t, uuid.Nil, repo.RescheduledID)
+	require.Equal(t, 1, repo.FailCalls)
+	require.Equal(t, message.ID, repo.FailedID)
+	require.Equal(t, now, repo.FailedNow)
+	require.Contains(t, repo.FailedMessage, `event type "document.other" does not match row type "document.process"`)
+	require.Equal(t, []recordedOutboxEvent{{eventType: ProcessEventType, outcome: "failed"}}, metrics.outboxEvents)
 }
 
 func TestDispatchBatchReschedulesMarkFailure(t *testing.T) {
@@ -511,37 +596,6 @@ func TestRunLogsPollingError(t *testing.T) {
 			}
 		},
 	}
-	publisher := &fakePublisher{}
-	dispatcher, err := NewDispatcher(repo, publisher, Config{
-		PollInterval: time.Millisecond,
-		BatchSize:    10,
-		Lease:        time.Second,
-		RetryBase:    time.Second,
-		RetryMax:     time.Minute,
-		Clock:        func() time.Time { return time.Unix(100, 0) },
-		Logger:       log.New(&buf, "", 0),
-	})
-	require.NoError(t, err)
-
-	require.NoError(t, dispatcher.Run(ctx))
-	require.Contains(t, buf.String(), "outbox: dispatch batch failed")
-	require.Contains(t, buf.String(), "database unavailable")
-	require.Equal(t, 2, repo.ClaimCalls)
-}
-
-func TestRunLogsStructuredErrorWhenSLoggerConfigured(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	var buf bytes.Buffer
-	var repo *fakeOutboxRepository
-	repo = &fakeOutboxRepository{
-		ClaimErrors: []error{errors.New("database unavailable")},
-		OnClaim: func() {
-			if repo.ClaimCalls == 2 {
-				cancel()
-			}
-		},
-	}
 	dispatcher, err := NewDispatcher(repo, &fakePublisher{}, Config{
 		PollInterval: time.Millisecond,
 		BatchSize:    10,
@@ -549,7 +603,7 @@ func TestRunLogsStructuredErrorWhenSLoggerConfigured(t *testing.T) {
 		RetryBase:    time.Second,
 		RetryMax:     time.Minute,
 		Clock:        func() time.Time { return time.Unix(100, 0) },
-		SLogger:      slog.New(slog.NewJSONHandler(&buf, nil)),
+		Logger:       slog.New(slog.NewJSONHandler(&buf, nil)),
 	})
 	require.NoError(t, err)
 
@@ -615,6 +669,48 @@ func TestNewDispatcherValidatesConfig(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+func TestNewDispatcherDefaultsNilLogger(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var repo *fakeOutboxRepository
+	repo = &fakeOutboxRepository{
+		ClaimErrors: []error{errors.New("database unavailable")},
+		OnClaim: func() {
+			if repo.ClaimCalls == 2 {
+				cancel()
+			}
+		},
+	}
+
+	dispatcher, err := NewDispatcher(repo, &fakePublisher{}, Config{
+		PollInterval: time.Millisecond,
+		BatchSize:    10,
+		Lease:        time.Second,
+		RetryBase:    time.Second,
+		RetryMax:     time.Minute,
+		Clock:        func() time.Time { return time.Unix(100, 0) },
+	})
+	require.NoError(t, err)
+
+	require.NotPanics(t, func() {
+		require.NoError(t, dispatcher.Run(ctx))
+	})
+	require.Equal(t, 2, repo.ClaimCalls)
+}
+
+func TestNewDispatcherRejectsNegativeTaskProcessingTimeout(t *testing.T) {
+	_, err := NewDispatcher(&fakeOutboxRepository{}, &fakePublisher{}, Config{
+		PollInterval:          time.Second,
+		BatchSize:             1,
+		Lease:                 time.Second,
+		RetryBase:             time.Second,
+		RetryMax:              time.Minute,
+		TaskProcessingTimeout: -time.Second,
+		Clock:                 time.Now,
+	})
+	require.ErrorContains(t, err, "task processing timeout must not be negative")
 }
 
 type recordedOutboxEvent struct {

@@ -2,10 +2,12 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 const upsertOutboxEventSQL = `
@@ -105,7 +107,56 @@ func (r *PostgresRepository) RescheduleOutboxEvent(ctx context.Context, eventID 
 	return nil
 }
 
-// FailStaleProcessingTasks identifies tasks that have been in the "processing" state for longer than the specified staleBefore time and marks them as "failed". It also updates the corresponding documents to "failed" if they are in a pending or processing state. The function returns the number of tasks that were marked as failed and any error encountered during the operation.
+// FailOutboxEvent marks a processing outbox event, its active task, and (for parse tasks) its parent document as failed.
+func (r *PostgresRepository) FailOutboxEvent(ctx context.Context, eventID uuid.UUID, now time.Time, message string) error {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin fail outbox event transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	boundedMessage := BoundErrorMessage(message)
+	var taskID uuid.UUID
+	err = tx.QueryRow(ctx, `
+		UPDATE outbox_events
+		SET status = 'failed', locked_until = NULL, last_error = $2
+		WHERE id = $1 AND status = 'processing'
+		RETURNING task_id`, eventID, boundedMessage).Scan(&taskID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("outbox event %s is not processing", eventID)
+	}
+	if err != nil {
+		return fmt.Errorf("fail outbox event %s: %w", eventID, err)
+	}
+
+	var taskType string
+	var documentID uuid.UUID
+	err = tx.QueryRow(ctx, `
+		UPDATE tasks
+		SET status = 'failed', error_message = $3, updated_at = $2
+		WHERE id = $1 AND status IN ('queued', 'processing')
+		RETURNING task_type, document_id`, taskID, now, boundedMessage).Scan(&taskType, &documentID)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("fail task for outbox event %s: %w", eventID, err)
+	}
+
+	if err == nil && taskType == TaskTypeParse {
+		_, err = tx.Exec(ctx, `
+			UPDATE documents
+			SET status = 'failed', error_message = $3, updated_at = $2
+			WHERE id = $1 AND status IN ('pending', 'processing')`, documentID, now, boundedMessage)
+		if err != nil {
+			return fmt.Errorf("fail document for outbox event %s: %w", eventID, err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit fail outbox event transaction: %w", err)
+	}
+	return nil
+}
+
+// FailStaleProcessingTasks marks processing tasks older than staleBefore (and pending/processing parse documents) as failed.
 func (r *PostgresRepository) FailStaleProcessingTasks(ctx context.Context, staleBefore time.Time, now time.Time, limit int) (int, error) {
 	if limit <= 0 {
 		return 0, nil

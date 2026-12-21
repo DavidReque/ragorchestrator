@@ -1,4 +1,5 @@
 from pathlib import Path
+from uuid import uuid4
 
 
 MIGRATIONS_DIR = Path(__file__).resolve().parents[3] / "db" / "migrations"
@@ -153,3 +154,58 @@ def test_phase_20_migration_is_idempotent_after_phase_2_and_down_keeps_column(
         )
         is None
     )
+
+
+def test_phase_23_outbox_failed_status_up_and_down(database_connection):
+    tenant_id = uuid4()
+    document_id = uuid4()
+    task_id = uuid4()
+    event_id = uuid4()
+
+    with database_connection.cursor() as cursor:
+        cursor.execute(read_migration("000012_outbox_failed_status.up.sql"))
+        cursor.execute(
+            """
+            INSERT INTO tenants (id, name, slug, is_active)
+            VALUES (%s, 'Migration tenant', %s, TRUE)
+            """,
+            (tenant_id, f"migration-{tenant_id}"),
+        )
+        cursor.execute(
+            """
+            INSERT INTO documents (
+                id, tenant_id, original_filename, content_type,
+                size_bytes, storage_path, status
+            )
+            VALUES (%s, %s, 'sample.pdf', 'application/pdf', 10, %s, 'failed')
+            """,
+            (document_id, tenant_id, f"/uploads/{document_id}.pdf"),
+        )
+        cursor.execute(
+            """
+            INSERT INTO tasks (id, tenant_id, document_id, task_type, status, attempts)
+            VALUES (%s, %s, %s, 'document.parse', 'failed', 1)
+            """,
+            (task_id, tenant_id, document_id),
+        )
+        cursor.execute(
+            """
+            INSERT INTO outbox_events (
+                id, task_id, event_type, payload, status, attempts, last_error
+            )
+            VALUES (%s, %s, 'document.process', '{}'::jsonb, 'failed', 1, 'bad payload')
+            """,
+            (event_id, task_id),
+        )
+    database_connection.commit()
+
+    with database_connection.cursor() as cursor:
+        cursor.execute(read_migration("000012_outbox_failed_status.down.sql"))
+        cursor.execute(
+            "SELECT status, locked_until FROM outbox_events WHERE id = %s",
+            (event_id,),
+        )
+        row = cursor.fetchone()
+    database_connection.commit()
+
+    assert row == ("pending", None)

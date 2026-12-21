@@ -52,6 +52,7 @@ const (
 	EventTypeProcess = "document.process"
 	EventTypeChunk   = "document.chunk"
 	EventTypeEmbed   = "document.embed"
+	EventVersion     = 1
 
 	PipelineStatusProcessing = "processing"
 	PipelineStatusReady      = "ready"
@@ -255,6 +256,7 @@ type OutboxRepository interface {
 	ClaimOutboxEvents(ctx context.Context, now time.Time, lease time.Duration, limit int) ([]OutboxMessage, error)
 	MarkOutboxPublished(ctx context.Context, eventID uuid.UUID, publishedAt time.Time) error
 	RescheduleOutboxEvent(ctx context.Context, eventID uuid.UUID, availableAt time.Time, lastError string) error
+	FailOutboxEvent(ctx context.Context, eventID uuid.UUID, now time.Time, message string) error
 	FailStaleProcessingTasks(ctx context.Context, staleBefore time.Time, now time.Time, limit int) (int, error)
 }
 

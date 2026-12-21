@@ -147,7 +147,7 @@ func requireJSONResponse(t *testing.T, response *httptest.ResponseRecorder) {
 }
 
 func TestDocumentsHandlerRejectsUnauthenticatedRequests(t *testing.T) {
-	handler := NewHandler(&fakeDocumentRepository{}, &fakeStorage{})
+	handler := NewHandler(&fakeDocumentRepository{}, &fakeStorage{}, nil)
 
 	tests := []struct {
 		name   string
@@ -183,7 +183,7 @@ func TestListDocumentsUsesDefaultLimitAndReturnsDocuments(t *testing.T) {
 			}, nil
 		},
 	}
-	handler := NewHandler(repo, &fakeStorage{})
+	handler := NewHandler(repo, &fakeStorage{}, nil)
 	req := newDocumentsRequest(t, http.MethodGet, "/documents", testTenantID)
 	response := httptest.NewRecorder()
 
@@ -203,7 +203,7 @@ func TestListDocumentsReturnsEmptyArray(t *testing.T) {
 			return []store.DocumentSummary{}, nil
 		},
 	}
-	handler := NewHandler(repo, &fakeStorage{})
+	handler := NewHandler(repo, &fakeStorage{}, nil)
 	req := newDocumentsRequest(t, http.MethodGet, "/documents", testTenantID)
 	response := httptest.NewRecorder()
 
@@ -215,7 +215,7 @@ func TestListDocumentsReturnsEmptyArray(t *testing.T) {
 
 func TestListDocumentsPassesExplicitLimit(t *testing.T) {
 	repo := &fakeDocumentRepository{}
-	handler := NewHandler(repo, &fakeStorage{})
+	handler := NewHandler(repo, &fakeStorage{}, nil)
 
 	t.Run("limit one", func(t *testing.T) {
 		req := newDocumentsRequest(t, http.MethodGet, "/documents?limit=1", testTenantID)
@@ -250,7 +250,7 @@ func TestListDocumentsRejectsInvalidQueryStrings(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.target, func(t *testing.T) {
 			repo := &fakeDocumentRepository{}
-			handler := NewHandler(repo, &fakeStorage{})
+			handler := NewHandler(repo, &fakeStorage{}, nil)
 			req := newDocumentsRequest(t, http.MethodGet, tc.target, testTenantID)
 			response := httptest.NewRecorder()
 
@@ -270,7 +270,7 @@ func TestListDocumentsReturnsServiceUnavailableOnRepositoryError(t *testing.T) {
 			return nil, errors.New("database down")
 		},
 	}
-	handler := NewHandler(repo, &fakeStorage{})
+	handler := NewHandler(repo, &fakeStorage{}, nil)
 	req := newDocumentsRequest(t, http.MethodGet, "/documents", testTenantID)
 	response := httptest.NewRecorder()
 
@@ -283,7 +283,7 @@ func TestListDocumentsReturnsServiceUnavailableOnRepositoryError(t *testing.T) {
 
 func TestGetDocumentRejectsInvalidUUID(t *testing.T) {
 	repo := &fakeDocumentRepository{}
-	handler := NewHandler(repo, &fakeStorage{})
+	handler := NewHandler(repo, &fakeStorage{}, nil)
 	req := newDocumentsRequest(t, http.MethodGet, "/documents/not-a-uuid", testTenantID)
 	response := httptest.NewRecorder()
 
@@ -301,7 +301,7 @@ func TestGetDocumentReturnsNotFound(t *testing.T) {
 			return store.DocumentDetail{}, store.ErrDocumentNotFound
 		},
 	}
-	handler := NewHandler(repo, &fakeStorage{})
+	handler := NewHandler(repo, &fakeStorage{}, nil)
 	req := newDocumentsRequest(t, http.MethodGet, "/documents/"+uuid.NewString(), testTenantID)
 	response := httptest.NewRecorder()
 
@@ -318,7 +318,7 @@ func TestGetDocumentReturnsServiceUnavailableOnRepositoryError(t *testing.T) {
 			return store.DocumentDetail{}, errors.New("database down")
 		},
 	}
-	handler := NewHandler(repo, &fakeStorage{})
+	handler := NewHandler(repo, &fakeStorage{}, nil)
 	req := newDocumentsRequest(t, http.MethodGet, "/documents/"+uuid.NewString(), testTenantID)
 	response := httptest.NewRecorder()
 
@@ -371,7 +371,7 @@ func TestGetDocumentReturnsDetail(t *testing.T) {
 			}, nil
 		},
 	}
-	handler := NewHandler(repo, &fakeStorage{})
+	handler := NewHandler(repo, &fakeStorage{}, nil)
 	req := newDocumentsRequest(t, http.MethodGet, "/documents/"+docID.String(), testTenantID)
 	response := httptest.NewRecorder()
 
@@ -424,7 +424,7 @@ func TestListDocumentsReturnsMetadataAndFiltersByMetadataParam(t *testing.T) {
 			}, nil
 		},
 	}
-	handler := NewHandler(repo, &fakeStorage{})
+	handler := NewHandler(repo, &fakeStorage{}, nil)
 	req := newDocumentsRequest(t, http.MethodGet, `/documents?metadata=%7B%22department%22%3A%22legal%22%7D`, testTenantID)
 	response := httptest.NewRecorder()
 
@@ -446,7 +446,7 @@ func TestListDocumentsRejectsInvalidMetadataQueryParam(t *testing.T) {
 	for _, target := range targets {
 		t.Run(target, func(t *testing.T) {
 			repo := &fakeDocumentRepository{}
-			handler := NewHandler(repo, &fakeStorage{})
+			handler := NewHandler(repo, &fakeStorage{}, nil)
 			req := newDocumentsRequest(t, http.MethodGet, target, testTenantID)
 			response := httptest.NewRecorder()
 
@@ -473,7 +473,7 @@ func TestGetDocumentReturnsMetadata(t *testing.T) {
 			}, nil
 		},
 	}
-	handler := NewHandler(repo, &fakeStorage{})
+	handler := NewHandler(repo, &fakeStorage{}, nil)
 	req := newDocumentsRequest(t, http.MethodGet, "/documents/"+docID.String(), testTenantID)
 	response := httptest.NewRecorder()
 
@@ -502,7 +502,7 @@ func TestPatchDocumentMetadataSuccess(t *testing.T) {
 				}, nil
 			},
 		}
-		handler := NewHandler(repo, &fakeStorage{})
+		handler := NewHandler(repo, &fakeStorage{}, nil)
 		req := newDocumentsRequestWithBody(t, http.MethodPatch, "/documents/"+docID.String(), `{"metadata":{"env":"prod"}}`, testTenantID)
 		response := httptest.NewRecorder()
 
@@ -527,7 +527,7 @@ func TestPatchDocumentMetadataSuccess(t *testing.T) {
 				}, nil
 			},
 		}
-		handler := NewHandler(repo, &fakeStorage{})
+		handler := NewHandler(repo, &fakeStorage{}, nil)
 		req := newDocumentsRequestWithBody(t, http.MethodPatch, "/documents/"+docID.String(), `{"metadata":{}}`, testTenantID)
 		response := httptest.NewRecorder()
 
@@ -558,7 +558,7 @@ func TestPatchDocumentMetadataErrors(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				repo := &fakeDocumentRepository{}
-				handler := NewHandler(repo, &fakeStorage{})
+				handler := NewHandler(repo, &fakeStorage{}, nil)
 				req := newDocumentsRequestWithBody(t, http.MethodPatch, tc.target, tc.body, testTenantID)
 				response := httptest.NewRecorder()
 
@@ -578,7 +578,7 @@ func TestPatchDocumentMetadataErrors(t *testing.T) {
 				return store.DocumentDetail{}, store.ErrDocumentNotFound
 			},
 		}
-		handler := NewHandler(repo, &fakeStorage{})
+		handler := NewHandler(repo, &fakeStorage{}, nil)
 		req := newDocumentsRequestWithBody(t, http.MethodPatch, "/documents/"+docID.String(), `{"metadata":{"a":"b"}}`, testTenantID)
 		response := httptest.NewRecorder()
 
@@ -595,7 +595,7 @@ func TestPatchDocumentMetadataErrors(t *testing.T) {
 				return store.DocumentDetail{}, errors.New("database down")
 			},
 		}
-		handler := NewHandler(repo, &fakeStorage{})
+		handler := NewHandler(repo, &fakeStorage{}, nil)
 		req := newDocumentsRequestWithBody(t, http.MethodPatch, "/documents/"+docID.String(), `{"metadata":{"a":"b"}}`, testTenantID)
 		response := httptest.NewRecorder()
 
@@ -610,7 +610,7 @@ func TestPatchDocumentMetadataErrors(t *testing.T) {
 func TestDeleteDocumentRejectsInvalidUUID(t *testing.T) {
 	repo := &fakeDocumentRepository{}
 	fileStorage := &fakeStorage{}
-	handler := NewHandler(repo, fileStorage)
+	handler := NewHandler(repo, fileStorage, nil)
 	req := newDocumentsRequest(t, http.MethodDelete, "/documents/not-a-uuid", testTenantID)
 	response := httptest.NewRecorder()
 
@@ -630,7 +630,7 @@ func TestDeleteDocumentReturnsNotFound(t *testing.T) {
 		},
 	}
 	fileStorage := &fakeStorage{}
-	handler := NewHandler(repo, fileStorage)
+	handler := NewHandler(repo, fileStorage, nil)
 	req := newDocumentsRequest(t, http.MethodDelete, "/documents/"+uuid.NewString(), testTenantID)
 	response := httptest.NewRecorder()
 
@@ -649,7 +649,7 @@ func TestDeleteDocumentReturnsProcessing(t *testing.T) {
 		},
 	}
 	fileStorage := &fakeStorage{}
-	handler := NewHandler(repo, fileStorage)
+	handler := NewHandler(repo, fileStorage, nil)
 	req := newDocumentsRequest(t, http.MethodDelete, "/documents/"+uuid.NewString(), testTenantID)
 	response := httptest.NewRecorder()
 
@@ -668,7 +668,7 @@ func TestDeleteDocumentReturnsServiceUnavailableOnRepositoryError(t *testing.T) 
 		},
 	}
 	fileStorage := &fakeStorage{}
-	handler := NewHandler(repo, fileStorage)
+	handler := NewHandler(repo, fileStorage, nil)
 	req := newDocumentsRequest(t, http.MethodDelete, "/documents/"+uuid.NewString(), testTenantID)
 	response := httptest.NewRecorder()
 
@@ -690,7 +690,7 @@ func TestDeleteTerminalDocumentCallsStorageDelete(t *testing.T) {
 		},
 	}
 	fileStorage := &fakeStorage{}
-	handler := NewHandler(repo, fileStorage)
+	handler := NewHandler(repo, fileStorage, nil)
 	req := newDocumentsRequest(t, http.MethodDelete, "/documents/"+docID.String(), testTenantID)
 	response := httptest.NewRecorder()
 
@@ -710,7 +710,7 @@ func TestDeleteDocumentIgnoresStorageNotExist(t *testing.T) {
 		},
 	}
 	fileStorage := &fakeStorage{deleteErr: os.ErrNotExist}
-	handler := NewHandler(repo, fileStorage)
+	handler := NewHandler(repo, fileStorage, nil)
 	req := newDocumentsRequest(t, http.MethodDelete, "/documents/"+docID.String(), testTenantID)
 	response := httptest.NewRecorder()
 
@@ -728,7 +728,7 @@ func TestDeleteDocumentIgnoresStorageErrorAfterDBDeletion(t *testing.T) {
 		},
 	}
 	fileStorage := &fakeStorage{deleteErr: errors.New("permission denied")}
-	handler := NewHandler(repo, fileStorage)
+	handler := NewHandler(repo, fileStorage, nil)
 	req := newDocumentsRequest(t, http.MethodDelete, "/documents/"+docID.String(), testTenantID)
 	response := httptest.NewRecorder()
 
@@ -740,7 +740,7 @@ func TestDeleteDocumentIgnoresStorageErrorAfterDBDeletion(t *testing.T) {
 
 func TestRetryDocumentRejectsInvalidUUID(t *testing.T) {
 	repo := &fakeDocumentRepository{}
-	handler := NewHandler(repo, &fakeStorage{})
+	handler := NewHandler(repo, &fakeStorage{}, nil)
 	req := newDocumentsRequest(t, http.MethodPost, "/documents/not-a-uuid/retry", testTenantID)
 	response := httptest.NewRecorder()
 
@@ -758,7 +758,7 @@ func TestRetryDocumentReturnsNotFound(t *testing.T) {
 			return store.DocumentDetail{}, store.ErrDocumentNotFound
 		},
 	}
-	handler := NewHandler(repo, &fakeStorage{})
+	handler := NewHandler(repo, &fakeStorage{}, nil)
 	req := newDocumentsRequest(t, http.MethodPost, "/documents/"+uuid.NewString()+"/retry", testTenantID)
 	response := httptest.NewRecorder()
 
@@ -775,7 +775,7 @@ func TestRetryDocumentReturnsProcessing(t *testing.T) {
 			return store.DocumentDetail{}, store.ErrDocumentProcessing
 		},
 	}
-	handler := NewHandler(repo, &fakeStorage{})
+	handler := NewHandler(repo, &fakeStorage{}, nil)
 	req := newDocumentsRequest(t, http.MethodPost, "/documents/"+uuid.NewString()+"/retry", testTenantID)
 	response := httptest.NewRecorder()
 
@@ -792,7 +792,7 @@ func TestRetryDocumentReturnsAlreadyReady(t *testing.T) {
 			return store.DocumentDetail{}, store.ErrDocumentAlreadyReady
 		},
 	}
-	handler := NewHandler(repo, &fakeStorage{})
+	handler := NewHandler(repo, &fakeStorage{}, nil)
 	req := newDocumentsRequest(t, http.MethodPost, "/documents/"+uuid.NewString()+"/retry", testTenantID)
 	response := httptest.NewRecorder()
 
@@ -809,7 +809,7 @@ func TestRetryDocumentReturnsServiceUnavailableOnRepositoryError(t *testing.T) {
 			return store.DocumentDetail{}, errors.New("database down")
 		},
 	}
-	handler := NewHandler(repo, &fakeStorage{})
+	handler := NewHandler(repo, &fakeStorage{}, nil)
 	req := newDocumentsRequest(t, http.MethodPost, "/documents/"+uuid.NewString()+"/retry", testTenantID)
 	response := httptest.NewRecorder()
 
@@ -854,7 +854,7 @@ func TestRetryDocumentReturnsUpdatedDetail(t *testing.T) {
 			}, nil
 		},
 	}
-	handler := NewHandler(repo, &fakeStorage{})
+	handler := NewHandler(repo, &fakeStorage{}, nil)
 	req := newDocumentsRequest(t, http.MethodPost, "/documents/"+docID.String()+"/retry", testTenantID)
 	response := httptest.NewRecorder()
 
@@ -904,4 +904,45 @@ func TestDeleteDocumentLogsSanitizedStructuredErrorWithoutStoragePath(t *testing
 	require.Equal(t, testTenantID.String(), entry["tenant_id"])
 	require.Equal(t, docID.String(), entry["document_id"])
 	require.NotEmpty(t, entry["error"])
+}
+
+func TestDocumentRoutesRejectMissingTenantAndInvalidID(t *testing.T) {
+	handler := NewHandler(&fakeDocumentRepository{}, &fakeStorage{}, nil)
+	routes := []struct {
+		name   string
+		method string
+		target string
+		body   string
+	}{
+		{name: "get", method: http.MethodGet, target: "/documents/not-a-uuid"},
+		{name: "patch", method: http.MethodPatch, target: "/documents/not-a-uuid", body: `{"metadata":{"a":"b"}}`},
+		{name: "delete", method: http.MethodDelete, target: "/documents/not-a-uuid"},
+		{name: "retry", method: http.MethodPost, target: "/documents/not-a-uuid/retry"},
+	}
+
+	for _, tc := range routes {
+		t.Run(tc.name+" missing tenant", func(t *testing.T) {
+			req := newDocumentsRequestWithBody(t, tc.method, tc.target, tc.body, uuid.Nil)
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, req)
+			require.Equal(t, http.StatusUnauthorized, response.Code)
+			requireJSONResponse(t, response)
+			require.JSONEq(t, `{"error":"unauthorized"}`, response.Body.String())
+		})
+
+		t.Run(tc.name+" invalid id", func(t *testing.T) {
+			req := newDocumentsRequestWithBody(t, tc.method, tc.target, tc.body, testTenantID)
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, req)
+			require.Equal(t, http.StatusBadRequest, response.Code)
+			requireJSONResponse(t, response)
+			require.JSONEq(t, `{"error":"bad_request"}`, response.Body.String())
+		})
+	}
+}
+
+func TestNewHandlerAcceptsNilLogger(t *testing.T) {
+	var constructor func(store.DocumentRepository, storage.Storage, *slog.Logger) http.Handler = NewHandler
+	handler := constructor(&fakeDocumentRepository{}, &fakeStorage{}, nil)
+	require.NotNil(t, handler)
 }

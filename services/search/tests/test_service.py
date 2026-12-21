@@ -504,3 +504,10 @@ def test_search_forwards_metadata_filter_in_semantic_hybrid_and_rerank(mode, rer
     calls = repository.hybrid_calls if mode == "hybrid" else repository.search_calls
     assert len(calls) == 1
     assert calls[0][-1] == metadata_filter
+
+
+def test_rerank_without_reranker_raises_unavailable():
+    service = SearchService(FakeRepository(), FakeProvider(), CONFIG, reranker=None)
+
+    with pytest.raises(RerankerUnavailableError, match="reranker is not configured"):
+        service._rerank("consulta", (sample_result(),), limit=5, min_score=None)

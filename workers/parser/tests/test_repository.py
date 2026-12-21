@@ -235,6 +235,9 @@ class RecordingConnection:
     def cursor(self):
         return self.cursor_value
 
+    def commit(self):
+        self.committed = True
+
 
 def test_claim_task_reclaims_processing_task_in_transaction():
     event = ProcessEvent(
@@ -263,6 +266,34 @@ def test_claim_task_reclaims_processing_task_in_transaction():
     reclaim_query = cursor.queries[1][0]
     assert "attempts = attempts + 1" in reclaim_query
     assert "status = 'processing'" in reclaim_query
+    assert connection.committed is True
+
+
+def test_claim_task_reclaims_interrupted_processing_task_without_touching_document():
+    event = ProcessEvent(
+        event_type="document.process",
+        version=1,
+        task_id=uuid4(),
+        document_id=uuid4(),
+        tenant_id=uuid4(),
+        storage_path="/uploads/document.pdf",
+    )
+    cursor = RecordingCursor(
+        [
+            ("processing", 1, event.storage_path),
+            (2,),
+        ]
+    )
+    connection = RecordingConnection(cursor)
+    repository = ProcessingRepository(
+        "unused", connection_factory=lambda: connection
+    )
+
+    result = repository.claim_task(event)
+
+    assert result == ClaimResult(True, False, event.storage_path, 2)
+    assert all("UPDATE documents" not in q for q, _ in cursor.queries)
+    assert "status IN ('queued', 'processing')" in cursor.queries[1][0]
     assert connection.committed is True
 
 

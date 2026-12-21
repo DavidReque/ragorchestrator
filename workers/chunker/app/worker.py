@@ -1,20 +1,15 @@
 import logging
 from collections.abc import Callable
-from typing import Any
 
-from rag_worker_shared.worker_utils import (
-    fail_and_ack_or_requeue,
-    log_event,
-    log_failure,
-    retry_or_ack_or_requeue,
-)
+from rag_worker_shared.worker_utils import StageReporter
 
 from .chunker import chunk_pages
 from .config import ChunkingConfig
-from .event import ChunkEvent, parse_event
+from .event import parse_event
 
 
 logger = logging.getLogger(__name__)
+_reporter = StageReporter(logger, "chunking")
 
 
 def process_message(
@@ -33,12 +28,12 @@ def process_message(
         channel.basic_reject(delivery_tag=method.delivery_tag, requeue=False)
         return
 
-    _log_event("processing chunk event", event)
+    _reporter.event("processing chunk event", event)
 
     try:
         claim = repository.claim_task(event)
     except Exception as exc:
-        _log_failure("could not claim chunking task", event, exc)
+        _reporter.failure("could not claim chunking task", event, exc)
         channel.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
         return
 
@@ -52,22 +47,22 @@ def process_message(
     try:
         config = ChunkingConfig.from_payload(claim.payload)
     except ValueError as exc:
-        _fail_and_ack_or_requeue(channel, method, repository, event, str(exc))
+        _reporter.fail(channel, method, repository, event, str(exc))
         return
 
     try:
         pages = repository.fetch_pages(event)
     except ValueError as exc:
-        _fail_and_ack_or_requeue(channel, method, repository, event, str(exc))
+        _reporter.fail(channel, method, repository, event, str(exc))
         return
     except Exception as exc:
-        _retry_or_ack_or_requeue(
-            channel, method, repository, settings, event, str(exc), exc
+        _reporter.retry(
+            channel, method, repository, settings.chunker_max_attempts, event, str(exc), exc
         )
         return
 
     if not pages:
-        _fail_and_ack_or_requeue(
+        _reporter.fail(
             channel,
             method,
             repository,
@@ -81,57 +76,21 @@ def process_message(
             pages, config.size_chars, config.overlap_chars, config.version
         )
     except ValueError as exc:
-        _fail_and_ack_or_requeue(channel, method, repository, event, str(exc))
+        _reporter.fail(channel, method, repository, event, str(exc))
         return
     except Exception as exc:
-        _retry_or_ack_or_requeue(
-            channel, method, repository, settings, event, str(exc), exc
+        _reporter.retry(
+            channel, method, repository, settings.chunker_max_attempts, event, str(exc), exc
         )
         return
 
     try:
         repository.complete_task(event, chunks, settings.embedding)
     except Exception as exc:
-        _retry_or_ack_or_requeue(
-            channel, method, repository, settings, event, str(exc), exc
+        _reporter.retry(
+            channel, method, repository, settings.chunker_max_attempts, event, str(exc), exc
         )
         return
 
-    _log_event("completed chunk event", event)
+    _reporter.event("completed chunk event", event)
     channel.basic_ack(delivery_tag=method.delivery_tag)
-
-
-def _fail_and_ack_or_requeue(channel, method, repository, event, message) -> None:
-    fail_and_ack_or_requeue(
-        channel,
-        method,
-        repository,
-        event,
-        message,
-        logger=logger,
-        stage_label="chunking",
-    )
-
-
-def _retry_or_ack_or_requeue(
-    channel, method, repository, settings, event, message, error: Any
-) -> None:
-    retry_or_ack_or_requeue(
-        channel,
-        method,
-        repository,
-        settings.chunker_max_attempts,
-        event,
-        message,
-        error,
-        logger=logger,
-        stage_label="chunking",
-    )
-
-
-def _log_event(message: str, event: ChunkEvent) -> None:
-    log_event(logger, message, event)
-
-
-def _log_failure(message: str, event: ChunkEvent, error: Exception) -> None:
-    log_failure(logger, message, event, error)

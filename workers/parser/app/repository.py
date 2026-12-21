@@ -28,36 +28,7 @@ class ProcessingRepository(BaseTaskRepository):
                 status, attempts, storage_path = task
                 if status in {"completed", "failed"}:
                     return ClaimResult(False, True, storage_path, attempts)
-                if status == "processing":
-                    if attempts >= self._max_attempts:
-                        self._mark_failed(
-                            cursor,
-                            event,
-                            self._ATTEMPT_LIMIT_MESSAGE,
-                            task_statuses=("queued", "processing"),
-                            document_statuses=("pending", "processing"),
-                        )
-                        return ClaimResult(False, True, storage_path, attempts)
-                    cursor.execute(
-                        """
-                        UPDATE tasks
-                        SET status = 'processing', attempts = attempts + 1,
-                            error_message = NULL, updated_at = NOW()
-                        WHERE id = %s AND document_id = %s AND tenant_id = %s
-                          AND status = 'processing'
-                        RETURNING attempts
-                        """,
-                        (event.task_id, event.document_id, event.tenant_id),
-                    )
-                    reclaimed = cursor.fetchone()
-                    if reclaimed is None:
-                        raise RuntimeError(
-                            "processing task disappeared while reclaiming"
-                        )
-                    return ClaimResult(
-                        True, False, storage_path, reclaimed[0]
-                    )
-                if status != "queued":
+                if status not in {"queued", "processing"}:
                     return ClaimResult(False, False, storage_path, attempts)
 
                 if attempts >= self._max_attempts:
@@ -76,27 +47,32 @@ class ProcessingRepository(BaseTaskRepository):
                     SET status = 'processing', attempts = attempts + 1,
                         error_message = NULL, updated_at = NOW()
                     WHERE id = %s AND document_id = %s AND tenant_id = %s
-                      AND status = 'queued'
+                      AND status IN ('queued', 'processing')
                     RETURNING attempts
                     """,
                     (event.task_id, event.document_id, event.tenant_id),
                 )
                 claimed = cursor.fetchone()
                 if claimed is None:
+                    if status == "processing":
+                        raise RuntimeError(
+                            "processing task disappeared while reclaiming"
+                        )
                     return ClaimResult(False, False, storage_path, attempts)
 
-                cursor.execute(
-                    """
-                    UPDATE documents
-                    SET status = 'processing', updated_at = NOW()
-                    WHERE id = %s AND tenant_id = %s
-                    """,
-                    (event.document_id, event.tenant_id),
-                )
-                if cursor.rowcount != 1:
-                    raise RuntimeError(
-                        "document disappeared while claiming task"
+                if status == "queued":
+                    cursor.execute(
+                        """
+                        UPDATE documents
+                        SET status = 'processing', updated_at = NOW()
+                        WHERE id = %s AND tenant_id = %s
+                        """,
+                        (event.document_id, event.tenant_id),
                     )
+                    if cursor.rowcount != 1:
+                        raise RuntimeError(
+                            "document disappeared while claiming task"
+                        )
 
                 return ClaimResult(True, False, storage_path, claimed[0])
 

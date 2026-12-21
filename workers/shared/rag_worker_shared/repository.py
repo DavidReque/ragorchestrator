@@ -81,7 +81,6 @@ class BaseTaskRepository:
 
         return self._connection
 
-    # This context manager handles acquiring a database connection, yielding it for use, and ensuring that transactions are properly committed or rolled back. It also manages connection state, closing the connection if it becomes invalid or encounters errors.
     @contextmanager
     def _transaction(self) -> Iterator[Any]:
         connection = self._acquire_connection()

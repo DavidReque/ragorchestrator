@@ -81,3 +81,55 @@ def retry_or_ack_or_requeue(
         channel.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
     else:
         channel.basic_ack(delivery_tag=method.delivery_tag)
+
+
+class StageReporter:
+    def __init__(self, logger: logging.Logger, stage_label: str) -> None:
+        self._logger = logger
+        self._stage_label = stage_label
+
+    def event(self, message: str, event: TaskEvent) -> None:
+        log_event(self._logger, message, event)
+
+    def failure(self, message: str, event: TaskEvent, error: Exception) -> None:
+        log_failure(self._logger, message, event, error)
+
+    def fail(
+        self,
+        channel: Any,
+        method: Any,
+        repository: Any,
+        event: TaskEvent,
+        message: str,
+    ) -> None:
+        fail_and_ack_or_requeue(
+            channel,
+            method,
+            repository,
+            event,
+            message,
+            logger=self._logger,
+            stage_label=self._stage_label,
+        )
+
+    def retry(
+        self,
+        channel: Any,
+        method: Any,
+        repository: Any,
+        max_attempts: int,
+        event: TaskEvent,
+        message: str,
+        error: Any,
+    ) -> None:
+        retry_or_ack_or_requeue(
+            channel,
+            method,
+            repository,
+            max_attempts,
+            event,
+            message,
+            error,
+            logger=self._logger,
+            stage_label=self._stage_label,
+        )

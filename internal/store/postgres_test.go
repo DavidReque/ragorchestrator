@@ -346,6 +346,83 @@ func TestRescheduleOutboxEventClearsLease(t *testing.T) {
 	require.Len(t, []rune(lastError), MaxErrorMessageRunes)
 }
 
+func TestFailOutboxEventMarksEventTaskAndDocumentFailed(t *testing.T) {
+	repo := newPostgresRepository(t)
+	ctx := context.Background()
+	document, task, event := createQueuedOutboxRecords(t, repo)
+
+	claimed, err := repo.ClaimOutboxEvents(ctx, time.Now().UTC(), time.Minute, 1)
+	require.NoError(t, err)
+	require.Len(t, claimed, 1)
+
+	now := time.Now().UTC()
+	longMsg := strings.Repeat("界", 2048)
+	require.NoError(t, repo.FailOutboxEvent(ctx, event.ID, now, longMsg))
+
+	assertOutboxStatusAndLease(t, event.ID, "failed", false)
+
+	var lastError string
+	require.NoError(t, testPool.QueryRow(ctx,
+		`SELECT last_error FROM outbox_events WHERE id = $1`, event.ID).Scan(&lastError))
+	require.Len(t, []rune(lastError), MaxErrorMessageRunes)
+
+	var taskStatus, taskError string
+	require.NoError(t, testPool.QueryRow(ctx,
+		`SELECT status, error_message FROM tasks WHERE id = $1`, task.ID).Scan(&taskStatus, &taskError))
+	require.Equal(t, TaskStatusFailed, taskStatus)
+	require.Equal(t, lastError, taskError)
+
+	var docStatus, docError string
+	require.NoError(t, testPool.QueryRow(ctx,
+		`SELECT status, error_message FROM documents WHERE id = $1`, document.ID).Scan(&docStatus, &docError))
+	require.Equal(t, DocumentStatusFailed, docStatus)
+	require.Equal(t, lastError, docError)
+}
+
+func TestFailOutboxEventRejectsNonProcessingEvent(t *testing.T) {
+	repo := newPostgresRepository(t)
+	_, _, event := createQueuedOutboxRecords(t, repo)
+
+	require.Error(t, repo.FailOutboxEvent(context.Background(), event.ID, time.Now().UTC(), "invalid payload"))
+	assertOutboxStatusAndLease(t, event.ID, "pending", false)
+}
+
+func TestClaimOutboxEventsSkipsFailedEvents(t *testing.T) {
+	repo := newPostgresRepository(t)
+	ctx := context.Background()
+	_, _, event := createQueuedOutboxRecords(t, repo)
+
+	claimed, err := repo.ClaimOutboxEvents(ctx, time.Now().UTC(), time.Minute, 1)
+	require.NoError(t, err)
+	require.Len(t, claimed, 1)
+
+	require.NoError(t, repo.FailOutboxEvent(ctx, event.ID, time.Now().UTC(), "invalid payload"))
+
+	next, err := repo.ClaimOutboxEvents(ctx, time.Now().UTC().Add(24*time.Hour), time.Minute, 10)
+	require.NoError(t, err)
+	require.Empty(t, next)
+}
+
+func TestRetryFailedDocumentResetsFailedOutboxEvent(t *testing.T) {
+	repo := newPostgresRepository(t)
+	ctx := context.Background()
+	document, task, event := createQueuedOutboxRecords(t, repo)
+
+	claimed, err := repo.ClaimOutboxEvents(ctx, time.Now().UTC(), time.Minute, 1)
+	require.NoError(t, err)
+	require.Len(t, claimed, 1)
+
+	require.NoError(t, repo.FailOutboxEvent(ctx, event.ID, time.Now().UTC(), "invalid payload"))
+
+	detail, err := repo.RetryFailedDocument(ctx, document.TenantID, document.ID)
+	require.NoError(t, err)
+	require.Equal(t, DocumentStatusPending, detail.Status)
+	require.Equal(t, PipelineStatusProcessing, detail.PipelineStatus)
+	require.Equal(t, TaskStatusQueued, detail.Stages.Parse.Status)
+	require.Equal(t, 0, detail.Stages.Parse.Attempts)
+	assertOutboxForTask(t, task.ID, "document.process", "pending", 0, false)
+}
+
 func TestTenantIsActiveReturnsFalseForInactiveOrMissingTenant(t *testing.T) {
 	repo := newPostgresRepository(t)
 

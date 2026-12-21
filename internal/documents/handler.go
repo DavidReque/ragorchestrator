@@ -34,14 +34,7 @@ type handler struct {
 }
 
 // NewHandler returns an http.Handler for the documents API.
-func NewHandler(repo store.DocumentRepository, fileStorage storage.Storage, loggers ...*slog.Logger) http.Handler {
-	var logger *slog.Logger
-	for _, candidate := range loggers {
-		if candidate != nil {
-			logger = candidate
-			break
-		}
-	}
+func NewHandler(repo store.DocumentRepository, fileStorage storage.Storage, logger *slog.Logger) http.Handler {
 	if logger == nil {
 		logger = slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	}
@@ -122,27 +115,42 @@ func parseListParams(r *http.Request) (int, map[string]any, bool) {
 	return limit, metadataFilter, true
 }
 
-func (h *handler) handleGetDocument(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := auth.TenantIDFromContext(r.Context())
+func (h *handler) documentRequest(w http.ResponseWriter, r *http.Request) (tenantID, documentID uuid.UUID, ok bool) {
+	tenantID, ok = auth.TenantIDFromContext(r.Context())
 	if !ok {
 		httpjson.WriteError(w, http.StatusUnauthorized, "unauthorized")
-		return
+		return uuid.Nil, uuid.Nil, false
 	}
-
 	documentID, err := uuid.Parse(r.PathValue("document_id"))
 	if err != nil {
 		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
+		return uuid.Nil, uuid.Nil, false
+	}
+	return tenantID, documentID, true
+}
+
+func writeDocumentError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, store.ErrDocumentNotFound):
+		httpjson.WriteError(w, http.StatusNotFound, "document_not_found")
+	case errors.Is(err, store.ErrDocumentProcessing):
+		httpjson.WriteError(w, http.StatusConflict, "document_processing")
+	case errors.Is(err, store.ErrDocumentAlreadyReady):
+		httpjson.WriteError(w, http.StatusConflict, "document_already_ready")
+	default:
+		httpjson.WriteError(w, http.StatusServiceUnavailable, "service_unavailable")
+	}
+}
+
+func (h *handler) handleGetDocument(w http.ResponseWriter, r *http.Request) {
+	tenantID, documentID, ok := h.documentRequest(w, r)
+	if !ok {
 		return
 	}
 
 	detail, err := h.repo.GetDocument(r.Context(), tenantID, documentID)
 	if err != nil {
-		switch {
-		case errors.Is(err, store.ErrDocumentNotFound):
-			httpjson.WriteError(w, http.StatusNotFound, "document_not_found")
-		default:
-			httpjson.WriteError(w, http.StatusServiceUnavailable, "service_unavailable")
-		}
+		writeDocumentError(w, err)
 		return
 	}
 
@@ -193,28 +201,14 @@ func taskStageToResponse(stage store.TaskStage) taskStageResponse {
 }
 
 func (h *handler) handleDeleteDocument(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := auth.TenantIDFromContext(r.Context())
+	tenantID, documentID, ok := h.documentRequest(w, r)
 	if !ok {
-		httpjson.WriteError(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
-
-	documentID, err := uuid.Parse(r.PathValue("document_id"))
-	if err != nil {
-		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
 
 	storagePath, err := h.repo.DeleteTerminalDocument(r.Context(), tenantID, documentID)
 	if err != nil {
-		switch {
-		case errors.Is(err, store.ErrDocumentNotFound):
-			httpjson.WriteError(w, http.StatusNotFound, "document_not_found")
-		case errors.Is(err, store.ErrDocumentProcessing):
-			httpjson.WriteError(w, http.StatusConflict, "document_processing")
-		default:
-			httpjson.WriteError(w, http.StatusServiceUnavailable, "service_unavailable")
-		}
+		writeDocumentError(w, err)
 		return
 	}
 
@@ -240,30 +234,14 @@ func (h *handler) handleDeleteDocument(w http.ResponseWriter, r *http.Request) {
 
 // handleRetryDocument handles the retry of a failed document processing.
 func (h *handler) handleRetryDocument(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := auth.TenantIDFromContext(r.Context())
+	tenantID, documentID, ok := h.documentRequest(w, r)
 	if !ok {
-		httpjson.WriteError(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
-
-	documentID, err := uuid.Parse(r.PathValue("document_id"))
-	if err != nil {
-		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
 
 	detail, err := h.repo.RetryFailedDocument(r.Context(), tenantID, documentID)
 	if err != nil {
-		switch {
-		case errors.Is(err, store.ErrDocumentNotFound):
-			httpjson.WriteError(w, http.StatusNotFound, "document_not_found")
-		case errors.Is(err, store.ErrDocumentProcessing):
-			httpjson.WriteError(w, http.StatusConflict, "document_processing")
-		case errors.Is(err, store.ErrDocumentAlreadyReady):
-			httpjson.WriteError(w, http.StatusConflict, "document_already_ready")
-		default:
-			httpjson.WriteError(w, http.StatusServiceUnavailable, "service_unavailable")
-		}
+		writeDocumentError(w, err)
 		return
 	}
 
@@ -271,15 +249,8 @@ func (h *handler) handleRetryDocument(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) handleUpdateDocumentMetadata(w http.ResponseWriter, r *http.Request) {
-	tenantID, ok := auth.TenantIDFromContext(r.Context())
+	tenantID, documentID, ok := h.documentRequest(w, r)
 	if !ok {
-		httpjson.WriteError(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
-
-	documentID, err := uuid.Parse(r.PathValue("document_id"))
-	if err != nil {
-		httpjson.WriteError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
 
@@ -300,12 +271,7 @@ func (h *handler) handleUpdateDocumentMetadata(w http.ResponseWriter, r *http.Re
 
 	detail, err := h.repo.UpdateDocumentMetadata(r.Context(), tenantID, documentID, validated)
 	if err != nil {
-		switch {
-		case errors.Is(err, store.ErrDocumentNotFound):
-			httpjson.WriteError(w, http.StatusNotFound, "document_not_found")
-		default:
-			httpjson.WriteError(w, http.StatusServiceUnavailable, "service_unavailable")
-		}
+		writeDocumentError(w, err)
 		return
 	}
 
@@ -313,15 +279,11 @@ func (h *handler) handleUpdateDocumentMetadata(w http.ResponseWriter, r *http.Re
 }
 
 func sanitizeStorageError(err error, storagePath string) string {
+	msg := err.Error()
 	var pathErr *os.PathError
 	if errors.As(err, &pathErr) && pathErr.Err != nil {
-		msg := pathErr.Err.Error()
-		if storagePath != "" && strings.Contains(msg, storagePath) {
-			return "storage delete failed"
-		}
-		return msg
+		msg = pathErr.Err.Error()
 	}
-	msg := err.Error()
 	if storagePath != "" && strings.Contains(msg, storagePath) {
 		return "storage delete failed"
 	}

@@ -1109,3 +1109,39 @@ def test_internal_endpoints_reject_non_finite_metadata_filter():
         )
         assert resp.status_code == 400
         assert resp.json() == {"error": "bad_request"}
+
+
+@pytest.mark.parametrize(
+    ("path", "extra"),
+    [
+        ("/internal/search", {"mode": None, "rerank": None}),
+        ("/internal/answer", {"mode": None, "rerank": None, "stream": None}),
+    ],
+)
+def test_null_mode_rerank_and_stream_use_defaults(path, extra, monkeypatch):
+    from app.api import AnswerRequest, SearchRequest
+
+    captured = []
+    orig_to_query = SearchRequest.to_search_query if path == "/internal/search" else AnswerRequest.to_search_query
+
+    def spy_to_query(self):
+        query = orig_to_query(self)
+        captured.append(query)
+        return query
+
+    target_cls = SearchRequest if path == "/internal/search" else AnswerRequest
+    monkeypatch.setattr(target_cls, "to_search_query", spy_to_query)
+
+    client = client_for(
+        chat_provider=FakeChatProvider(response="respuesta [1]"),
+        settings=ANSWER_SETTINGS,
+    )
+    resp = client.post(
+        path,
+        json={"tenant_id": str(TENANT_ID), "query": "consulta", **extra},
+    )
+
+    assert resp.status_code == 200
+    assert len(captured) == 1
+    assert captured[0].mode == "semantic"
+    assert captured[0].rerank is False

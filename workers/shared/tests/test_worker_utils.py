@@ -4,6 +4,7 @@ from uuid import UUID
 
 from rag_worker_shared.events import TaskEvent
 from rag_worker_shared.worker_utils import (
+    StageReporter,
     fail_and_ack_or_requeue,
     log_event,
     log_failure,
@@ -136,3 +137,46 @@ def test_retry_or_ack_or_requeue():
     )
     assert ch_exc.nacked == [(9, True)]
     assert ch_exc.acked == []
+
+
+def test_stage_reporter_fail_acks_after_recording_failure():
+    method = SimpleNamespace(delivery_tag=11)
+    event = _event()
+    channel = FakeChannel()
+    repo = FakeRepo()
+    reporter = StageReporter(logging.getLogger("test.worker_utils"), "chunking")
+
+    reporter.fail(channel, method, repo, event, "invalid chunk")
+
+    assert repo.calls == [("fail", event, "invalid chunk")]
+    assert channel.acked == [11]
+    assert channel.nacked == []
+
+
+def test_stage_reporter_retry_nacks_when_repository_requests_requeue():
+    method = SimpleNamespace(delivery_tag=12)
+    event = _event()
+    channel = FakeChannel()
+    repo = FakeRepo(retry_result=True)
+    reporter = StageReporter(logging.getLogger("test.worker_utils"), "embed")
+
+    reporter.retry(channel, method, repo, 4, event, "transient", RuntimeError("boom"))
+
+    assert repo.calls == [("retry", event, "transient", 4)]
+    assert channel.nacked == [(12, True)]
+    assert channel.acked == []
+
+
+def test_stage_reporter_event_logs_ids_without_payload(caplog):
+    event = _event()
+    reporter = StageReporter(logging.getLogger("test.worker_utils"), "processing")
+
+    with caplog.at_level(logging.INFO):
+        reporter.event("processing process event", event)
+        reporter.failure("could not claim processing task", event, RuntimeError("secret payload"))
+
+    assert f"task_id={event.task_id}" in caplog.text
+    assert f"document_id={event.document_id}" in caplog.text
+    assert f"tenant_id={event.tenant_id}" in caplog.text
+    assert "error_type=RuntimeError" in caplog.text
+    assert "secret payload" not in caplog.text

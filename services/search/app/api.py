@@ -11,7 +11,7 @@ from uuid import UUID
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from .answer import AnswerService
 from .config import DEFAULT_RERANK_MAX_CANDIDATES, Settings
@@ -75,18 +75,11 @@ class _TenantQueryRequest(BaseModel):
             raise ValueError("metadata_filter exceeds maximum size")
         return value
 
-    @field_validator("mode", mode="before")
+    @field_validator("mode", "rerank", "stream", mode="before", check_fields=False)
     @classmethod
-    def default_mode_when_none(cls, value: Any) -> Any:
-        if value is None:
-            return "semantic"
-        return value
-
-    @field_validator("rerank", mode="before")
-    @classmethod
-    def default_rerank_when_none(cls, value: Any) -> Any:
-        if value is None:
-            return False
+    def default_when_none(cls, value: Any, info: ValidationInfo) -> Any:
+        if value is None and info.field_name is not None:
+            return cls.model_fields[info.field_name].get_default()
         return value
 
     @field_validator("tenant_id", mode="before")
@@ -146,13 +139,6 @@ class SearchRequest(_TenantQueryRequest):
 class AnswerRequest(_TenantQueryRequest):
     limit: int = Field(default=5, ge=1, le=10)
     stream: bool = False
-
-    @field_validator("stream", mode="before")
-    @classmethod
-    def default_stream_when_none(cls, value: Any) -> Any:
-        if value is None:
-            return False
-        return value
 
 
 def _default_logger() -> logging.Logger:
