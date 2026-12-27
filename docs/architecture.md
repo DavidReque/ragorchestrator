@@ -1,6 +1,6 @@
 # Architecture
 
-RAG Orchestrator accepts a PDF synchronously, persists its metadata and processing task in PostgreSQL, and uses an outbox dispatcher to publish asynchronous work through RabbitMQ.
+RAG Orchestrator accepts supported documents (`PDF`, `DOCX`, `XLSX`, `PPTX`, `HTML`, `MD`, and `TXT`) synchronously, persists their verified metadata and processing task in PostgreSQL, and uses an outbox dispatcher to publish asynchronous work through RabbitMQ.
 
 ## Repository Layout
 
@@ -21,13 +21,13 @@ RAG Orchestrator accepts a PDF synchronously, persists its metadata and processi
 | `internal/query/` | Shared query validation (`document_ids`, `min_score`, `mode`, `rerank`), HTTP URL parsing, and internal search/answer HTTP client helper. |
 | `internal/metadata/` | Strict flat scalar `metadata` and `metadata_filter` validation and JSON parsing shared across upload, documents, search, and answer. |
 | `internal/observability/` | `X-Request-ID` correlation, tenant ID log recorder, JSON request logging middleware, and Prometheus 0.0.4 metrics registry. |
-| `internal/storage/` | Local PDF storage, signature validation, and 25 MB default size validation. |
+| `internal/storage/` | Local multiformat document storage, content-based MIME detection (PDF signature, OOXML manifest with zip-bomb caps, UTF-8 text validation), and 25 MB default size validation. |
 | `internal/store/` | PostgreSQL models and transactional repository operations. |
 | `internal/documents/` | Public document status, listing (`?metadata=...`), metadata update (`PATCH /documents/{id}`), retry, and terminal deletion HTTP handlers. |
 | `db/migrations/` | Versioned schema for tenants, documents, tasks, pages, chunks, and outbox events. |
 | `workers/shared/` | Shared Python library (`rag_worker_shared`) for worker events, config parsing, logging/ACK helpers, RabbitMQ runner, and base task repository operations (maintaining a single persistent transactional connection per worker with idle health checks and automatic reconnection). |
-| `workers/parser/` | Extracts PDF content, persists pages, and creates chunking work. |
-| `workers/chunker/` | Reads persisted pages and writes `document_chunks`. |
+| `workers/parser/` | Routes supported formats via `ParserRouter` (`parser-v2`), extracts structured PDF tables/headings/multi-column order (plus opt-in isolated Tesseract OCR via `Dockerfile.ocr`, `OCR_ENABLED=false` by default), persists normalized Markdown units in `document_pages` with per-unit `metadata` (`dialect`, `unit_type`, `unit_label`, `char_count`, `has_tables`, `low_text_signal`, `multi_column`, `ocr_applied`, optional `ocr_engine`), and creates chunking work. |
+| `workers/chunker/` | Reads persisted pages and `document_pages.metadata`, builds `structure-v1` Markdown/table-aware chunks (preserving `chars-v1` for A/B evaluation), and writes `document_chunks`. |
 | `workers/embedder/` | Reads chunks from PostgreSQL and writes `document_embeddings`. |
 | `services/search/` | Private HTTP service that embeds queries, retrieves similar chunks via a bounded `psycopg_pool.ConnectionPool` (registering `pgvector` once per physical connection and releasing connections before CPU/LLM work), and generates grounded answers. |
 | `deployments/docker/` | Local Compose stack and API image. |
@@ -41,7 +41,8 @@ RAG Orchestrator accepts a PDF synchronously, persists its metadata and processi
 | `rabbitmq` | Carries document-processing events. | AMQP `5672`; management UI `15672` |
 | `migrate` | Applies migrations before application services start. | Uses local PostgreSQL |
 | `api` | Exposes upload, search, answer and admin endpoints and runs the outbox dispatcher. | HTTP `8080` |
-| `parser` | Extracts pages and creates chunking work. | Shares `rag-uploads` with the API |
+| `parser` | Extracts normalized Markdown units and creates chunking work. | Shares `rag-uploads` with the API |
+| `parser-ocr` | Optional `ocr` profile replacing `parser` with offline Tesseract OCR for scanned PDFs. | Shares `rag-uploads` with the API (opt-in) |
 | `chunker` | Reads pages from PostgreSQL and persists chunks. | Does not mount `rag-uploads` |
 | `embedder` | Reads chunks from PostgreSQL and persists embeddings. | Does not mount `rag-uploads` |
 | `search` | Embeds queries, ranks chunks, and generates answers with the configured LLM. | Internal only; no host port |
@@ -68,7 +69,7 @@ flowchart TB
     Embedder --> DB
 ```
 
-The upload responds with `201` only after one PostgreSQL transaction has stored the document (including optional flat `metadata`), process task, and `document.process` outbox row. Invalid `metadata` in `POST /upload` is rejected with `400 {"error":"bad_request"}` before storing the PDF. RabbitMQ is not contacted during the upload. A partial unique index on `documents (tenant_id, checksum_sha256) WHERE checksum_sha256 IS NOT NULL` prevents duplicate PDFs within the same tenant; when violated, the API removes the newly written file and returns `409 {"error":"duplicate_document","document_id":"<uuid>"}`. Deleting a terminal document (`ready` or `failed`) via `DELETE /documents/{document_id}` allows the tenant to upload that PDF again.
+The upload responds with `201` only after one PostgreSQL transaction has stored the document (including verified canonical `content_type` and optional flat `metadata`), process task, and `document.process` outbox row. Invalid `metadata` in `POST /upload` is rejected with `400 {"error":"bad_request"}` before storing the file; unsupported formats return `415 {"error":"unsupported_media_type"}`, empty/corrupt/zip-bomb/non-UTF-8 files return `400 {"error":"invalid_file"}`, and oversized files return `413 {"error":"size_exceeded"}`. RabbitMQ is not contacted during the upload. A partial unique index on `documents (tenant_id, checksum_sha256) WHERE checksum_sha256 IS NOT NULL` prevents duplicate documents within the same tenant; when violated, the API removes the newly written file and returns `409 {"error":"duplicate_document","document_id":"<uuid>"}`. Deleting a terminal document (`ready` or `failed`) via `DELETE /documents/{document_id}` allows the tenant to upload that document again.
 
 ## Authentication Flow
 
@@ -82,7 +83,7 @@ For `POST /upload`, `POST /search`, and `POST /answer`, requests pass through `a
 
 The dispatcher leases pending outbox rows, publishes them with publisher confirms, and marks them `published` only after confirmation. Failed publishes return to `pending` with exponential backoff. Delivery is at least once, so workers must handle duplicate events idempotently.
 
-The parser reads the uploaded PDF from the shared volume, persists document pages, and in the same transaction marks the process task and document complete while creating one `document.chunk` task and outbox event. The chunker reads those pages from PostgreSQL and persists `document_chunks` before acknowledging the event. Chunker completion also creates one `document.embed` task and outbox event atomically. The embedder reads chunks from PostgreSQL, generates vectors with a local `sentence-transformers/all-MiniLM-L6-v2` model, persists `document_embeddings`, and acknowledges the event. Across all three workers, `rag_worker_shared` maintains a single persistent transactional connection per worker with idle health checks and automatic reconnection.
+The parser reads `documents.content_type` during task claiming and routes the uploaded file from the shared volume through `ParserRouter` (`parser-v2`) to format-specific parsers (hardened with `defusedxml` and row/column/char limits for OOXML, and two-pass PyMuPDF table/heading/multi-column extraction for PDF). When running the optional OCR deployment (`OCR_ENABLED=true`, `Dockerfile.ocr`), `PdfParser` selectively runs offline Tesseract OCR on `low_text_signal` pages under per-page, document-deadline, page-count, and pixel-cap guards while `rag_worker_shared.runner` pumps AMQP heartbeats on the main thread. It persists normalized Markdown units in `document_pages` with technical per-unit metadata (`dialect`, `unit_type`, optional `unit_label`, `char_count`, `has_tables`, `low_text_signal`, and on PDFs `multi_column`, `ocr_applied`, and `ocr_engine` when applied) without modifying `documents.metadata`, and in the same transaction marks the process task and document complete while creating one `document.chunk` task and outbox event. The chunker reads those pages and their metadata from PostgreSQL, applies `structure-v1` (preserving Markdown headings, atomic/row-split GFM tables with repeated headers, and isolated `sheet`/`slide` units; `chars-v1` remains selectable for A/B testing), and persists `document_chunks` before acknowledging the event. Chunker completion also creates one `document.embed` task and outbox event atomically. The embedder reads chunks from PostgreSQL, generates vectors with a local `sentence-transformers/all-MiniLM-L6-v2` model, persists `document_embeddings`, and acknowledges the event. Across all three workers, `rag_worker_shared` maintains a single persistent transactional connection per worker with idle health checks and automatic reconnection.
 
 ## Search Flow
 
@@ -120,11 +121,11 @@ The outbox dispatcher sweeps stale `processing` tasks before each claim. Any tas
 
 Unrecoverable outbox events (malformed payload, unknown event type, or unsupported event version) are marked `failed` instead of retrying forever. In the same transaction, the dispatcher marks the associated active task `failed` (and the parent document for `document.parse` events), preserving `last_error` so operators can inspect the failure and tenants can recover via `POST /documents/{document_id}/retry`, which resets the outbox event back to `pending`. Transient publish errors (for example, RabbitMQ outages) continue to return to `pending` with exponential backoff.
 
-`DELETE /documents/{document_id}` first verifies that the document belongs to the caller and that its `pipeline_status` is terminal. If the document is still `processing`, the API returns `409 {"error":"document_processing"}` and leaves the document and its tasks intact. If the document is `ready` or `failed`, the repository deletes the row from `documents`; the schema cascades the deletion to `tasks`, `outbox_events`, `document_pages`, `document_chunks`, and `document_embeddings`. The handler then attempts to delete the stored PDF file using a short detached timeout; a missing file or filesystem error is logged but does not change the `204 No Content` response.
+`DELETE /documents/{document_id}` first verifies that the document belongs to the caller and that its `pipeline_status` is terminal. If the document is still `processing`, the API returns `409 {"error":"document_processing"}` and leaves the document and its tasks intact. If the document is `ready` or `failed`, the repository deletes the row from `documents`; the schema cascades the deletion to `tasks`, `outbox_events`, `document_pages`, `document_chunks`, and `document_embeddings`. The handler then attempts to delete the stored document file using a short detached timeout; a missing file or filesystem error is logged but does not change the `204 No Content` response.
 
 ## State Semantics
 
-- `documents.status = completed` means PDF parsing and page persistence finished. It does not mean chunking or embedding finished.
+- `documents.status = completed` means document parsing and unit persistence finished. It does not mean chunking or embedding finished.
 - A `document.chunk` task with `status = completed` means chunks were persisted.
 - A `document.embed` task with `status = completed` means embeddings were persisted.
 - Search only returns chunks from completed documents whose `document.embed` task is `completed`, whose embedding model/version match the configured search model, and whose tenant matches `X-Tenant-ID`.
@@ -133,7 +134,7 @@ Unrecoverable outbox events (malformed payload, unknown event type, or unsupport
 - A duplicate chunker event is safe for a terminal chunk task and does not insert a second chunk set. Chunker completion creates the embedding task and outbox event atomically in the same transaction.
 - A duplicate embedder event is safe for a terminal embed task and does not insert a second embedding set.
 - Delivery is at least once. A terminal duplicate event is acknowledged without duplicating rows.
-- Duplicate uploads with the same `checksum_sha256` within the same tenant are rejected atomically by PostgreSQL with `409 duplicate_document` (including the existing `document_id`), without creating duplicate rows or leaving orphaned PDFs on disk. Different tenants can upload the same PDF independently.
+- Duplicate uploads with the same `checksum_sha256` within the same tenant are rejected atomically by PostgreSQL with `409 duplicate_document` (including the existing `document_id`), without creating duplicate rows or leaving orphaned files on disk. Different tenants can upload the same document independently.
 - Recovery of a worker interruption that leaves a task in `processing` is handled by the dispatcher's stale-task sweep. Tasks older than `TASK_PROCESSING_TIMEOUT` are marked `failed`, and `document.parse` tasks also fail their parent document. The client can then retry through `POST /documents/{document_id}/retry`.
 
 ## Observability

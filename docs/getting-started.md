@@ -13,7 +13,7 @@ Install:
 
 On Windows, use Git Bash or WSL with Make, Bash, Python, Go, and Docker available on `PATH`.
 
-For the acceptance flow, also place a real text-bearing PDF named `sample.pdf` in the repository root. It must contain selectable text and enough content to produce at least one chunk. A scanned-image-only PDF is not sufficient.
+For the acceptance flow, also place a real text-bearing PDF named `sample.pdf` in the repository root. It must contain selectable text and enough content to produce at least one chunk. A scanned-image-only PDF requires the optional `parser-ocr` profile (`OCR_ENABLED=true`); see [Local Development](local-development.md).
 
 ## Start the Stack
 

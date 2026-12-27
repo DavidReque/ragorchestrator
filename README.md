@@ -1,6 +1,6 @@
 <div align="center">
   <h1>RAG Orchestrator</h1>
-  <p>Reliable PDF ingestion and asynchronous document processing for RAG systems.</p>
+  <p>Reliable multiformat document ingestion and asynchronous processing for RAG systems.</p>
 </div>
 
 <p align="center">
@@ -34,16 +34,16 @@
 
 ## What is RAG Orchestrator?
 
-RAG Orchestrator is a small, event-driven document ingestion service. It accepts PDF uploads, validates and stores them, records processing state in PostgreSQL, and publishes reliable processing events through RabbitMQ.
+RAG Orchestrator is a small, event-driven document ingestion service. It accepts multiformat document uploads (`PDF`, `DOCX`, `XLSX`, `PPTX`, `HTML`, `MD`, and `TXT`), validates their content and stores them, records processing state in PostgreSQL, and publishes reliable processing events through RabbitMQ.
 
-The system separates responsibilities into a Go API, a PDF parser worker, an independent chunker worker, an embedder worker, and a private Python search and answer service. PostgreSQL outbox events make the upload path resilient to temporary RabbitMQ outages, while task identifiers make worker retries safe.
+The system separates responsibilities into a Go API, a multiformat parser worker (with optional isolated Tesseract OCR), an independent structure-aware chunker worker, an embedder worker, and a private Python search and answer service. PostgreSQL outbox events make the upload path resilient to temporary RabbitMQ outages, while task identifiers make worker retries safe.
 
 ## Key Capabilities
 
-- **Reliable ingestion**: stores the PDF, document metadata (including optional flat key-value `metadata`), processing task, and outbox event in one transaction; deduplicates uploads per tenant by `checksum_sha256` and rejects duplicates with `409 {"error":"duplicate_document","document_id":"<uuid>"}` while cleaning up the extra file.
+- **Reliable multiformat ingestion**: validates files by content (`PDF`, `DOCX`, `XLSX`, `PPTX`, `HTML`, `MD`, `TXT` with OOXML zip-bomb caps and strict UTF-8 validation), stores the document, metadata (including optional flat key-value `metadata`), processing task, and outbox event in one transaction; deduplicates uploads per tenant by `checksum_sha256` and rejects duplicates with `409 {"error":"duplicate_document","document_id":"<uuid>"}` while cleaning up the extra file.
 - **Asynchronous processing**: the API returns `201` after persistence; parsing and chunking happen in independent workers.
-- **PDF page extraction**: the parser persists page content and metadata using PyMuPDF.
-- **Independent chunking**: the chunker reads persisted pages from PostgreSQL and writes `document_chunks` without mounting the upload volume.
+- **Structured document extraction & optional OCR**: the parser (`parser-v2`) routes formats via `ParserRouter` to normalized Markdown units in `document_pages`—including native PDF GFM tables, typographic headings, multi-column reading order, and repeated margin filtering with PyMuPDF—plus opt-in offline Tesseract OCR (`workers/parser/Dockerfile.ocr`, `OCR_ENABLED=false` by default) for scanned PDFs.
+- **Structure-aware chunking**: the chunker (`structure-v1` by default, with `chars-v1` preserved for A/B testing) reads persisted pages and `document_pages.metadata` from PostgreSQL, preserves Markdown headings and GFM tables (repeating headers across row-split tables), isolates `sheet`/`slide` units, and writes `document_chunks` without mounting the upload volume.
 - **Local embedding**: the embedder reads chunks from PostgreSQL, generates vectors with a local `sentence-transformers/all-MiniLM-L6-v2` model, and writes `document_embeddings` without mounting the upload volume.
 - **Semantic and hybrid search**: `POST /search` returns the closest chunks (including `page_start` and `page_end`) for a tenant using cosine similarity (`mode: "semantic"`, default) or combined vector + PostgreSQL full-text search via normalized RRF (`mode: "hybrid"`), with optional `document_ids` (`1..50` UUIDs), `metadata_filter` (flat key-value exact JSONB `@>` match), `min_score` (`0.0..1.0`), and `rerank` (`true`/`false`, default `false`) cross-encoder reranking; query embedding and optional reranking run in the private Python service.
 - **Grounded answers**: `POST /answer` retrieves tenant chunks (with optional `mode`, `document_ids`, `metadata_filter`, `min_score` in `0.0..1.0`, and `rerank`) and asks the deployment's configured local or external LLM for an answer with verifiable source citations including `page_start` and `page_end`, supporting optional SSE token streaming (`stream: true`).
@@ -60,7 +60,7 @@ The system separates responsibilities into a Go API, a PDF parser worker, an ind
 ```mermaid
 flowchart TB
     Client["Client<br/>POST /upload<br/>GET /documents<br/>GET /documents/{id}<br/>PATCH /documents/{id}<br/>POST /documents/{id}/retry<br/>DELETE /documents/{id}<br/>POST /search<br/>POST /answer"] --> API["Go API"]
-    API --> Storage[("Shared PDF storage")]
+    API --> Storage[("Shared document storage")]
     API --> DB[("PostgreSQL")]
     API --> Search["Search service"]
     Search --> DB
@@ -78,11 +78,11 @@ flowchart TB
 
 ### Processing Flow
 
-1. The operator creates a tenant and API key through `POST /admin/tenants` and `POST /admin/tenants/{tenant_id}/keys` using the configured `ADMIN_API_KEY`. The client then uploads a PDF with `Authorization: Bearer <tenant_api_key>` to `POST /upload`.
-2. The API validates the tenant and PDF, stores the file, and commits the document, process task, and `document.process` outbox row. If the tenant already has a document with the same `checksum_sha256`, the API deletes the newly stored file and responds `409 {"error":"duplicate_document","document_id":"<uuid>"}`.
+1. The operator creates a tenant and API key through `POST /admin/tenants` and `POST /admin/tenants/{tenant_id}/keys` using the configured `ADMIN_API_KEY`. The client then uploads a supported document (`PDF`, `DOCX`, `XLSX`, `PPTX`, `HTML`, `MD`, or `TXT`) with `Authorization: Bearer <tenant_api_key>` to `POST /upload`.
+2. The API validates the tenant and file content, stores the file, and commits the document, process task, and `document.process` outbox row. If the tenant already has a document with the same `checksum_sha256`, the API deletes the newly stored file and responds `409 {"error":"duplicate_document","document_id":"<uuid>"}`.
 3. The dispatcher publishes the event to RabbitMQ after leasing it from PostgreSQL.
-4. The parser extracts pages, persists them, completes the process task, and creates one `document.chunk` task and outbox event in the same transaction.
-5. The chunker reads pages from PostgreSQL, persists chunks, completes the chunk task, creates one `document.embed` task and outbox event in the same transaction, and acknowledges the event.
+4. The parser extracts normalized Markdown units (`parser-v2`, plus optional offline OCR when running `parser-ocr`), persists `document_pages`, completes the process task, and creates one `document.chunk` task and outbox event in the same transaction.
+5. The chunker reads pages and page metadata from PostgreSQL, persists `structure-v1` (or `chars-v1`) chunks, completes the chunk task, creates one `document.embed` task and outbox event in the same transaction, and acknowledges the event.
 6. The embedder reads chunks from PostgreSQL, generates vectors with a local model, persists `document_embeddings`, completes the embed task, and acknowledges the event.
 7. The client calls `POST /search` with `Authorization: Bearer <tenant_api_key>`; the API delegates to the private search service, which embeds the query and ranks the tenant's completed chunks by cosine similarity (`mode: "semantic"`, default) or normalized RRF over vector + full-text matches (`mode: "hybrid"`).
 8. The client calls `POST /answer` with `Authorization: Bearer <tenant_api_key>`; the API delegates to the same private service, which retrieves tenant chunks using the requested `mode` and asks the deployment's configured local or external LLM for an answer with source citations.
@@ -267,7 +267,8 @@ Docker Compose starts these services:
 | `rabbitmq` | Carries parser, chunker, and embedder events. | AMQP `5672`, UI `15672` |
 | `migrate` | Applies database migrations before workloads start. | Internal service |
 | `api` | Serves uploads and health endpoints; runs the dispatcher. | `localhost:8080` |
-| `parser` | Extracts PDF pages and creates chunking work. | Internal worker |
+| `parser` | Extracts normalized Markdown units from supported documents and creates chunking work. | Internal worker |
+| `parser-ocr` | Optional `ocr` profile replacing `parser` with offline Tesseract OCR for scanned PDFs. | Internal worker (opt-in) |
 | `chunker` | Persists chunks from PostgreSQL pages. | Internal worker |
 | `embedder` | Generates embeddings from PostgreSQL chunks. | Internal worker |
 | `search` | Embeds queries, ranks chunks, and generates grounded answers. | Internal service, no host port |
@@ -338,7 +339,7 @@ Run `make help` to list all available targets. For repository structure and impl
 ```text
 cmd/api/              Go API entrypoint
 internal/             Go application packages
-workers/parser/       PDF parser worker and tests
+workers/parser/       Multiformat parser worker, optional OCR Dockerfile, and tests
 workers/chunker/      Chunker worker and tests
 workers/embedder/     Embedder worker and tests
 services/search/      Internal search and grounded-answer service and tests

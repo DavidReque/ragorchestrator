@@ -110,10 +110,47 @@ services:
       RABBITMQ_ROUTING_KEY: document.process
       UPLOAD_DIR: /var/lib/rag/uploads
       PARSER_MAX_ATTEMPTS: "3"
-      PARSER_VERSION: pymupdf-v1
+      PARSER_VERSION: parser-v2
       CHUNK_SIZE_CHARS: "4000"
       CHUNK_OVERLAP_CHARS: "400"
-      CHUNKER_VERSION: chars-v1
+      CHUNKER_VERSION: structure-v1
+    volumes:
+      - rag-uploads:/var/lib/rag/uploads
+    restart: unless-stopped
+
+  # Optional OCR parser: replaces `parser` on `document-processing`.
+  # Start with: docker compose --profile ocr up -d --scale parser=0 parser-ocr
+  parser-ocr:
+    profiles: ["ocr"]
+    build:
+      context: ../../workers
+      dockerfile: parser/Dockerfile.ocr
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgres://rag:rag@postgres:5432/rag?sslmode=disable
+      RABBITMQ_URL: amqp://rag:rag@rabbitmq:5672/
+      RABBITMQ_EXCHANGE: rag.events
+      RABBITMQ_QUEUE: document-processing
+      RABBITMQ_ROUTING_KEY: document.process
+      UPLOAD_DIR: /var/lib/rag/uploads
+      PARSER_MAX_ATTEMPTS: "3"
+      PARSER_VERSION: parser-v2-ocr
+      CHUNK_SIZE_CHARS: "4000"
+      CHUNK_OVERLAP_CHARS: "400"
+      CHUNKER_VERSION: structure-v1
+      OCR_ENABLED: "true"
+      OCR_ENGINE: tesseract
+      OCR_LANGUAGES: eng+spa
+      OCR_DPI: "200"
+      OCR_MAX_PAGES_PER_DOC: "20"
+      OCR_PAGE_TIMEOUT_SECONDS: "15"
+      OCR_DOC_TIMEOUT_SECONDS: "240"
     volumes:
       - rag-uploads:/var/lib/rag/uploads
     restart: unless-stopped
@@ -138,7 +175,7 @@ services:
       CHUNK_SIZE_CHARS: "4000"
       CHUNK_OVERLAP_CHARS: "400"
       CHUNKER_MAX_ATTEMPTS: "3"
-      CHUNKER_VERSION: chars-v1
+      CHUNKER_VERSION: structure-v1
       EMBEDDING_MODEL: sentence-transformers/all-MiniLM-L6-v2
       EMBEDDING_DIMENSIONS: "384"
       EMBEDDER_VERSION: sentence-transformers-v1

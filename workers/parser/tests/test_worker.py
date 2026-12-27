@@ -54,7 +54,7 @@ class FakeRepository:
             raise self.claim_error
         if self.claim_result is not None:
             return self.claim_result
-        return ClaimResult(True, False, event.storage_path, 1)
+        return ClaimResult(True, False, event.storage_path, 1, "application/pdf")
 
     def complete_task(self, event, result, parser_version, chunking):
         self.events.append("complete")
@@ -137,11 +137,11 @@ def extraction():
     )
 
 
-def invalid_pdf(_):
+def invalid_pdf(_path, _content_type):
     raise PermanentProcessingError("invalid PDF")
 
 
-def unexpected_failure(_):
+def unexpected_failure(_path, _content_type):
     raise RuntimeError("temporary extraction failure")
 
 
@@ -174,7 +174,7 @@ def test_success_acks_only_after_completion(
         valid_body,
         repository,
         settings,
-        extractor=lambda _: extraction,
+        extractor=lambda _path, _content_type: extraction,
     )
 
     assert repository.calls == ["claim", "complete"]
@@ -254,7 +254,7 @@ def test_processing_task_is_reclaimed_and_completed_before_ack(
         valid_body,
         repository,
         settings,
-        extractor=lambda _: extraction,
+        extractor=lambda _path, _content_type: extraction,
     )
 
     assert repository.calls == ["claim", "complete"]
@@ -336,7 +336,7 @@ def test_invalid_storage_path_is_permanently_failed(
         json.dumps(payload).encode(),
         repository,
         settings,
-        extractor=lambda _: None,
+        extractor=lambda _path, _content_type: None,
     )
 
     assert repository.calls == ["claim", "fail"]
@@ -394,9 +394,37 @@ def test_completion_error_is_retried_before_broker_decision(
         valid_body,
         repository,
         settings,
-        extractor=lambda _: extraction,
+        extractor=lambda _path, _content_type: extraction,
     )
 
     assert repository.calls == ["claim", "complete", "retry"]
     assert fake_channel.nacked == [(18, True)]
     assert events == ["claim", "complete", "retry", "nack"]
+
+
+def test_worker_passes_claimed_content_type_to_extractor(
+    fake_channel, repository, settings, method, valid_body, extraction, tmp_path
+):
+    captured = []
+    storage_path = str(tmp_path / "document.pdf")
+    repository.claim_result = ClaimResult(
+        True, False, storage_path, 1, "text/markdown"
+    )
+
+    def fake_extractor(path, content_type):
+        captured.append((path, content_type))
+        return extraction
+
+    process_message(
+        fake_channel,
+        method(21),
+        None,
+        valid_body,
+        repository,
+        settings,
+        extractor=fake_extractor,
+    )
+
+    assert len(captured) == 1
+    assert captured[0][1] == "text/markdown"
+    assert fake_channel.acked == [21]

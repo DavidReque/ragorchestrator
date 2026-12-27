@@ -55,7 +55,9 @@ def test_chunking_config_from_env_and_payload(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
     cfg = ChunkingConfig.from_env()
-    assert cfg == ChunkingConfig(size_chars=4000, overlap_chars=400, version="chars-v1")
+    assert cfg == ChunkingConfig(
+        size_chars=4000, overlap_chars=400, version="structure-v1"
+    )
     assert ChunkingConfig.from_payload(cfg.as_payload()) == cfg
 
     monkeypatch.setenv("CHUNK_SIZE_CHARS", "100")

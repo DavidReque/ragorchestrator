@@ -14,8 +14,8 @@ The API reads configuration from environment variables. Docker Compose supplies 
 | `RABBITMQ_ROUTING_KEY` | `document.process` | Parser event routing key. |
 | `RABBITMQ_CHUNK_QUEUE` | `document-chunking` | Chunker queue name. |
 | `RABBITMQ_CHUNK_ROUTING_KEY` | `document.chunk` | Chunker event routing key. |
-| `UPLOAD_DIR` | empty | Directory used for uploaded PDFs. |
-| `MAX_UPLOAD_BYTES` | `26214400` | Maximum upload size, 25 MiB by default. |
+| `UPLOAD_DIR` | empty | Directory used for uploaded documents (`PDF`, `DOCX`, `XLSX`, `PPTX`, `HTML`, `MD`, `TXT`). |
+| `MAX_UPLOAD_BYTES` | `26214400` | Maximum upload size, 25 MiB by default. Unsupported formats return `415 unsupported_media_type`; invalid/corrupt/zip-bomb/non-UTF-8 files return `400 invalid_file`. |
 | `OUTBOX_POLL_INTERVAL` | `1s` | Dispatcher polling interval. |
 | `OUTBOX_BATCH_SIZE` | `10` | Maximum events claimed per poll. |
 | `OUTBOX_LEASE` | `30s` | Duration of an outbox processing lease. |
@@ -43,11 +43,27 @@ The parser and chunker use the following runtime settings in the local stack:
 | Variable | Local value | Worker |
 | --- | --- | --- |
 | `PARSER_MAX_ATTEMPTS` | `3` | Parser |
-| `PARSER_VERSION` | `pymupdf-v1` | Parser |
+| `PARSER_VERSION` | `parser-v2` | Parser |
 | `CHUNK_SIZE_CHARS` | `4000` | Parser and chunker |
 | `CHUNK_OVERLAP_CHARS` | `400` | Parser and chunker |
 | `CHUNKER_MAX_ATTEMPTS` | `3` | Chunker |
-| `CHUNKER_VERSION` | `chars-v1` | Chunker |
+| `CHUNKER_VERSION` | `structure-v1` | Parser and chunker |
+
+`PARSER_VERSION` is a passive metadata label recorded in `documents.parser_version`; changing it does not switch extraction logic at runtime. `CHUNKER_VERSION` selects the chunking strategy at runtime: `structure-v1` is the default structure-aware Markdown chunker, and `chars-v1` remains supported for A/B comparison and legacy payloads.
+
+### Optional OCR Variables (Parser)
+
+OCR is disabled by default (`OCR_ENABLED=false`) and packaged separately in `workers/parser/Dockerfile.ocr` so the base parser image stays lightweight. All seven variables are validated strictly at parser startup even when `OCR_ENABLED=false`.
+
+| Variable | Default | Validation / Purpose |
+| --- | --- | --- |
+| `OCR_ENABLED` | `false` | Strict boolean (`true`/`1`/`yes` or `false`/`0`/`no`). When `true`, requires `tesseract` and configured language data at startup and enables AMQP heartbeat keepalive. |
+| `OCR_ENGINE` | `tesseract` | Only `tesseract` is supported (case-insensitive, normalized to lowercase). |
+| `OCR_LANGUAGES` | `eng+spa` | `1..64` chars matching `^[A-Za-z0-9_]+(\+[A-Za-z0-9_]+)*$` (no CLI flags or spaces). |
+| `OCR_DPI` | `200` | Integer `72..400`. Clamped automatically when rendered pixmaps would exceed `16,000,000` pixels. |
+| `OCR_MAX_PAGES_PER_DOC` | `20` | Integer `1..500`. Documents exceeding this scanned-page count fail fast before invoking OCR. |
+| `OCR_PAGE_TIMEOUT_SECONDS` | `15` | Integer `1..120`. Per-page Tesseract timeout. |
+| `OCR_DOC_TIMEOUT_SECONDS` | `240` | Integer `10..1800`, must be `>= OCR_PAGE_TIMEOUT_SECONDS`. Keep below `TASK_PROCESSING_TIMEOUT` (default `5m`) so oversized OCR jobs fail cleanly before stale-task recovery sweeps them. |
 
 ## Search Service Variables
 

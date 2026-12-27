@@ -60,6 +60,15 @@ kubectl apply -f deployments/k8s/config.yaml \
 
 Apply the API and worker Deployments only after `rag-migrations` completes successfully. The migration Job reads `DATABASE_URL` from `rag-secrets`; credentials are not embedded in the manifests or ConfigMap command.
 
+### Optional OCR Parser
+
+To enable offline Tesseract OCR for scanned PDFs without adding `tesseract-ocr` to the base parser image, build `rag-parser-ocr:dev` from `workers/parser/Dockerfile.ocr` and apply `deployments/k8s/optional/parser-ocr-deployment.yaml` **instead of** `deployments/k8s/parser-deployment.yaml` (both define `Deployment/rag-parser` with `1000m` CPU / `1Gi` memory limits on the OCR variant):
+
+```text
+docker build -f workers/parser/Dockerfile.ocr -t rag-parser-ocr:dev workers
+kubectl apply -f deployments/k8s/optional/parser-ocr-deployment.yaml
+```
+
 ## Runtime Notes
 
 - The API is exposed internally through the `rag-api:8080` ClusterIP Service.

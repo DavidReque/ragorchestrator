@@ -9,6 +9,8 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -57,7 +59,7 @@ type serviceStorage struct {
 
 var _ storage.Storage = (*serviceStorage)(nil)
 
-func (s *serviceStorage) SavePDF(_ context.Context, _ io.Reader, _, _ string, _ int64) (storage.StoredFile, error) {
+func (s *serviceStorage) SaveDocument(_ context.Context, _ io.Reader, _, _ string, _ int64) (storage.StoredFile, error) {
 	s.saveCall++
 	if s.saveErr != nil {
 		return storage.StoredFile{}, s.saveErr
@@ -73,13 +75,17 @@ func successfulHandlerService() (*Service, *serviceRepository) {
 		Path:           "/uploads/file.pdf",
 		SizeBytes:      13,
 		ChecksumSHA256: "checksum",
+		ContentType:    storage.MIMEApplicationPDF,
 	}}
 	return NewService(repo, fileStorage), repo
 }
 
 func handlerServiceWithErrors() (*Service, *serviceRepository, *serviceStorage) {
 	repo := &serviceRepository{active: true}
-	fileStorage := &serviceStorage{stored: storage.StoredFile{Path: "/uploads/file.pdf"}}
+	fileStorage := &serviceStorage{stored: storage.StoredFile{
+		Path:        "/uploads/file.pdf",
+		ContentType: storage.MIMEApplicationPDF,
+	}}
 	return NewService(repo, fileStorage), repo, fileStorage
 }
 
@@ -200,12 +206,20 @@ func TestUploadMapsServiceErrors(t *testing.T) {
 		wantError  string
 	}{
 		{
-			name: "invalid PDF",
+			name: "invalid file",
 			configure: func(_ *serviceRepository, fileStorage *serviceStorage) {
-				fileStorage.saveErr = fmt.Errorf("%w: signature", storage.ErrInvalidPDF)
+				fileStorage.saveErr = fmt.Errorf("%w: signature", storage.ErrInvalidFile)
 			},
 			wantStatus: http.StatusBadRequest,
-			wantError:  "invalid_pdf",
+			wantError:  "invalid_file",
+		},
+		{
+			name: "unsupported media type",
+			configure: func(_ *serviceRepository, fileStorage *serviceStorage) {
+				fileStorage.saveErr = fmt.Errorf("%w: png", storage.ErrUnsupportedMediaType)
+			},
+			wantStatus: http.StatusUnsupportedMediaType,
+			wantError:  "unsupported_media_type",
 		},
 		{
 			name: "size exceeded",
@@ -358,4 +372,61 @@ func TestUploadHandlerEnforcesServiceMaxUploadBytes(t *testing.T) {
 	require.JSONEq(t, `{"error":"size_exceeded"}`, response.Body.String())
 	require.Zero(t, repo.tenantCalls)
 	require.Zero(t, fileStorage.saveCall)
+}
+
+func TestUploadHandlerEndToEndMultiformatStorage(t *testing.T) {
+	t.Run("accepts valid txt and persists verified mime", func(t *testing.T) {
+		uploadDir := t.TempDir()
+		repo := &serviceRepository{active: true}
+		handler := NewHandler(NewService(repo, storage.NewLocalStorage(uploadDir)))
+
+		body, contentType := multipartBody(t, "file", "notes.txt", "hola multiformat")
+		req := newUploadRequest(t, body, contentType, testTenantID)
+		response := httptest.NewRecorder()
+
+		handler.ServeHTTP(response, req)
+
+		require.Equal(t, http.StatusCreated, response.Code)
+		require.Equal(t, storage.MIMETextPlain, repo.createdDocument.ContentType)
+		require.Equal(t, ".txt", filepath.Ext(repo.createdDocument.StoragePath))
+		require.FileExists(t, repo.createdDocument.StoragePath)
+	})
+
+	t.Run("rejects corrupted pdf with invalid_file", func(t *testing.T) {
+		uploadDir := t.TempDir()
+		repo := &serviceRepository{active: true}
+		handler := NewHandler(NewService(repo, storage.NewLocalStorage(uploadDir)))
+
+		body, contentType := multipartBody(t, "file", "broken.pdf", "not a pdf")
+		req := newUploadRequest(t, body, contentType, testTenantID)
+		response := httptest.NewRecorder()
+
+		handler.ServeHTTP(response, req)
+
+		require.Equal(t, http.StatusBadRequest, response.Code)
+		requireJSONResponse(t, response)
+		require.JSONEq(t, `{"error":"invalid_file"}`, response.Body.String())
+		entries, err := os.ReadDir(uploadDir)
+		require.NoError(t, err)
+		require.Empty(t, entries)
+	})
+
+	t.Run("rejects unsupported png with unsupported_media_type", func(t *testing.T) {
+		uploadDir := t.TempDir()
+		repo := &serviceRepository{active: true}
+		handler := NewHandler(NewService(repo, storage.NewLocalStorage(uploadDir)))
+
+		body, contentType := multipartBody(t, "file", "image.png", "\x89PNG\r\n\x1a\n\x00\x00")
+		req := newUploadRequest(t, body, contentType, testTenantID)
+		response := httptest.NewRecorder()
+
+		handler.ServeHTTP(response, req)
+
+		require.Equal(t, http.StatusUnsupportedMediaType, response.Code)
+		requireJSONResponse(t, response)
+		require.JSONEq(t, `{"error":"unsupported_media_type"}`, response.Body.String())
+		entries, err := os.ReadDir(uploadDir)
+		require.NoError(t, err)
+		require.Empty(t, entries)
+	})
 }

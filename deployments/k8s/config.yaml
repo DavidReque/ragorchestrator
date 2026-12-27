@@ -9,14 +9,14 @@ data:
   RABBITMQ_ROUTING_KEY: document.process
   UPLOAD_DIR: /var/lib/rag/uploads
   PARSER_MAX_ATTEMPTS: "3"
-  PARSER_VERSION: pymupdf-v1
+  PARSER_VERSION: parser-v2
   MAX_UPLOAD_BYTES: "26214400"
   RABBITMQ_CHUNK_QUEUE: document-chunking
   RABBITMQ_CHUNK_ROUTING_KEY: document.chunk
   CHUNK_SIZE_CHARS: "4000"
   CHUNK_OVERLAP_CHARS: "400"
   CHUNKER_MAX_ATTEMPTS: "3"
-  CHUNKER_VERSION: chars-v1
+  CHUNKER_VERSION: structure-v1
   RABBITMQ_EMBED_QUEUE: document-embedding
   RABBITMQ_EMBED_ROUTING_KEY: document.embed
   EMBEDDING_MODEL: sentence-transformers/all-MiniLM-L6-v2

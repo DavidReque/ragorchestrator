@@ -20,10 +20,11 @@ const (
 )
 
 var (
-	ErrInactiveTenant = errors.New("tenant is inactive")
-	ErrInvalidPDF     = errors.New("invalid PDF")
-	ErrSizeExceeded   = errors.New("PDF exceeds maximum size")
-	ErrPersistence    = errors.New("document persistence failed")
+	ErrInactiveTenant       = errors.New("tenant is inactive")
+	ErrInvalidFile          = errors.New("invalid file")
+	ErrUnsupportedMediaType = errors.New("unsupported media type")
+	ErrSizeExceeded         = errors.New("file exceeds maximum size")
+	ErrPersistence          = errors.New("document persistence failed")
 )
 
 type UploadResult struct {
@@ -70,15 +71,17 @@ func (s *Service) Upload(ctx context.Context, tenantID uuid.UUID, src io.Reader,
 		return UploadResult{}, ErrInactiveTenant
 	}
 
-	stored, err := s.storage.SavePDF(ctx, src, filename, contentType, s.MaxUploadBytes())
+	stored, err := s.storage.SaveDocument(ctx, src, filename, contentType, s.MaxUploadBytes())
 	if err != nil {
 		switch {
-		case errors.Is(err, storage.ErrInvalidPDF):
-			return UploadResult{}, fmt.Errorf("%w: %w", ErrInvalidPDF, err)
+		case errors.Is(err, storage.ErrInvalidFile):
+			return UploadResult{}, fmt.Errorf("%w: %w", ErrInvalidFile, err)
+		case errors.Is(err, storage.ErrUnsupportedMediaType):
+			return UploadResult{}, fmt.Errorf("%w: %w", ErrUnsupportedMediaType, err)
 		case errors.Is(err, storage.ErrSizeExceeded):
 			return UploadResult{}, fmt.Errorf("%w: %w", ErrSizeExceeded, err)
 		default:
-			return UploadResult{}, fmt.Errorf("save PDF: %w", err)
+			return UploadResult{}, fmt.Errorf("save document: %w", err)
 		}
 	}
 
@@ -89,13 +92,17 @@ func (s *Service) Upload(ctx context.Context, tenantID uuid.UUID, src io.Reader,
 		}
 	}()
 
+	verifiedContentType := stored.ContentType
+	if verifiedContentType == "" {
+		verifiedContentType = contentType
+	}
 	documentID := uuid.New()
 	taskID := uuid.New()
 	document := store.Document{
 		ID:               documentID,
 		TenantID:         tenantID,
 		OriginalFilename: filename,
-		ContentType:      contentType,
+		ContentType:      verifiedContentType,
 		StoragePath:      stored.Path,
 		SizeBytes:        stored.SizeBytes,
 		ChecksumSHA256:   stored.ChecksumSHA256,

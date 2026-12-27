@@ -116,8 +116,10 @@ func parseUploadMetadata(values []string) (map[string]any, bool) {
 
 func uploadErrorResponse(err error) (int, string) {
 	switch {
-	case errors.Is(err, ErrInvalidPDF):
-		return http.StatusBadRequest, "invalid_pdf"
+	case errors.Is(err, ErrInvalidFile):
+		return http.StatusBadRequest, "invalid_file"
+	case errors.Is(err, ErrUnsupportedMediaType):
+		return http.StatusUnsupportedMediaType, "unsupported_media_type"
 	case errors.Is(err, ErrSizeExceeded):
 		return http.StatusRequestEntityTooLarge, "size_exceeded"
 	case errors.Is(err, ErrInactiveTenant):

@@ -250,7 +250,7 @@ def test_claim_task_reclaims_processing_task_in_transaction():
     )
     cursor = RecordingCursor(
         [
-            ("processing", 1, event.storage_path),
+            ("processing", 1, event.storage_path, "application/pdf"),
             (2,),
         ]
     )
@@ -261,7 +261,9 @@ def test_claim_task_reclaims_processing_task_in_transaction():
 
     result = repository.claim_task(event)
 
-    assert result == ClaimResult(True, False, event.storage_path, 2)
+    assert result == ClaimResult(
+        True, False, event.storage_path, 2, "application/pdf"
+    )
     assert len(cursor.queries) == 2
     reclaim_query = cursor.queries[1][0]
     assert "attempts = attempts + 1" in reclaim_query
@@ -280,7 +282,7 @@ def test_claim_task_reclaims_interrupted_processing_task_without_touching_docume
     )
     cursor = RecordingCursor(
         [
-            ("processing", 1, event.storage_path),
+            ("processing", 1, event.storage_path, "application/pdf"),
             (2,),
         ]
     )
@@ -291,7 +293,9 @@ def test_claim_task_reclaims_interrupted_processing_task_without_touching_docume
 
     result = repository.claim_task(event)
 
-    assert result == ClaimResult(True, False, event.storage_path, 2)
+    assert result == ClaimResult(
+        True, False, event.storage_path, 2, "application/pdf"
+    )
     assert all("UPDATE documents" not in q for q, _ in cursor.queries)
     assert "status IN ('queued', 'processing')" in cursor.queries[1][0]
     assert connection.committed is True
@@ -306,7 +310,7 @@ def test_claim_task_marks_processing_task_failed_at_attempt_limit():
         tenant_id=uuid4(),
         storage_path="/uploads/document.pdf",
     )
-    cursor = RecordingCursor([("processing", 3, event.storage_path)])
+    cursor = RecordingCursor([("processing", 3, event.storage_path, "application/pdf")])
     connection = RecordingConnection(cursor)
     repository = ProcessingRepository(
         "unused", connection_factory=lambda: connection, max_attempts=3
@@ -314,7 +318,9 @@ def test_claim_task_marks_processing_task_failed_at_attempt_limit():
 
     result = repository.claim_task(event)
 
-    assert result == ClaimResult(False, True, event.storage_path, 3)
+    assert result == ClaimResult(
+        False, True, event.storage_path, 3, "application/pdf"
+    )
     assert len(cursor.queries) == 3
     assert "SET status = 'failed'" in cursor.queries[1][0]
     assert "SET status = 'failed'" in cursor.queries[2][0]
@@ -329,6 +335,7 @@ def test_claim_task_increments_attempts_and_marks_processing(
     assert result.claimed is True
     assert result.attempts == 1
     assert result.storage_path == queued_event.storage_path
+    assert result.content_type == "application/pdf"
     assert fetch_task(database_connection, queued_event.task_id)[0] == "processing"
     assert fetch_document(database_connection, queued_event.document_id)[0] == "processing"
 
@@ -346,7 +353,7 @@ def test_claim_task_marks_queued_task_failed_at_attempt_limit(
     result = repo.claim_task(queued_event)
 
     assert result == ClaimResult(
-        False, True, queued_event.storage_path, 3
+        False, True, queued_event.storage_path, 3, "application/pdf"
     )
     assert fetch_task(database_connection, queued_event.task_id)[0] == "failed"
     assert fetch_document(database_connection, queued_event.document_id)[0] == "failed"
@@ -365,7 +372,7 @@ def test_claim_task_returns_path_for_pending_task(
     result = repo.claim_task(queued_event)
 
     assert result == ClaimResult(
-        False, False, queued_event.storage_path, 0
+        False, False, queued_event.storage_path, 0, "application/pdf"
     )
     assert fetch_task(database_connection, queued_event.task_id)[0] == "pending"
 
@@ -415,6 +422,7 @@ def test_claim_task_reclaims_processing_task(
     assert result.claimed is True
     assert result.attempts == 2
     assert result.storage_path == queued_event.storage_path
+    assert result.content_type == "application/pdf"
     assert fetch_task(database_connection, queued_event.task_id)[0] == "processing"
     assert fetch_document(database_connection, queued_event.document_id)[0] == "processing"
 

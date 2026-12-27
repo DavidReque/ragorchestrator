@@ -111,7 +111,7 @@ type fakeStorage struct {
 
 var _ storage.Storage = (*fakeStorage)(nil)
 
-func (s *fakeStorage) SavePDF(_ context.Context, _ io.Reader, _, _ string, _ int64) (storage.StoredFile, error) {
+func (s *fakeStorage) SaveDocument(_ context.Context, _ io.Reader, _, _ string, _ int64) (storage.StoredFile, error) {
 	return storage.StoredFile{}, errors.New("not implemented")
 }
 

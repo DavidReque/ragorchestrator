@@ -36,7 +36,7 @@ def test_settings_from_env_uses_chunker_defaults(monkeypatch):
     assert settings.chunk_size_chars == 4000
     assert settings.chunk_overlap_chars == 400
     assert settings.chunker_max_attempts == 3
-    assert settings.chunker_version == "chars-v1"
+    assert settings.chunker_version == "structure-v1"
 
 
 def test_settings_requires_database_url(monkeypatch):

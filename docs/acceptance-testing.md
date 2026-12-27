@@ -60,7 +60,9 @@ The Compose environment is not inherited by host commands.
    docker compose -f deployments/docker/docker-compose.yml exec postgres psql -U rag -d rag -c "SELECT document_id, page_number, left(text_content, 120), metadata FROM document_pages ORDER BY page_number;"
    ```
 
-   The expected transient state is `documents.status = completed`, the parser task is `completed`, the `document.chunk` task is `queued`, and no chunk rows exist yet. The chunk outbox event may be `pending`, `processing`, or `published` while the worker is stopped.
+   The expected transient state is `documents.status = completed` (with `parser_version = parser-v2`—or `parser-v2-ocr` when running the optional `parser-ocr` profile—and verified canonical `content_type`), the parser task is `completed`, the `document.chunk` task is `queued` (with `"chunker_version": "structure-v1"` in `payload`), and no chunk rows exist yet. Each `document_pages.metadata` row includes `dialect`, `unit_type`, `char_count`, `has_tables`, `low_text_signal` (plus `multi_column`, `ocr_applied`, and `ocr_engine` when OCR is applied on PDFs, or `unit_label` for sheets/slides). The chunk outbox event may be `pending`, `processing`, or `published` while the worker is stopped.
+
+   For `POST /upload`, supported formats are `PDF`, `DOCX`, `XLSX`, `PPTX`, `HTML`, `MD`, and `TXT`, detected by content regardless of client headers; unsupported formats must return `415 {"error":"unsupported_media_type"}`, and empty, corrupt, truncated, zip-bomb, or non-UTF-8 files must return `400 {"error":"invalid_file"}`.
 
    Verify the same state through the API. `GET /documents/$document_id` should show `status = completed`, `pipeline_status = processing`, `stages.parse.status = completed`, `stages.chunk.status = queued`, and `stages.embed.status = pending`:
 

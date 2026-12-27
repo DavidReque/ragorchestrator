@@ -8,7 +8,7 @@ from .event import parse_event
 from .extractor import (
     ExtractionResult,
     PermanentProcessingError,
-    extract_pdf,
+    extract_document,
     resolve_storage_path,
 )
 
@@ -24,7 +24,7 @@ def process_message(
     body,
     repository,
     settings,
-    extractor: Callable[[Path], ExtractionResult] = extract_pdf,
+    extractor: Callable[[Path, str | None], ExtractionResult] = extract_document,
 ) -> None:
     try:
         event = parse_event(body)
@@ -66,7 +66,7 @@ def process_message(
         return
 
     try:
-        result = extractor(path)
+        result = extractor(path, claim.content_type)
     except PermanentProcessingError as exc:
         _reporter.fail(channel, method, repository, event, str(exc))
         return

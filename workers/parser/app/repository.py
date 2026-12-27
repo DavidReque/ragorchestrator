@@ -15,21 +15,24 @@ class ClaimResult:
     terminal: bool
     storage_path: str | None
     attempts: int
+    content_type: str | None = None
 
 
 class ProcessingRepository(BaseTaskRepository):
     def claim_task(self, event: ProcessEvent) -> ClaimResult:
         with self._transaction() as connection:
             with connection.cursor() as cursor:
-                task = self._locked_task(cursor, event)
+                task = self._locked_claim_task(cursor, event)
                 if task is None:
                     return ClaimResult(False, False, None, 0)
 
-                status, attempts, storage_path = task
+                status, attempts, storage_path, content_type = task
                 if status in {"completed", "failed"}:
-                    return ClaimResult(False, True, storage_path, attempts)
+                    return ClaimResult(False, True, storage_path, attempts, content_type)
                 if status not in {"queued", "processing"}:
-                    return ClaimResult(False, False, storage_path, attempts)
+                    return ClaimResult(
+                        False, False, storage_path, attempts, content_type
+                    )
 
                 if attempts >= self._max_attempts:
                     self._mark_failed(
@@ -39,7 +42,7 @@ class ProcessingRepository(BaseTaskRepository):
                         task_statuses=("queued", "processing"),
                         document_statuses=("pending", "processing"),
                     )
-                    return ClaimResult(False, True, storage_path, attempts)
+                    return ClaimResult(False, True, storage_path, attempts, content_type)
 
                 cursor.execute(
                     """
@@ -58,7 +61,9 @@ class ProcessingRepository(BaseTaskRepository):
                         raise RuntimeError(
                             "processing task disappeared while reclaiming"
                         )
-                    return ClaimResult(False, False, storage_path, attempts)
+                    return ClaimResult(
+                        False, False, storage_path, attempts, content_type
+                    )
 
                 if status == "queued":
                     cursor.execute(
@@ -74,7 +79,7 @@ class ProcessingRepository(BaseTaskRepository):
                             "document disappeared while claiming task"
                         )
 
-                return ClaimResult(True, False, storage_path, claimed[0])
+                return ClaimResult(True, False, storage_path, claimed[0], content_type)
 
     def complete_task(
         self,
@@ -180,10 +185,10 @@ class ProcessingRepository(BaseTaskRepository):
         )
 
     @staticmethod
-    def _locked_task(cursor, event: ProcessEvent):
+    def _locked_claim_task(cursor, event: ProcessEvent):
         cursor.execute(
             """
-            SELECT t.status, t.attempts, d.storage_path
+            SELECT t.status, t.attempts, d.storage_path, d.content_type
             FROM tasks AS t
             JOIN documents AS d ON d.id = t.document_id
             WHERE t.id = %s
@@ -203,6 +208,11 @@ class ProcessingRepository(BaseTaskRepository):
             ),
         )
         return cursor.fetchone()
+
+    @staticmethod
+    def _locked_task(cursor, event: ProcessEvent):
+        row = ProcessingRepository._locked_claim_task(cursor, event)
+        return row[:3] if row is not None else None
 
     @staticmethod
     def _mark_failed(

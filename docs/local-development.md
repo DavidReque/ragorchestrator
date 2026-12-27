@@ -37,6 +37,12 @@ make logs SERVICE=parser
 
 The API health check is available at `http://localhost:8080/healthz`, and readiness is available at `http://localhost:8080/readyz`.
 
+To enable offline Tesseract OCR for scanned PDFs, start the optional `parser-ocr` profile **replacing** the base `parser` service so both consumers do not compete on `document-processing`:
+
+```text
+docker compose -f deployments/docker/docker-compose.yml --profile ocr up -d --build --scale parser=0 parser-ocr
+```
+
 Stop services without deleting volumes:
 
 ```text

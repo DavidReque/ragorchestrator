@@ -3,7 +3,7 @@ from uuid import UUID
 
 import pytest
 
-from app.config import Settings
+from app.config import OCRConfig, Settings
 from app.event import build_chunk_event, ChunkEvent, parse_event
 from pydantic import ValidationError
 
@@ -89,7 +89,9 @@ def test_settings_from_env_uses_parser_defaults(monkeypatch, tmp_path):
     assert settings.rabbitmq_routing_key == "document.process"
     assert settings.upload_dir == tmp_path.resolve()
     assert settings.parser_max_attempts == 3
-    assert settings.parser_version == "pymupdf-v1"
+    assert settings.parser_version == "parser-v2"
+    assert settings.chunking.version == "structure-v1"
+    assert settings.ocr == OCRConfig()
 
 
 def test_settings_rejects_non_positive_max_attempts(monkeypatch, tmp_path):

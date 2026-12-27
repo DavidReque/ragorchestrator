@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass(frozen=True)
 class PageInput:
     page_number: int
     text_content: str
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,19 @@ def chunk_pages(
         raise ValueError("overlap_chars must be non-negative")
     if overlap_chars >= size_chars:
         raise ValueError("overlap_chars must be less than size_chars")
+    if chunker_version == "structure-v1":
+        from .structured import chunk_pages_structured
+
+        return chunk_pages_structured(pages, size_chars, overlap_chars, chunker_version)
+    return _chunk_pages_chars(pages, size_chars, overlap_chars, chunker_version)
+
+
+def _chunk_pages_chars(
+    pages,
+    size_chars: int,
+    overlap_chars: int,
+    chunker_version: str,
+) -> tuple[ChunkResult, ...]:
     text, ranges = normalize_pages(pages)
     if not text.strip():
         return ()

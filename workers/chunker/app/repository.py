@@ -20,7 +20,7 @@ class ChunkingRepository(BaseTaskRepository):
 
                 cursor.execute(
                     """
-                    SELECT page_number, text_content
+                    SELECT page_number, text_content, metadata
                     FROM document_pages
                     WHERE document_id = %s
                     ORDER BY page_number
@@ -28,7 +28,11 @@ class ChunkingRepository(BaseTaskRepository):
                     (event.document_id,),
                 )
                 return tuple(
-                    PageInput(page_number=row[0], text_content=row[1])
+                    PageInput(
+                        page_number=row[0],
+                        text_content=row[1],
+                        metadata=row[2] or {},
+                    )
                     for row in cursor.fetchall()
                 )
 

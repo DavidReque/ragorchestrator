@@ -65,7 +65,7 @@ type fakeStorage struct {
 
 var _ storage.Storage = (*fakeStorage)(nil)
 
-func (f *fakeStorage) SavePDF(_ context.Context, _ io.Reader, originalFilename, contentType string, maxBytes int64) (storage.StoredFile, error) {
+func (f *fakeStorage) SaveDocument(_ context.Context, _ io.Reader, originalFilename, contentType string, maxBytes int64) (storage.StoredFile, error) {
 	*f.calls = append(*f.calls, "save")
 	f.SaveCalled = true
 	f.SaveLimit = maxBytes
@@ -79,6 +79,7 @@ func (f *fakeStorage) SavePDF(_ context.Context, _ io.Reader, originalFilename, 
 			Path:           "/uploads/file.pdf",
 			SizeBytes:      13,
 			ChecksumSHA256: "checksum",
+			ContentType:    storage.MIMEApplicationPDF,
 		}
 	}
 	if f.afterSave != nil {
@@ -104,6 +105,7 @@ func newSuccessfulFakes() (*fakeRepository, *fakeStorage) {
 			Path:           "/uploads/file.pdf",
 			SizeBytes:      13,
 			ChecksumSHA256: "checksum",
+			ContentType:    storage.MIMEApplicationPDF,
 		},
 		calls: &calls,
 	}
@@ -180,14 +182,43 @@ func TestUploadRejectsInactiveTenantBeforeStorage(t *testing.T) {
 	require.Equal(t, []string{"tenant-active"}, *repo.calls)
 }
 
-func TestUploadWrapsInvalidPDFError(t *testing.T) {
+func TestUploadPersistsVerifiedStorageContentType(t *testing.T) {
+	repo, fileStorage := newSuccessfulFakes()
+	fileStorage.stored = storage.StoredFile{
+		Path:           "/uploads/doc.md",
+		SizeBytes:      10,
+		ChecksumSHA256: "checksum",
+		ContentType:    storage.MIMETextMarkdown,
+	}
+	service := NewService(repo, fileStorage)
+
+	_, err := service.Upload(context.Background(), uuid.New(), strings.NewReader("# Title\n"), "report.pdf", "application/octet-stream", nil)
+	require.NoError(t, err)
+	require.Equal(t, "application/octet-stream", fileStorage.SaveContentType)
+	require.Equal(t, storage.MIMETextMarkdown, repo.Document.ContentType)
+}
+
+func TestUploadWrapsInvalidFileError(t *testing.T) {
 	repo, fileStorage := newSuccessfulFakes()
 	cause := errors.New("signature check failed")
-	fileStorage.saveErr = fmt.Errorf("%w: %w", storage.ErrInvalidPDF, cause)
+	fileStorage.saveErr = fmt.Errorf("%w: %w", storage.ErrInvalidFile, cause)
 	service := NewService(repo, fileStorage)
 
 	_, err := upload(t, service, uuid.New())
-	require.ErrorIs(t, err, ErrInvalidPDF)
+	require.ErrorIs(t, err, ErrInvalidFile)
+	require.ErrorIs(t, err, cause)
+	require.False(t, repo.Created)
+	require.Equal(t, []string{"tenant-active", "save"}, *repo.calls)
+}
+
+func TestUploadWrapsUnsupportedMediaTypeError(t *testing.T) {
+	repo, fileStorage := newSuccessfulFakes()
+	cause := errors.New("unsupported format")
+	fileStorage.saveErr = fmt.Errorf("%w: %w", storage.ErrUnsupportedMediaType, cause)
+	service := NewService(repo, fileStorage)
+
+	_, err := upload(t, service, uuid.New())
+	require.ErrorIs(t, err, ErrUnsupportedMediaType)
 	require.ErrorIs(t, err, cause)
 	require.False(t, repo.Created)
 	require.Equal(t, []string{"tenant-active", "save"}, *repo.calls)
@@ -227,7 +258,7 @@ func TestUploadWrapsStorageFailureWithSaveContext(t *testing.T) {
 	service := NewService(repo, fileStorage)
 
 	_, err := upload(t, service, uuid.New())
-	require.ErrorContains(t, err, "save PDF")
+	require.ErrorContains(t, err, "save document")
 	require.ErrorIs(t, err, cause)
 	require.NotErrorIs(t, err, ErrPersistence)
 	require.False(t, repo.Created)

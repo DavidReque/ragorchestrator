@@ -180,10 +180,10 @@ def test_fetch_pages_returns_page_order(
             "DELETE FROM document_pages WHERE document_id = %s",
             (chunk_event.document_id,),
         )
-        for page_number, text_content in (
-            (3, "third"),
-            (1, "first"),
-            (2, "second"),
+        for page_number, text_content, metadata in (
+            (3, "third", {"unit_type": "sheet", "unit_label": "Q3"}),
+            (1, "first", {"unit_type": "sheet", "unit_label": "Q1"}),
+            (2, "second", {"unit_type": "sheet", "unit_label": "Q2"}),
         ):
             cursor.execute(
                 """
@@ -196,7 +196,7 @@ def test_fetch_pages_returns_page_order(
                     chunk_event.document_id,
                     page_number,
                     text_content,
-                    Json({}),
+                    Json(metadata),
                 ),
             )
     database_connection.commit()
@@ -208,6 +208,11 @@ def test_fetch_pages_returns_page_order(
         "first",
         "second",
         "third",
+    ]
+    assert [page.metadata for page in pages] == [
+        {"unit_type": "sheet", "unit_label": "Q1"},
+        {"unit_type": "sheet", "unit_label": "Q2"},
+        {"unit_type": "sheet", "unit_label": "Q3"},
     ]
     assert fetch_document(database_connection, chunk_event.document_id)[0] == (
         "completed"

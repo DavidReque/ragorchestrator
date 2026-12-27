@@ -24,6 +24,11 @@ run_unit_python() {
     "${PYTHON_CMD[@]}" -m pytest \
         workers/parser/tests/test_event.py \
         workers/parser/tests/test_extractor.py \
+        workers/parser/tests/test_pdf_layout.py \
+        workers/parser/tests/test_ocr.py \
+        workers/parser/tests/test_text_html_parsers.py \
+        workers/parser/tests/test_office_parsers.py \
+        workers/parser/tests/test_router.py \
         workers/parser/tests/test_main.py \
         workers/parser/tests/test_worker.py \
         workers/parser/tests/test_deployment_config.py -q
@@ -31,6 +36,7 @@ run_unit_python() {
         workers/chunker/tests/test_event.py \
         workers/chunker/tests/test_config.py \
         workers/chunker/tests/test_chunker.py \
+        workers/chunker/tests/test_structured_chunker.py \
         workers/chunker/tests/test_worker.py \
         workers/chunker/tests/test_main.py -q
     "${PYTHON_CMD[@]}" -m pytest \

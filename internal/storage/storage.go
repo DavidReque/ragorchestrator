@@ -14,18 +14,20 @@ import (
 )
 
 var (
-	ErrInvalidPDF   = errors.New("invalid PDF")
-	ErrSizeExceeded = errors.New("PDF exceeds maximum size")
+	ErrInvalidFile          = errors.New("invalid file")
+	ErrUnsupportedMediaType = errors.New("unsupported media type")
+	ErrSizeExceeded         = errors.New("file exceeds maximum size")
 )
 
 type StoredFile struct {
 	Path           string
 	SizeBytes      int64
 	ChecksumSHA256 string
+	ContentType    string
 }
 
 type Storage interface {
-	SavePDF(ctx context.Context, src io.Reader, originalFilename, contentType string, maxBytes int64) (StoredFile, error)
+	SaveDocument(ctx context.Context, src io.Reader, originalFilename, contentType string, maxBytes int64) (StoredFile, error)
 	Delete(ctx context.Context, path string) error
 }
 
@@ -39,7 +41,18 @@ func NewLocalStorage(uploadDir string) Storage {
 	return &localStorage{uploadDir: uploadDir}
 }
 
-func (s *localStorage) SavePDF(ctx context.Context, src io.Reader, originalFilename, contentType string, maxBytes int64) (StoredFile, error) {
+type headerCapture struct {
+	buf []byte
+}
+
+func (h *headerCapture) Write(p []byte) (int, error) {
+	if rem := sniffHeaderBytes - len(h.buf); rem > 0 {
+		h.buf = append(h.buf, p[:min(len(p), rem)]...)
+	}
+	return len(p), nil
+}
+
+func (s *localStorage) SaveDocument(ctx context.Context, src io.Reader, originalFilename, contentType string, maxBytes int64) (StoredFile, error) {
 	if err := ctx.Err(); err != nil {
 		return StoredFile{}, err
 	}
@@ -47,7 +60,7 @@ func (s *localStorage) SavePDF(ctx context.Context, src io.Reader, originalFilen
 		return StoredFile{}, ErrSizeExceeded
 	}
 
-	tmp, err := os.CreateTemp(s.uploadDir, ".pdf-*")
+	tmp, err := os.CreateTemp(s.uploadDir, ".upload-*")
 	if err != nil {
 		return StoredFile{}, err
 	}
@@ -62,76 +75,37 @@ func (s *localStorage) SavePDF(ctx context.Context, src io.Reader, originalFilen
 	}()
 
 	hash := sha256.New()
-	writer := io.MultiWriter(tmp, hash)
+	var header headerCapture
+	writer := io.MultiWriter(tmp, hash, &header)
 	limit := maxBytes + 1
 	probeForOverflow := maxBytes == math.MaxInt64
 	if probeForOverflow {
 		limit = maxBytes
 	}
 	limited := &io.LimitedReader{R: src, N: limit}
-	checkOverflow := func() (bool, error) {
-		if limited.N != 0 {
-			return false, nil
-		}
-		if !probeForOverflow {
-			return true, nil
-		}
 
-		var extra [1]byte
-		probe := &io.LimitedReader{R: src, N: 1}
-		n, err := io.ReadFull(probe, extra[:])
-		if n > 0 {
-			return true, nil
-		}
-		if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-			return false, err
-		}
-		return false, nil
-	}
-	// Read the first 5 bytes to check for the PDF header
-	prefix := make([]byte, 5)
-	prefixCount, readErr := io.ReadFull(limited, prefix) // ReadFull returns io.ErrUnexpectedEOF if fewer than len(prefix) bytes are read
-	if prefixCount > 0 {
-		if _, writeErr := writer.Write(prefix[:prefixCount]); writeErr != nil {
-			return StoredFile{}, writeErr
-		}
-	}
-	// Check for overflow after reading the prefix
-	overflow, overflowErr := checkOverflow()
-	if overflowErr != nil {
-		return StoredFile{}, overflowErr
-	}
-	if overflow {
-		return StoredFile{}, ErrSizeExceeded
-	}
-	if readErr != nil {
-		if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
-			return StoredFile{}, ErrInvalidPDF
-		}
-		return StoredFile{}, readErr
-	}
-	if string(prefix) != "%PDF-" {
-		return StoredFile{}, ErrInvalidPDF
-	}
-
-	// Read the rest of the file
-	remaining, err := io.Copy(writer, limited)
+	size, err := io.Copy(writer, limited)
 	if err != nil {
 		return StoredFile{}, err
 	}
-	// Check for overflow after reading the remaining bytes
-	size := int64(prefixCount) + remaining
-	overflow, err = checkOverflow()
+	overflow, err := checkStreamOverflow(src, limited, probeForOverflow)
 	if err != nil {
 		return StoredFile{}, err
 	}
 	if overflow {
 		return StoredFile{}, ErrSizeExceeded
+	}
+	if size == 0 {
+		return StoredFile{}, ErrInvalidFile
 	}
 	if err := ctx.Err(); err != nil {
 		return StoredFile{}, err
 	}
 
+	detected, err := detectDocumentType(tmp, size, header.buf, originalFilename, contentType)
+	if err != nil {
+		return StoredFile{}, err
+	}
 	if err := tmp.Sync(); err != nil {
 		return StoredFile{}, err
 	}
@@ -139,7 +113,7 @@ func (s *localStorage) SavePDF(ctx context.Context, src io.Reader, originalFilen
 		return StoredFile{}, err
 	}
 
-	finalPath := filepath.Join(s.uploadDir, uuid.New().String()+".pdf")
+	finalPath := filepath.Join(s.uploadDir, uuid.New().String()+detected.ext)
 	if err := os.Rename(tempName, finalPath); err != nil {
 		return StoredFile{}, err
 	}
@@ -148,7 +122,28 @@ func (s *localStorage) SavePDF(ctx context.Context, src io.Reader, originalFilen
 		Path:           finalPath,
 		SizeBytes:      size,
 		ChecksumSHA256: hex.EncodeToString(hash.Sum(nil)),
+		ContentType:    detected.mime,
 	}, nil
+}
+
+func checkStreamOverflow(src io.Reader, limited *io.LimitedReader, probeForOverflow bool) (bool, error) {
+	if limited.N != 0 {
+		return false, nil
+	}
+	if !probeForOverflow {
+		return true, nil
+	}
+
+	var extra [1]byte
+	probe := &io.LimitedReader{R: src, N: 1}
+	n, err := io.ReadFull(probe, extra[:])
+	if n > 0 {
+		return true, nil
+	}
+	if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return false, err
+	}
+	return false, nil
 }
 
 func (s *localStorage) Delete(ctx context.Context, path string) error {

@@ -68,3 +68,26 @@ The CLI prints a Markdown summary table to stdout:
 ```
 
 - **`skipped`**: Shown when a `+rerank` configuration receives `503` (reranker unavailable/disabled on the server). Other configurations still run and report normally.
+
+## Evaluating Parser & Chunker Changes (A/B Protocol)
+
+Run each arm in a **separate clean tenant** (at most 100 ready documents) using the same golden dataset and compare `recall@5` and `MRR` across query slices (tabular, multi-column, and narrative).
+
+1. **End-to-end A/B (Phase 24 vs Phase 25):**
+   - **Control:** build/run the **Phase 24 image** (`PARSER_VERSION=multiformat-v1`, `CHUNKER_VERSION=chars-v1`, `CHUNK_SIZE_CHARS=4000`, `CHUNK_OVERLAP_CHARS=400`), ingest the corpus into a clean tenant, and run `python -m app.evaluation --dataset ../../eval/golden.jsonl --api-key "$CONTROL_KEY" --output control.json`.
+   - **Treatment:** build/run the **Phase 25 image** (`PARSER_VERSION=parser-v2`, `CHUNKER_VERSION=structure-v1`, `CHUNK_SIZE_CHARS=4000`, `CHUNK_OVERLAP_CHARS=400`), ingest the same corpus into a fresh tenant, and run `python -m app.evaluation --dataset ../../eval/golden.jsonl --api-key "$TREATMENT_KEY" --output treatment.json`.
+   - Because `PARSER_VERSION` is a passive metadata label (not a runtime feature flag), setting `PARSER_VERSION=multiformat-v1` on the Phase 25 image still runs the structured PDF extractor; control PDF extraction **must** execute on the Phase 24 image.
+2. **Chunker isolation (Phase 25 image):**
+   - Keeping the Phase 25 parser and `4000`/`400` window fixed, ingest the corpus into two clean tenants: one with `CHUNKER_VERSION=chars-v1` and one with `CHUNKER_VERSION=structure-v1` (via `parser` env override so queued `document.chunk` payloads select the strategy).
+   - Compare `control_chunker.json` vs `treatment_chunker.json` to isolate the gain from Markdown block handling, repeated GFM table headers, and section/sheet context propagation.
+3. **Window calibration experiment:**
+   - Once the structural delta is measured, compare `CHUNK_SIZE_CHARS=4000` / `CHUNK_OVERLAP_CHARS=400` against `CHUNK_SIZE_CHARS=1500` / `CHUNK_OVERLAP_CHARS=150` (closer to the 256-token window of `all-MiniLM-L6-v2`) with `CHUNKER_VERSION=structure-v1` fixed.
+   - Break down `recall@5` and `MRR` separately for tabular, multi-column, and narrative query slices before changing global size defaults.
+
+## Evaluating OCR on Scanned PDFs
+
+Prepare a scanned-PDF slice (for example `eval/scanned.jsonl`) alongside your digital corpus and compare two clean tenants using `app.evaluation`:
+
+1. **Baseline (`parser`, `OCR_ENABLED=false`):** ingest the scanned PDFs on the base parser image and run `--configs hybrid,hybrid+rerank --output ocr_off.json`. Image-only pages emit `low_text_signal=true`, `ocr_applied=false`, produce zero chunks, and typically score `recall@5 = 0.000`.
+2. **Treatment (`parser-ocr`, `OCR_ENABLED=true`):** replace `parser` with `parser-ocr` (Compose `--profile ocr --scale parser=0 parser-ocr` or `deployments/k8s/optional/parser-ocr-deployment.yaml`), ingest the same corpus into a fresh tenant, and run `--configs hybrid,hybrid+rerank --output ocr_on.json`.
+3. Confirm in `document_pages.metadata` that scanned pages report `ocr_applied=true` and `ocr_engine="tesseract"` with strong `recall@5` lift (target `>= 0.75`), while digital pages remain `ocr_applied=false` with no unnecessary OCR latency.
