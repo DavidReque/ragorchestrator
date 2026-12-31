@@ -8,6 +8,8 @@ DEFAULT_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 DEFAULT_DIMENSIONS = 384
 DEFAULT_VERSION = "sentence-transformers-v1"
 DEFAULT_CONTEXT_CHUNKS = 5 # Maximum number of context chunks to use when answering questions
+DEFAULT_ANSWER_NEIGHBOR_WINDOW = 0
+DEFAULT_ANSWER_MAX_CONTEXT_CHARS = 16_000
 DEFAULT_LLM_TIMEOUT_SECONDS = 50.0
 DEFAULT_DB_POOL_MIN_SIZE = 1
 DEFAULT_DB_POOL_MAX_SIZE = 10
@@ -46,6 +48,12 @@ class RerankConfig:
 
 
 @dataclass(frozen=True)
+class AnswerContextConfig:
+    neighbor_window: int = DEFAULT_ANSWER_NEIGHBOR_WINDOW
+    max_context_chars: int = DEFAULT_ANSWER_MAX_CONTEXT_CHARS
+
+
+@dataclass(frozen=True)
 class Settings:
     database_url: str
     http_addr: str
@@ -53,6 +61,7 @@ class Settings:
     sentence_transformers_home: str
     llm: LLMConfig | None = None
     answer_context_chunks: int = DEFAULT_CONTEXT_CHUNKS
+    answer_context: AnswerContextConfig = AnswerContextConfig()
     db_pool: PoolConfig = PoolConfig()
     rerank: RerankConfig | None = None
 
@@ -74,6 +83,7 @@ class Settings:
             ),
             llm=_llm_config(),
             answer_context_chunks=_context_chunks(),
+            answer_context=_answer_context_config(),
             db_pool=_pool_config(),
             rerank=_rerank_config(),
         )
@@ -174,6 +184,25 @@ def _context_chunks() -> int:
         1,
         10,
         "ANSWER_CONTEXT_CHUNKS must be an integer between 1 and 10",
+    )
+
+
+def _answer_context_config() -> AnswerContextConfig:
+    return AnswerContextConfig(
+        neighbor_window=_bounded_int(
+            "ANSWER_NEIGHBOR_WINDOW",
+            DEFAULT_ANSWER_NEIGHBOR_WINDOW,
+            0,
+            2,
+            "ANSWER_NEIGHBOR_WINDOW must be an integer between 0 and 2",
+        ),
+        max_context_chars=_bounded_int(
+            "ANSWER_MAX_CONTEXT_CHARS",
+            DEFAULT_ANSWER_MAX_CONTEXT_CHARS,
+            1_000,
+            100_000,
+            "ANSWER_MAX_CONTEXT_CHARS must be an integer between 1000 and 100000",
+        ),
     )
 
 # Get the database connection pool configuration

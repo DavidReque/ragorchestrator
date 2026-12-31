@@ -6,6 +6,8 @@ from dataclasses import dataclass, replace
 from typing import Any
 from uuid import UUID
 
+from .config import AnswerContextConfig
+from .context import AssembledSource, ContextAssembler
 from .llm import ChatCompletionProvider
 from .metrics import SearchMetrics
 from .repository import SearchResult
@@ -52,11 +54,17 @@ class AnswerService:
         llm: ChatCompletionProvider,
         answer_context_chunks: int,
         metrics: SearchMetrics | None = None,
+        context_assembler: ContextAssembler | None = None,
     ) -> None:
         self._search = search
         self._llm = llm
         self._answer_context_chunks = answer_context_chunks
         self._metrics = metrics
+        self._context_assembler = (
+            context_assembler
+            if context_assembler is not None
+            else ContextAssembler(AnswerContextConfig())
+        )
 
     def _retrieve(self, params: SearchQuery) -> tuple[SearchResult, ...]:
         return self._search.search(
@@ -66,14 +74,20 @@ class AnswerService:
             )
         )
 
+    def _assemble_context(self, params: SearchQuery) -> tuple[AssembledSource, ...]:
+        results = self._retrieve(params)
+        if not results:
+            return ()
+        return self._context_assembler.assemble(params.tenant_id, results)
+
     def _observe_llm(self, outcome: str, started: float) -> None:
         if self._metrics is not None:
             self._metrics.observe_llm_request(outcome, time.perf_counter() - started)
 
     def _finalize_answer(
-        self, text: str, results: tuple[SearchResult, ...], started: float
+        self, text: str, sources: tuple[AssembledSource, ...], started: float
     ) -> AnswerResult:
-        citation_ids = _citation_ids(text, len(results))
+        citation_ids = _citation_ids(text, len(sources))
         if citation_ids is None:
             self._observe_llm("invalid_citations", started)
             return AnswerResult(answer=None, citations=())
@@ -82,30 +96,30 @@ class AnswerService:
         return AnswerResult(
             answer=text,
             citations=tuple(
-                _citation(citation_id, results[citation_id - 1])
+                _citation(citation_id, sources[citation_id - 1])
                 for citation_id in citation_ids
             ),
         )
 
     def answer(self, params: SearchQuery) -> AnswerResult:
-        results = self._retrieve(params)
-        if not results:
+        sources = self._assemble_context(params)
+        if not sources:
             return AnswerResult(answer=None, citations=())
 
         started = time.perf_counter()
         try:
             text = self._llm.complete(
-                SYSTEM_PROMPT, _user_prompt(params.query, results)
+                SYSTEM_PROMPT, _user_prompt(params.query, sources)
             )
         except Exception:
             self._observe_llm("error", started)
             raise
 
-        return self._finalize_answer(text, results, started)
+        return self._finalize_answer(text, sources, started)
 
     def answer_stream(self, params: SearchQuery) -> Iterator[str]:
-        results = self._retrieve(params)
-        if not results:
+        sources = self._assemble_context(params)
+        if not sources:
             return _ClosableStreamIterator(
                 iter((_sse_event("done", {"answer": None, "citations": []}),))
             )
@@ -115,7 +129,7 @@ class AnswerService:
         try:
             token_iter = iter(
                 self._llm.stream_complete(
-                    SYSTEM_PROMPT, _user_prompt(params.query, results)
+                    SYSTEM_PROMPT, _user_prompt(params.query, sources)
                 )
             )
             first = next(token_iter, _STREAM_END)
@@ -127,7 +141,7 @@ class AnswerService:
 
         if first is _STREAM_END:
             _close_stream(token_iter)
-            finalized = self._finalize_answer("", results, started)
+            finalized = self._finalize_answer("", sources, started)
             return _ClosableStreamIterator(
                 iter(
                     (
@@ -161,7 +175,7 @@ class AnswerService:
             finally:
                 _close_stream(token_iter)
 
-            finalized = self._finalize_answer("".join(parts), results, started)
+            finalized = self._finalize_answer("".join(parts), sources, started)
             yield _sse_event(
                 "done",
                 {
@@ -234,25 +248,25 @@ def _citation_dict(citation: Citation) -> dict[str, Any]:
     }
 
 
-def _user_prompt(query: str, results: tuple[SearchResult, ...]) -> str:
+def _user_prompt(query: str, sources: tuple[AssembledSource, ...]) -> str:
     lines = [f"Question: {query}", "", "Sources:"]
-    for index, result in enumerate(results, start=1):
-        lines.append(f"[{index}] {result.filename} (chunk {result.chunk_index}):")
-        lines.append(result.content)
+    for index, source in enumerate(sources, start=1):
+        lines.append(f"[{index}] {source.filename} (chunk {source.chunk_index}):")
+        lines.append(source.content)
         lines.append("")
     return "\n".join(lines).rstrip()
 
 
-def _citation(citation_id: int, result: SearchResult) -> Citation:
+def _citation(citation_id: int, source: AssembledSource) -> Citation:
     return Citation(
         id=citation_id,
-        document_id=result.document_id,
-        filename=result.filename,
-        chunk_index=result.chunk_index,
-        page_start=result.page_start,
-        page_end=result.page_end,
-        content=result.content,
-        score=result.score,
+        document_id=source.document_id,
+        filename=source.filename,
+        chunk_index=source.chunk_index,
+        page_start=source.page_start,
+        page_end=source.page_end,
+        content=source.content,
+        score=source.score,
     )
 
 

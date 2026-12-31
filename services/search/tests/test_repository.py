@@ -360,3 +360,45 @@ def test_search_and_hybrid_filter_by_metadata(repository, search_fixture):
         metadata_filter={"department": "legal"},
     )
     assert combined == ()
+
+
+def test_fetch_chunks_by_indices_enforces_tenant_isolation_and_reads_unit_type(
+    repository, search_fixture
+):
+    with search_fixture.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO document_pages (document_id, page_number, text_content, metadata)
+                VALUES (%s, 2, 'contenido hoja', '{"unit_type": "sheet"}'::jsonb)
+                """,
+                (search_fixture.document_main,),
+            )
+        conn.commit()
+
+    keys = (
+        (search_fixture.document_main, 0),
+        (search_fixture.document_main, 1),
+        (search_fixture.document_main, 99),
+        (search_fixture.document_orthogonal, 0),
+        (search_fixture.document_other_tenant, 0),
+        (search_fixture.document_inactive_tenant, 0),
+        (search_fixture.document_queued_task, 0),
+    )
+    records = repository.fetch_chunks_by_indices(search_fixture.tenant_active, keys)
+    by_key = {(record.document_id, record.chunk_index): record for record in records}
+
+    assert set(by_key) == {
+        (search_fixture.document_main, 0),
+        (search_fixture.document_main, 1),
+        (search_fixture.document_orthogonal, 0),
+    }
+    assert by_key[(search_fixture.document_main, 0)].unit_type is None
+    assert by_key[(search_fixture.document_main, 1)].unit_type == "sheet"
+    assert by_key[(search_fixture.document_orthogonal, 0)].unit_type is None
+    assert (
+        repository.fetch_chunks_by_indices(search_fixture.tenant_inactive, keys) == ()
+    )
+    assert (
+        repository.fetch_chunks_by_indices(search_fixture.tenant_active, ()) == ()
+    )

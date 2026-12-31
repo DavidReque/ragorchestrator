@@ -86,6 +86,8 @@ The internal Python search service loads the query embedding model before servin
 | `LLM_API_KEY` | empty | Optional bearer token; required when `LLM_BACKEND=external`. |
 | `LLM_TIMEOUT` | `50s` | Provider request timeout; accepts seconds with an optional `s` suffix. |
 | `ANSWER_CONTEXT_CHUNKS` | `5` | Deployment cap on retrieved chunks, valid `1..10`. |
+| `ANSWER_NEIGHBOR_WINDOW` | `0` | Adjacent chunk expansion radius around each reserved answer seed (`0..2`), validated even when no LLM is configured. `0` disables neighbor lookups while still deduplicating and fusing adjacent retrieved seeds. |
+| `ANSWER_MAX_CONTEXT_CHARS` | `16000` | Total character budget for assembled answer context (`1000..100000`), validated even when no LLM is configured. Reserves seeds before expanding neighbors and truncates the top seed cleanly if it alone exceeds the budget. |
 | `RERANK_MODEL` | empty | Optional `CrossEncoder` model name to enable `rerank: true` (for example `cross-encoder/ms-marco-MiniLM-L-6-v2`). |
 | `RERANK_MAX_CANDIDATES` | `50` | Maximum first-stage candidates passed to the cross-encoder (`1..100`). |
 

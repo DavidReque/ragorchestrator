@@ -4,9 +4,11 @@ from uuid import uuid4
 import pytest
 
 from app.answer import AnswerResult, AnswerService, Citation
+from app.config import AnswerContextConfig
+from app.context import ContextAssembler
 from app.llm import LLMProviderError
 from app.metrics import SearchMetrics
-from app.repository import SearchResult
+from app.repository import ChunkRecord, SearchResult
 from app.service import SearchQuery
 
 
@@ -208,8 +210,8 @@ def test_answer_returns_grounded_text_with_mapped_citations():
 
 
 def test_only_referenced_sources_are_returned():
-    first = sample_result(filename="a.pdf")
-    second = sample_result(filename="b.pdf")
+    first = sample_result(filename="a.pdf", content="primer documento")
+    second = sample_result(filename="b.pdf", content="segundo documento")
     llm = FakeLLM(response="solo la primera [1]")
     service = AnswerService(FakeSearch(results=(first, second)), llm, 5)
 
@@ -219,8 +221,8 @@ def test_only_referenced_sources_are_returned():
 
 
 def test_citations_are_deduplicated_in_first_use_order():
-    first = sample_result(filename="a.pdf")
-    second = sample_result(filename="b.pdf")
+    first = sample_result(filename="a.pdf", content="primer documento")
+    second = sample_result(filename="b.pdf", content="segundo documento")
     llm = FakeLLM(response="[2] primero, luego [1] y otra vez [2].")
     service = AnswerService(FakeSearch(results=(first, second)), llm, 5)
 
@@ -239,7 +241,10 @@ def test_citations_are_deduplicated_in_first_use_order():
     ],
 )
 def test_invalid_or_missing_citations_return_no_evidence(text):
-    results = (sample_result(filename="a.pdf"), sample_result(filename="b.pdf"))
+    results = (
+        sample_result(filename="a.pdf", content="primer documento"),
+        sample_result(filename="b.pdf", content="segundo documento"),
+    )
     llm = FakeLLM(response=text)
     service = AnswerService(FakeSearch(results=results), llm, 5)
 
@@ -624,3 +629,157 @@ def test_answer_stream_closes_upstream_immediately_when_llm_yields_empty_stream(
     assert _parse_sse_frames(list(stream)) == [
         ("done", {"answer": None, "citations": []}),
     ]
+
+
+class _FakeNeighborStore:
+    def __init__(self, records=(), error=None):
+        self._records = {(r.document_id, r.chunk_index): r for r in records}
+        self._error = error
+        self.calls = []
+
+    def fetch_chunks_by_indices(self, tenant_id, keys):
+        key_tuple = tuple(keys)
+        self.calls.append((tenant_id, key_tuple))
+        if self._error is not None:
+            raise self._error
+        return tuple(
+            self._records[key] for key in dict.fromkeys(key_tuple) if key in self._records
+        )
+
+
+def test_answer_and_stream_assemble_deduped_expanded_context_with_consistent_citations():
+    doc_id = uuid4()
+    dup_doc_id = uuid4()
+    seed = sample_result(
+        document_id=doc_id,
+        filename="manual.pdf",
+        chunk_index=1,
+        page_start=2,
+        page_end=2,
+        content="[Context: Seguridad]\n\nCentro de la politica.",
+        score=0.92,
+    )
+    duplicate = sample_result(
+        document_id=dup_doc_id,
+        filename="copia.pdf",
+        chunk_index=0,
+        page_start=1,
+        page_end=1,
+        content="[Context: Anexo]\n\n  centro de la politica. ",
+        score=0.70,
+    )
+    prev_chunk = ChunkRecord(
+        document_id=doc_id,
+        chunk_index=0,
+        page_start=1,
+        page_end=1,
+        content="# Seguridad\n\nIntroduccion.",
+    )
+    next_chunk = ChunkRecord(
+        document_id=doc_id,
+        chunk_index=2,
+        page_start=3,
+        page_end=3,
+        content="[Context: Seguridad]\n\nConclusion.",
+    )
+    store = _FakeNeighborStore(records=(prev_chunk, next_chunk))
+    assembler = ContextAssembler(
+        AnswerContextConfig(neighbor_window=1, max_context_chars=16_000),
+        chunk_store=store,
+    )
+    llm = FakeLLM(response="Resumen [1].", stream_chunks=("Resumen ", "[1]."))
+    service = AnswerService(
+        FakeSearch(results=(duplicate, seed)),
+        llm,
+        5,
+        context_assembler=assembler,
+    )
+    query = SearchQuery(tenant_id=TENANT_ID, query="politica", limit=5)
+
+    sync_result = service.answer(query)
+    stream_events = _parse_sse_frames(list(service.answer_stream(query)))
+
+    assert len(sync_result.citations) == 1
+    citation = sync_result.citations[0]
+    assert citation.document_id == doc_id
+    assert citation.chunk_index == 1
+    assert citation.page_start == 1
+    assert citation.page_end == 3
+    assert "# Seguridad" in citation.content
+    assert "Centro de la politica." in citation.content
+    assert "Conclusion." in citation.content
+    assert "[Context: Seguridad]" not in citation.content
+    assert "copia.pdf" not in llm.user_prompts[0]
+    assert "Conclusion." in llm.user_prompts[0]
+
+    done_event, done_payload = stream_events[-1]
+    assert done_event == "done"
+    assert done_payload == {
+        "answer": "Resumen [1].",
+        "citations": [
+            {
+                "id": 1,
+                "document_id": str(citation.document_id),
+                "filename": citation.filename,
+                "chunk_index": citation.chunk_index,
+                "page_start": citation.page_start,
+                "page_end": citation.page_end,
+                "content": citation.content,
+                "score": citation.score,
+            }
+        ],
+    }
+
+
+def test_citation_out_of_range_after_deduplication_returns_no_evidence():
+    results = (
+        sample_result(filename="a.pdf", content="primer documento", score=0.95),
+        sample_result(filename="b.pdf", content="segundo documento", score=0.85),
+        sample_result(filename="c.pdf", content="primer documento", score=0.70),
+    )
+    metrics = SearchMetrics()
+    llm = FakeLLM(response="Cita invalida [3].", stream_chunks=("Cita invalida ", "[3]."))
+    service = AnswerService(
+        FakeSearch(results=results),
+        llm,
+        5,
+        metrics=metrics,
+        context_assembler=ContextAssembler(AnswerContextConfig()),
+    )
+    query = SearchQuery(tenant_id=TENANT_ID, query="consulta", limit=5)
+
+    sync_result = service.answer(query)
+    stream_events = _parse_sse_frames(list(service.answer_stream(query)))
+
+    assert sync_result == AnswerResult(answer=None, citations=())
+    assert stream_events[-1] == ("done", {"answer": None, "citations": []})
+    assert (
+        'rag_search_llm_requests_total{outcome="invalid_citations"} 2'
+        in metrics.render()
+    )
+
+
+def test_neighbor_store_error_fails_pre_stream_without_calling_llm():
+    store = _FakeNeighborStore(error=RuntimeError("neighbor db down"))
+    assembler = ContextAssembler(
+        AnswerContextConfig(neighbor_window=1, max_context_chars=16_000),
+        chunk_store=store,
+    )
+    metrics = SearchMetrics()
+    llm = FakeLLM()
+    service = AnswerService(
+        FakeSearch(results=(sample_result(),)),
+        llm,
+        5,
+        metrics=metrics,
+        context_assembler=assembler,
+    )
+
+    with pytest.raises(RuntimeError, match="neighbor db down"):
+        service.answer_stream(
+            SearchQuery(tenant_id=TENANT_ID, query="consulta", limit=5)
+        )
+
+    assert llm.system_prompts == []
+    assert llm.user_prompts == []
+    assert "rag_search_llm_duration_seconds_count 0" in metrics.render()

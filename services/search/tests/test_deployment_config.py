@@ -65,6 +65,8 @@ def test_compose_search_receives_model_and_database_configuration():
         "LLM_API_KEY": "${LLM_API_KEY:-}",
         "LLM_TIMEOUT": "50s",
         "ANSWER_CONTEXT_CHUNKS": "5",
+        "ANSWER_NEIGHBOR_WINDOW": "${ANSWER_NEIGHBOR_WINDOW:-0}",
+        "ANSWER_MAX_CONTEXT_CHARS": "${ANSWER_MAX_CONTEXT_CHARS:-16000}",
         "RERANK_MODEL": "${RERANK_MODEL:-}",
         "RERANK_MAX_CANDIDATES": "${RERANK_MAX_CANDIDATES:-50}",
     }
@@ -163,6 +165,8 @@ def test_kubernetes_config_supplies_answer_runtime_values():
     assert config["data"]["LLM_MODEL"] == ""
     assert config["data"]["LLM_TIMEOUT"] == "50s"
     assert config["data"]["ANSWER_CONTEXT_CHUNKS"] == "5"
+    assert config["data"]["ANSWER_NEIGHBOR_WINDOW"] == "0"
+    assert config["data"]["ANSWER_MAX_CONTEXT_CHARS"] == "16000"
     assert config["data"]["ANSWER_SERVICE_TIMEOUT"] == "60s"
     assert config["data"]["RERANK_MODEL"] == ""
     assert config["data"]["RERANK_MAX_CANDIDATES"] == "50"

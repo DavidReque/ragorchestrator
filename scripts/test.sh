@@ -53,6 +53,7 @@ run_unit_python() {
         services/search/tests/test_observability.py \
         services/search/tests/test_llm.py \
         services/search/tests/test_service.py \
+        services/search/tests/test_context.py \
         services/search/tests/test_answer.py \
         services/search/tests/test_repository_pool.py \
         services/search/tests/test_api.py \

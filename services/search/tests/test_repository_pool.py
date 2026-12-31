@@ -7,12 +7,14 @@ import pytest
 import app.repository as repository_module
 from app.config import EmbeddingConfig, PoolConfig, Settings
 from app.repository import (
+    FETCH_CHUNKS_BY_INDICES_SQL,
     HYBRID_CANDIDATE_MULTIPLIER,
     HYBRID_MAX_CANDIDATES,
     HYBRID_MIN_CANDIDATES,
     LEXICAL_SEARCH_BY_DOCUMENTS_SQL,
     RRF_K,
     SEARCH_BY_DOCUMENTS_SQL,
+    ChunkRecord,
     SearchRepository,
     SearchResult,
     _fuse_rrf,
@@ -359,3 +361,78 @@ def test_search_and_search_hybrid_apply_metadata_filter_sql_and_params():
     assert "d.id = ANY(%(document_ids)s)" in executed[2][0]
     assert "metadata_filter" not in executed[3][0]
     assert "metadata_filter" not in executed[3][1]
+
+
+def test_fetch_chunks_by_indices_batches_dedupes_skips_negative_and_maps_records():
+    executed = []
+    tenant_id = uuid4()
+    doc_a = uuid4()
+    doc_b = uuid4()
+    rows = [
+        (doc_a, 0, 1, 1, "primero", None),
+        (doc_b, 2, 3, 4, "hoja", "sheet"),
+    ]
+
+    class _RecordingCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params=None):
+            executed.append((sql, params))
+
+        def fetchall(self):
+            return rows
+
+    class _RecordingConnection:
+        def cursor(self):
+            return _RecordingCursor()
+
+        def close(self):
+            pass
+
+    fake_pool = _FakePool(_RecordingConnection())
+    repo = SearchRepository(pool=fake_pool)
+
+    assert repo.fetch_chunks_by_indices(tenant_id, ()) == ()
+    assert repo.fetch_chunks_by_indices(tenant_id, ((doc_a, -1),)) == ()
+    assert fake_pool.enter_calls == 0
+
+    records = repo.fetch_chunks_by_indices(
+        tenant_id,
+        ((doc_a, -2), (doc_a, 0), (doc_b, 2), (doc_a, 0), (doc_b, -1)),
+    )
+
+    assert fake_pool.enter_calls == 1
+    assert fake_pool.exit_calls == 1
+    assert len(executed) == 1
+    sql_text, params = executed[0]
+    assert sql_text == FETCH_CHUNKS_BY_INDICES_SQL
+    assert "WHERE d.tenant_id = %(tenant_id)s" in sql_text
+    assert "AND tn.is_active" in sql_text
+    assert "LEFT JOIN document_pages" in sql_text
+    assert params == {
+        "tenant_id": tenant_id,
+        "document_ids": [doc_a, doc_b],
+        "chunk_indices": [0, 2],
+    }
+    assert records == (
+        ChunkRecord(
+            document_id=doc_a,
+            chunk_index=0,
+            page_start=1,
+            page_end=1,
+            content="primero",
+            unit_type=None,
+        ),
+        ChunkRecord(
+            document_id=doc_b,
+            chunk_index=2,
+            page_start=3,
+            page_end=4,
+            content="hoja",
+            unit_type="sheet",
+        ),
+    )

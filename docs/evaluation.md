@@ -91,3 +91,14 @@ Prepare a scanned-PDF slice (for example `eval/scanned.jsonl`) alongside your di
 1. **Baseline (`parser`, `OCR_ENABLED=false`):** ingest the scanned PDFs on the base parser image and run `--configs hybrid,hybrid+rerank --output ocr_off.json`. Image-only pages emit `low_text_signal=true`, `ocr_applied=false`, produce zero chunks, and typically score `recall@5 = 0.000`.
 2. **Treatment (`parser-ocr`, `OCR_ENABLED=true`):** replace `parser` with `parser-ocr` (Compose `--profile ocr --scale parser=0 parser-ocr` or `deployments/k8s/optional/parser-ocr-deployment.yaml`), ingest the same corpus into a fresh tenant, and run `--configs hybrid,hybrid+rerank --output ocr_on.json`.
 3. Confirm in `document_pages.metadata` that scanned pages report `ocr_applied=true` and `ocr_engine="tesseract"` with strong `recall@5` lift (target `>= 0.75`), while digital pages remain `ocr_applied=false` with no unnecessary OCR latency.
+
+## Evaluating Answer Context Assembly (`ANSWER_NEIGHBOR_WINDOW` & TTFT)
+
+Context assembly runs only inside `AnswerService` (`POST /answer`), never inside `POST /search`. Retrieval quality (`recall@k` and `MRR` from `python -m app.evaluation`) must remain unchanged across `ANSWER_NEIGHBOR_WINDOW` values.
+
+To run an A/B comparison before raising the default from `0` to `1`:
+
+1. **Retrieval invariance:** Run `python -m app.evaluation` against the search service with `ANSWER_NEIGHBOR_WINDOW=0` and again with `ANSWER_NEIGHBOR_WINDOW=1` (keeping `ANSWER_MAX_CONTEXT_CHARS=16000` and all search/chunker settings fixed). Confirm `recall@k` and `MRR` match across all configured modes.
+2. **Arm A (`ANSWER_NEIGHBOR_WINDOW=0`):** Send a fixed set of `POST /answer` queries with `"stream": true` and record client-side TTFT (time to first SSE `delta` event), total response duration, and Prometheus counters `rag_search_llm_requests_total{outcome="ok|invalid_citations|error"}` plus `rag_search_llm_duration_seconds`.
+3. **Arm B (`ANSWER_NEIGHBOR_WINDOW=1`):** Repeat the exact same query set with `ANSWER_NEIGHBOR_WINDOW=1` and `ANSWER_MAX_CONTEXT_CHARS=16000`, collecting the same TTFT, duration, and citation-outcome metrics (also checking manual answer completeness on split tables and multi-chunk procedures).
+4. **Decision check:** Compare median/p95 TTFT regression and `invalid_citations` rate between `window=0` and `window=1`. Only adopt `ANSWER_NEIGHBOR_WINDOW=1` as the default when answer completeness improves without unacceptable TTFT increase or higher `invalid_citations` / `error` rates.

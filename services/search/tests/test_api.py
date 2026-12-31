@@ -6,10 +6,16 @@ import psycopg_pool
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import EmbeddingConfig, LLMConfig, RerankConfig, Settings
+from app.config import (
+    AnswerContextConfig,
+    EmbeddingConfig,
+    LLMConfig,
+    RerankConfig,
+    Settings,
+)
 from app.llm import LLMProviderError
 from app.provider import QueryTooLongError
-from app.repository import SearchResult
+from app.repository import ChunkRecord, SearchResult
 from app.api import create_app
 
 
@@ -45,13 +51,25 @@ DEFAULT_PROVIDER = object()
 
 
 class FakeRepository:
-    def __init__(self, *, active=True, ping_error=None, search_error=None, results=(RESULT,)):
+    def __init__(
+        self,
+        *,
+        active=True,
+        ping_error=None,
+        search_error=None,
+        results=(RESULT,),
+        neighbor_records=(),
+        neighbor_error=None,
+    ):
         self.active = active
         self.ping_error = ping_error
         self.search_error = search_error
         self.results = results
+        self.neighbor_records = tuple(neighbor_records)
+        self.neighbor_error = neighbor_error
         self.search_calls = []
         self.hybrid_calls = []
+        self.neighbor_calls = []
 
     def tenant_is_active(self, tenant_id):
         return self.active
@@ -115,6 +133,14 @@ class FakeRepository:
     def ping(self):
         if self.ping_error is not None:
             raise self.ping_error
+
+    def fetch_chunks_by_indices(self, tenant_id, keys):
+        key_tuple = tuple(keys)
+        self.neighbor_calls.append((tenant_id, key_tuple))
+        if self.neighbor_error is not None:
+            raise self.neighbor_error
+        by_key = {(r.document_id, r.chunk_index): r for r in self.neighbor_records}
+        return tuple(by_key[key] for key in dict.fromkeys(key_tuple) if key in by_key)
 
 
 class FakeProvider:
@@ -1145,3 +1171,103 @@ def test_null_mode_rerank_and_stream_use_defaults(path, extra, monkeypatch):
     assert len(captured) == 1
     assert captured[0].mode == "semantic"
     assert captured[0].rerank is False
+
+
+def test_context_assembly_applies_only_to_answer_and_never_alters_search():
+    doc_id = RESULT.document_id
+    dup_doc_id = uuid4()
+    seed = replace(
+        RESULT,
+        chunk_index=1,
+        page_start=2,
+        page_end=2,
+        content="[Context: Guia]\n\nCentro de la guia.",
+        score=0.90,
+    )
+    duplicate = SearchResult(
+        document_id=dup_doc_id,
+        filename="copia.pdf",
+        chunk_index=0,
+        page_start=1,
+        page_end=1,
+        content="[Context: Copia]\n\ncentro de la guia.",
+        score=0.70,
+    )
+    neighbors = (
+        ChunkRecord(
+            document_id=doc_id,
+            chunk_index=0,
+            page_start=1,
+            page_end=1,
+            content="# Guia\n\nInicio.",
+        ),
+        ChunkRecord(
+            document_id=doc_id,
+            chunk_index=2,
+            page_start=3,
+            page_end=3,
+            content="[Context: Guia]\n\nFinal.",
+        ),
+    )
+    settings = replace(
+        ANSWER_SETTINGS,
+        answer_context=AnswerContextConfig(neighbor_window=1, max_context_chars=16_000),
+    )
+    repository = FakeRepository(
+        results=(seed, duplicate),
+        neighbor_records=neighbors,
+    )
+    client = client_for(
+        repository=repository,
+        chat_provider=FakeChatProvider(
+            response="ok [1]", stream_chunks=("ok ", "[1]")
+        ),
+        settings=settings,
+    )
+
+    search_resp = client.post(
+        "/internal/search",
+        json={"tenant_id": str(TENANT_ID), "query": "consulta", "limit": 5},
+    )
+    assert search_resp.status_code == 200
+    assert len(search_resp.json()["results"]) == 2
+    assert search_resp.json()["results"][0]["content"] == seed.content
+    assert repository.neighbor_calls == []
+
+    answer_resp = client.post("/internal/answer", json=answer_body())
+    assert answer_resp.status_code == 200
+    sync_citation = answer_resp.json()["citations"][0]
+    assert sync_citation["page_start"] == 1
+    assert sync_citation["page_end"] == 3
+    assert "# Guia" in sync_citation["content"]
+    assert "Final." in sync_citation["content"]
+    assert len(repository.neighbor_calls) == 1
+
+    stream_resp = client.post("/internal/answer", json=answer_body(stream=True))
+    assert stream_resp.status_code == 200
+    done_event, done_payload = _parse_sse_body(stream_resp.text)[-1]
+    assert done_event == "done"
+    assert done_payload["citations"] == [sync_citation]
+    assert len(repository.neighbor_calls) == 2
+
+
+def test_neighbor_fetch_failure_returns_503_json_pre_stream():
+    settings = replace(
+        ANSWER_SETTINGS,
+        answer_context=AnswerContextConfig(neighbor_window=1, max_context_chars=16_000),
+    )
+    repository = FakeRepository(
+        neighbor_error=psycopg_pool.PoolTimeout("neighbor pool secret")
+    )
+    client = client_for(
+        repository=repository,
+        chat_provider=FakeChatProvider(),
+        settings=settings,
+    )
+
+    resp = client.post("/internal/answer", json=answer_body(stream=True))
+
+    assert resp.status_code == 503
+    assert resp.headers["content-type"].startswith("application/json")
+    assert resp.json() == {"error": "service_unavailable"}
+    assert "neighbor pool secret" not in resp.text

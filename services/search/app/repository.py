@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from itertools import product
@@ -23,6 +23,16 @@ class SearchResult:
     page_end: int # Ending page number of the chunk
     content: str # Text content of the chunk
     score: float # Similarity score between the query vector and the chunk's embedding
+
+
+@dataclass(frozen=True)
+class ChunkRecord:
+    document_id: UUID
+    chunk_index: int
+    page_start: int
+    page_end: int
+    content: str
+    unit_type: str | None = None
 
 
 RRF_K = 60 # Reciprocal Rank Fusion parameter for combining search results
@@ -125,6 +135,40 @@ SEARCH_SQL = _SEARCH_SQL_BY_FILTERS[(False, False)]
 SEARCH_BY_DOCUMENTS_SQL = _SEARCH_SQL_BY_FILTERS[(True, False)]
 LEXICAL_SEARCH_SQL = _LEXICAL_SEARCH_SQL_BY_FILTERS[(False, False)]
 LEXICAL_SEARCH_BY_DOCUMENTS_SQL = _LEXICAL_SEARCH_SQL_BY_FILTERS[(True, False)]
+
+FETCH_CHUNKS_BY_INDICES_SQL = """
+SELECT
+    c.document_id,
+    c.chunk_index,
+    c.page_start,
+    c.page_end,
+    c.text_content,
+    p.metadata->>'unit_type' AS unit_type
+FROM UNNEST(%(document_ids)s::uuid[], %(chunk_indices)s::integer[])
+    AS req(document_id, chunk_index)
+JOIN document_chunks AS c
+  ON c.document_id = req.document_id
+ AND c.chunk_index = req.chunk_index
+JOIN documents AS d
+  ON d.id = c.document_id
+JOIN tenants AS tn
+  ON tn.id = d.tenant_id
+LEFT JOIN document_pages AS p
+  ON p.document_id = c.document_id
+ AND p.page_number = c.page_start
+WHERE d.tenant_id = %(tenant_id)s
+  AND tn.is_active
+  AND d.status = 'completed'
+  AND EXISTS (
+      SELECT 1
+      FROM tasks AS t
+      WHERE t.document_id = d.id
+        AND t.tenant_id = d.tenant_id
+        AND t.task_type = 'document.embed'
+        AND t.status = 'completed'
+  )
+ORDER BY c.document_id, c.chunk_index
+"""
 
 
 def _hybrid_candidate_limit(limit: int) -> int:
@@ -336,6 +380,37 @@ class SearchRepository:
             _rows_to_search_results(lexical_rows),
             limit,
             min_score,
+        )
+
+    def fetch_chunks_by_indices(
+        self,
+        tenant_id: UUID,
+        keys: Sequence[tuple[UUID, int]],
+    ) -> tuple[ChunkRecord, ...]:
+        unique_keys = list(
+            dict.fromkeys((doc_id, idx) for doc_id, idx in keys if idx >= 0)
+        )
+        if not unique_keys:
+            return ()
+        parameters = {
+            "tenant_id": tenant_id,
+            "document_ids": [doc_id for doc_id, _ in unique_keys],
+            "chunk_indices": [idx for _, idx in unique_keys],
+        }
+        with self._connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(FETCH_CHUNKS_BY_INDICES_SQL, parameters)
+                rows = cursor.fetchall()
+        return tuple(
+            ChunkRecord(
+                document_id=row[0],
+                chunk_index=row[1],
+                page_start=row[2],
+                page_end=row[3],
+                content=row[4],
+                unit_type=row[5],
+            )
+            for row in rows
         )
 
     def _open(self) -> psycopg.Connection:

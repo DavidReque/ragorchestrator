@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validat
 
 from .answer import AnswerService
 from .config import DEFAULT_RERANK_MAX_CANDIDATES, Settings
+from .context import ContextAssembler
 from .llm import ChatCompletionProvider
 from .logging_utils import (
     HEADER_REQUEST_ID,
@@ -217,6 +218,9 @@ def create_app(
             chat_provider,
             settings.answer_context_chunks,
             metrics=active_metrics,
+            context_assembler=ContextAssembler(
+                settings.answer_context, chunk_store=repository
+            ),
         )
         if search_service is not None and chat_provider is not None
         else None

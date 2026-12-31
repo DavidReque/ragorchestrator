@@ -1,6 +1,6 @@
 import pytest
 
-from app.config import Settings
+from app.config import AnswerContextConfig, Settings
 
 
 SETTING_NAMES = (
@@ -16,6 +16,8 @@ SETTING_NAMES = (
     "LLM_API_KEY",
     "LLM_TIMEOUT",
     "ANSWER_CONTEXT_CHUNKS",
+    "ANSWER_NEIGHBOR_WINDOW",
+    "ANSWER_MAX_CONTEXT_CHARS",
     "DB_POOL_MIN_SIZE", # Minimum number of connections in the database connection pool
     "DB_POOL_MAX_SIZE",
     "DB_POOL_TIMEOUT", # Maximum time to wait for a connection from the database connection pool
@@ -314,4 +316,55 @@ def test_invalid_rerank_max_candidates_is_rejected_even_without_model(monkeypatc
     monkeypatch.setenv("RERANK_MAX_CANDIDATES", value)
 
     with pytest.raises(ValueError, match="RERANK_MAX_CANDIDATES"):
+        Settings.from_env()
+
+
+def test_answer_context_uses_conservative_defaults(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+
+    settings = Settings.from_env()
+
+    assert settings.answer_context == AnswerContextConfig(
+        neighbor_window=0, max_context_chars=16_000
+    )
+
+
+@pytest.mark.parametrize(
+    ("neighbor_window", "max_context_chars"),
+    [("0", "1000"), ("1", "16000"), ("2", "100000")],
+)
+def test_answer_context_accepts_valid_bounds(
+    monkeypatch, neighbor_window, max_context_chars
+):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("ANSWER_NEIGHBOR_WINDOW", neighbor_window)
+    monkeypatch.setenv("ANSWER_MAX_CONTEXT_CHARS", max_context_chars)
+
+    settings = Settings.from_env()
+
+    assert settings.answer_context == AnswerContextConfig(
+        neighbor_window=int(neighbor_window),
+        max_context_chars=int(max_context_chars),
+    )
+
+
+@pytest.mark.parametrize("value", ["-1", "3", "abc", ""])
+def test_invalid_answer_neighbor_window_is_rejected_even_without_llm(
+    monkeypatch, value
+):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("ANSWER_NEIGHBOR_WINDOW", value)
+
+    with pytest.raises(ValueError, match="ANSWER_NEIGHBOR_WINDOW"):
+        Settings.from_env()
+
+
+@pytest.mark.parametrize("value", ["0", "999", "100001", "-5", "abc", ""])
+def test_invalid_answer_max_context_chars_is_rejected_even_without_llm(
+    monkeypatch, value
+):
+    monkeypatch.setenv("DATABASE_URL", "postgres://db/rag")
+    monkeypatch.setenv("ANSWER_MAX_CONTEXT_CHARS", value)
+
+    with pytest.raises(ValueError, match="ANSWER_MAX_CONTEXT_CHARS"):
         Settings.from_env()
